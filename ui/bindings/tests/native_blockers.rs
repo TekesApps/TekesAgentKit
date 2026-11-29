@@ -664,6 +664,7 @@ fn setup_binding(
 struct CountingWake {
     count: AtomicUsize,
     notify: Notify,
+    events: Mutex<Vec<Option<tokio::task::Id>>>,
 }
 
 impl CountingWake {
@@ -703,10 +704,75 @@ impl CountingWake {
             )
         });
     }
+
+    async fn wait_condition_async(&self, label: &str, pred: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !pred() {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if pred() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+    }
+
+    fn find_new_task_id(&self, known_tasks: &[tokio::task::Id]) -> Option<tokio::task::Id> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .copied()
+            .find(|id| !known_tasks.contains(id))
+    }
+
+    async fn wait_first_task_id_async(&self, label: &str) -> tokio::task::Id {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(id) = self.find_new_task_id(&[]) {
+                    return id;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+    }
+
+    async fn wait_for_new_task_wake_async(
+        &self,
+        label: &str,
+        known_tasks: &mut Vec<tokio::task::Id>,
+    ) -> tokio::task::Id {
+        let id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(id) = self.find_new_task_id(known_tasks) {
+                    return id;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+        known_tasks.push(id);
+        id
+    }
 }
 
 impl UiWakeNotifier for CountingWake {
     fn wake(&self) {
+        self.events.lock().unwrap().push(tokio::task::try_id());
         self.count.fetch_add(1, Ordering::AcqRel);
         self.notify.notify_waiters();
     }
@@ -3120,7 +3186,6 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
     }
 
     let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
-    let init_wakes = wake.count();
     binding.open_initial_session("a").unwrap();
 
     let with_timeout =
@@ -3158,7 +3223,8 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
     rt.block_on(wait_store(&runtime, |store| {
         store.sessions.get("a").is_some_and(|s| s.journal_ready) && store.sessions.contains_key("b")
     }));
-    rt.block_on(wake.wait_at_least_async(init_wakes + 1));
+    let watcher_task_id = rt.block_on(wake.wait_first_task_id_async("binding watcher wake"));
+    let mut known_wake_tasks = vec![watcher_task_id];
     wait_auth_title("Acceptance B", 10);
     assert_eq!(b_row_title(), "Acceptance B");
 
@@ -3168,20 +3234,29 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
     binding.rename_session("b", stale_invalid_title.clone());
     with_timeout("old invalid request entry", c1);
 
-    let w_case1_ok = wake.count();
     let r1_new = Box::pin(newer_valid_gate_1.receipt_returned.notified());
     binding.rename_session("b", "After invalid newer title".to_owned());
     with_timeout("case 1 newer valid receipt", r1_new);
     wait_auth_title("After invalid newer title", 11);
-    rt.block_on(wake.wait_at_least_async(w_case1_ok + 2));
+    rt.block_on(wake.wait_for_new_task_wake_async(
+        "case 1 newer valid rename completion",
+        &mut known_wake_tasks,
+    ));
+    rt.block_on(
+        wake.wait_condition_async("case 1 newer valid title settled", || {
+            b_row_title() == "After invalid newer title" && binding.session_error("b").is_none()
+        }),
+    );
     assert_eq!(b_row_title(), "After invalid newer title");
     assert_eq!(binding.session_error("b"), None);
 
-    let w_case1_rel = wake.count();
     let r1 = Box::pin(old_invalid_gate.receipt_returned.notified());
     old_invalid_gate.receipt_release.notify_one();
     with_timeout("old invalid receipt release", r1);
-    rt.block_on(wake.wait_at_least_async(w_case1_rel + 1));
+    rt.block_on(wake.wait_for_new_task_wake_async(
+        "case 1 stale invalid rename completion",
+        &mut known_wake_tasks,
+    ));
     assert_eq!(binding.session_error("b"), None);
     assert_eq!(binding.session_error("a"), None);
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
@@ -3204,27 +3279,36 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
     with_timeout("old valid commit seq 12", c2);
     wait_auth_title("Earlier valid title", 12);
 
-    let w_case2_ok = wake.count();
     let r2_new = Box::pin(newer_valid_gate_2.receipt_returned.notified());
     binding.rename_session("b", "After valid newer title".to_owned());
     with_timeout("case 2 newer valid receipt", r2_new);
     wait_auth_title("After valid newer title", 13);
-    rt.block_on(wake.wait_at_least_async(w_case2_ok + 2));
+    rt.block_on(wake.wait_for_new_task_wake_async(
+        "case 2 newer valid rename completion",
+        &mut known_wake_tasks,
+    ));
+    rt.block_on(
+        wake.wait_condition_async("case 2 newer valid title settled", || {
+            b_row_title() == "After valid newer title" && binding.session_error("b").is_none()
+        }),
+    );
     assert_eq!(b_row_title(), "After valid newer title");
     assert_eq!(binding.session_error("b"), None);
 
-    let w_case2_rel = wake.count();
     let r2 = Box::pin(old_valid_gate.receipt_returned.notified());
     old_valid_gate.receipt_release.notify_one();
     with_timeout("old valid Ok(12) receipt release", r2);
-    rt.block_on(wake.wait_at_least_async(w_case2_rel + 1));
+    rt.block_on(wake.wait_for_new_task_wake_async(
+        "case 2 stale valid Ok(12) rename completion",
+        &mut known_wake_tasks,
+    ));
     assert_eq!(binding.session_error("b"), None);
     assert_eq!(binding.session_error("a"), None);
     wait_auth_title("After valid newer title", 13);
     assert_eq!(b_row_title(), "After valid newer title");
 
     // Case 3: earlier valid commits seq 14 & publishes inventory (Ok(14) receipt held) ->
-    // latest invalid fails validation (failure receipt held and released on demand; error recorded) ->
+    // latest invalid fails validation (failure receipt held and released on demand; concrete error observed) ->
     // delayed old Ok(14) receipt is released -> latest error on session b is preserved, session a clean.
     let c3 = Box::pin(before_new_rejection_gate.commit_done.notified());
     binding.rename_session("b", "Earlier before rejected correction".to_owned());
@@ -3235,23 +3319,34 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
     binding.rename_session("b", latest_invalid_title.clone());
     with_timeout("latest invalid request entry", c3_rej);
 
-    let w_case3_rej = wake.count();
     let r3_rej = Box::pin(new_rejection_gate.receipt_returned.notified());
     new_rejection_gate.receipt_release.notify_one();
     with_timeout("latest invalid failure receipt release", r3_rej);
-    rt.block_on(wake.wait_at_least_async(w_case3_rej + 1));
+    rt.block_on(
+        wake.wait_condition_async("case 3 concrete latest rejection on session b", || {
+            binding.session_error("b").as_deref().is_some_and(|e| {
+                e.contains("Rename failed") && e.contains("title-invalid: too long")
+            })
+        }),
+    );
+    rt.block_on(wake.wait_for_new_task_wake_async(
+        "case 3 latest invalid rename completion",
+        &mut known_wake_tasks,
+    ));
     let latest_err = binding.session_error("b");
     assert!(
         latest_err
             .as_deref()
-            .is_some_and(|e| e.contains("Rename failed"))
+            .is_some_and(|e| e.contains("Rename failed") && e.contains("title-invalid: too long"))
     );
 
-    let w_case3_rel = wake.count();
     let r3 = Box::pin(before_new_rejection_gate.receipt_returned.notified());
     before_new_rejection_gate.receipt_release.notify_one();
     with_timeout("earlier valid Ok(14) receipt release", r3);
-    rt.block_on(wake.wait_at_least_async(w_case3_rel + 1));
+    rt.block_on(wake.wait_for_new_task_wake_async(
+        "case 3 stale valid Ok(14) rename completion",
+        &mut known_wake_tasks,
+    ));
     assert_eq!(binding.session_error("b"), latest_err);
     assert_eq!(binding.session_error("a"), None);
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
@@ -3281,6 +3376,211 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
                     Err("title-invalid: too long".to_owned())
                 ),
                 ("Earlier before rejected correction".to_owned(), Ok(14)),
+            ]
+        );
+    }
+
+    rt.block_on(runtime.stop()).unwrap();
+}
+
+#[test]
+fn rename_case3_unrelated_wake_before_b_rejection_does_not_race_barrier() {
+    let endpoint = BlockerTestEndpoint::new();
+    let latest_invalid_title = "Y".repeat(257);
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "a", "running": false, "blank": false, "updatedAt": 10, "projections": {"asOfSeq": 1, "values": {"title": "Acceptance A"}}}),
+            json!({"sessionId": "b", "running": false, "blank": false, "updatedAt": 20, "projections": {"asOfSeq": 10, "values": {"title": "Acceptance B"}}}),
+        ]);
+    }
+    let before_new_rejection_gate = RenameGate::held(Ok(()));
+    let new_rejection_gate = RenameGate::held(Ok(()));
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.rename_gates.insert(
+            "Earlier before rejected correction".to_owned(),
+            Arc::clone(&before_new_rejection_gate),
+        );
+        guard.rename_gates.insert(
+            latest_invalid_title.clone(),
+            Arc::clone(&new_rejection_gate),
+        );
+    }
+
+    let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+    binding.open_initial_session("a").unwrap();
+
+    let with_timeout =
+        |label: &str, fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>| {
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), fut)
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+            });
+        };
+    let wait_auth_title = |sid: &str, expected_title: &str, expected_seq: i64| {
+        rt.block_on(wait_store(&runtime, |store| {
+            store.sessions.get(sid).is_some_and(|session| {
+                let summary_ok = session.summary.as_ref().is_some_and(|summary| {
+                    summary["projections"]["asOfSeq"].as_i64() == Some(expected_seq)
+                        && summary["projections"]["values"]["title"].as_str()
+                            == Some(expected_title)
+                });
+                let field_ok = session.projections.get("title").is_none_or(|field| {
+                    field.sequence == expected_seq && field.value.as_str() == Some(expected_title)
+                });
+                summary_ok && field_ok
+            })
+        }));
+    };
+    let b_row_title = || {
+        binding
+            .sidebar_rows()
+            .into_iter()
+            .find(|r| r.session_id == "b")
+            .expect("session b row")
+            .title
+    };
+
+    rt.block_on(wait_store(&runtime, |store| {
+        store.sessions.get("a").is_some_and(|s| s.journal_ready) && store.sessions.contains_key("b")
+    }));
+    let watcher_task_id = rt.block_on(wake.wait_first_task_id_async("binding watcher wake"));
+    let mut known_wake_tasks = vec![watcher_task_id];
+    wait_auth_title("b", "Acceptance B", 10);
+
+    // 1. Earlier valid rename commits seq 11 & holds Ok(11) receipt; latest invalid enters gate.
+    let c_old = Box::pin(before_new_rejection_gate.commit_done.notified());
+    binding.rename_session("b", "Earlier before rejected correction".to_owned());
+    with_timeout("earlier valid commit seq 11", c_old);
+    wait_auth_title("b", "Earlier before rejected correction", 11);
+
+    let c_rej = Box::pin(new_rejection_gate.commit_done.notified());
+    binding.rename_session("b", latest_invalid_title.clone());
+    with_timeout("latest invalid request entry", c_rej);
+
+    // 2. Deterministically inject unrelated watcher & sync wakes BEFORE releasing the B rejection:
+    //    this reproduces the exact ordering in diagnostic-066.log where wake count already advances
+    //    while binding.session_error("b") is still None.
+    let w_before_unrelated = wake.count();
+    {
+        let tx = endpoint
+            .inner
+            .lock()
+            .unwrap()
+            .inventory_tx
+            .clone()
+            .expect("inventory tx");
+        tx.send(Ok(json!({
+            "type": "upsert",
+            "generation": "g",
+            "session": {
+                "sessionId": "a",
+                "running": false,
+                "blank": false,
+                "updatedAt": 11,
+                "projections": {"asOfSeq": 2, "values": {"title": "Acceptance A"}}
+            }
+        })))
+        .unwrap();
+    }
+    wait_auth_title("a", "Acceptance A", 2);
+    binding.toggle_pin("a");
+    binding.toggle_pin("a");
+    rt.block_on(wake.wait_at_least_async(w_before_unrelated + 3));
+    assert_eq!(binding.session_error("b"), None);
+    assert_eq!(
+        wake.find_new_task_id(&known_wake_tasks),
+        None,
+        "unrelated watcher and sync wakes must not satisfy rename completion barrier"
+    );
+
+    // 3. Now release B's rejection receipt and wait on the concrete error + task completion barrier.
+    let r_rej = Box::pin(new_rejection_gate.receipt_returned.notified());
+    new_rejection_gate.receipt_release.notify_one();
+    with_timeout("latest invalid failure receipt release", r_rej);
+    rt.block_on(wake.wait_condition_async(
+        "concrete B rejection published after earlier unrelated wakes",
+        || {
+            binding.session_error("b").as_deref().is_some_and(|e| {
+                e.contains("Rename failed") && e.contains("title-invalid: too long")
+            })
+        },
+    ));
+    rt.block_on(wake.wait_for_new_task_wake_async(
+        "latest invalid rename task completion",
+        &mut known_wake_tasks,
+    ));
+    let latest_err = binding.session_error("b");
+    assert!(
+        latest_err
+            .as_deref()
+            .is_some_and(|e| e.contains("Rename failed") && e.contains("title-invalid: too long"))
+    );
+    assert!(wake.count() > w_before_unrelated + 3);
+    assert_eq!(binding.session_error("a"), None);
+
+    // 4. Inject another unrelated watcher wake while stale Ok(11) is still held to prove the
+    //    no-change stale-receipt barrier also ignores unrelated wakes until Ok(11)'s task finishes.
+    let w_before_old_rel_unrelated = wake.count();
+    {
+        let tx = endpoint
+            .inner
+            .lock()
+            .unwrap()
+            .inventory_tx
+            .clone()
+            .expect("inventory tx");
+        tx.send(Ok(json!({
+            "type": "upsert",
+            "generation": "g",
+            "session": {
+                "sessionId": "a",
+                "running": false,
+                "blank": false,
+                "updatedAt": 12,
+                "projections": {"asOfSeq": 3, "values": {"title": "Acceptance A"}}
+            }
+        })))
+        .unwrap();
+    }
+    wait_auth_title("a", "Acceptance A", 3);
+    rt.block_on(wake.wait_at_least_async(w_before_old_rel_unrelated + 1));
+    assert_eq!(
+        wake.find_new_task_id(&known_wake_tasks),
+        None,
+        "unrelated watcher wake must not satisfy stale Ok receipt barrier"
+    );
+
+    let r_old = Box::pin(before_new_rejection_gate.receipt_returned.notified());
+    before_new_rejection_gate.receipt_release.notify_one();
+    with_timeout("earlier valid Ok(11) receipt release", r_old);
+    rt.block_on(wake.wait_for_new_task_wake_async(
+        "stale valid Ok(11) rename task completion",
+        &mut known_wake_tasks,
+    ));
+
+    assert_eq!(binding.session_error("b"), latest_err);
+    assert_eq!(binding.session_error("a"), None);
+    assert_eq!(binding.current_scope().unwrap().session_id, "a");
+    wait_auth_title("b", "Earlier before rejected correction", 11);
+    assert_eq!(b_row_title(), "Earlier before rejected correction");
+
+    {
+        let guard = endpoint.inner.lock().unwrap();
+        assert_eq!(
+            guard.rename_commits,
+            vec![("Earlier before rejected correction".to_owned(), 11)]
+        );
+        assert_eq!(
+            guard.rename_receipts,
+            vec![
+                (
+                    latest_invalid_title,
+                    Err("title-invalid: too long".to_owned())
+                ),
+                ("Earlier before rejected correction".to_owned(), Ok(11)),
             ]
         );
     }
