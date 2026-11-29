@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.17 — 2026-11-29
+
+- Bump the `ui/` workspace (`Cargo.toml`, `Cargo.lock`, `tekesui-source.json`, and documentation) from `TekesUI v0.4.12` (`427c0e5d9e6fcdb0d71d203c402decdc05761df9`) to `TekesUI v0.4.13` (`effa355710424bd0211ea91c7433418cdaeb9b24`) so downstream consumers directly depending on official `TekesAgentKit` and `TekesUI v0.4.13` resolve a single unified set of `tekes-ui-*` crates (`TekesUI#44` / PR `#440` cross-container local overlay Escape routing fix) without duplicate crate-graph resolution or `[patch]` overrides (#59, #52, #56).
+
 ## 0.6.16 — 2026-11-28
 
 - Preserve `SessionRuntime::suspended_journals` tracking for in-flight `session.archive` / `session.discard` calls even when the observer closes and re-selects the session (or archives an unopened session) before the first disconnect—recording `had_journal` and `reopened_while_suspended` so live journal reopening/closing works normally while an online completion immediately retires the reopened journal and a disconnect transfers the guard into `unconfirmed_archives`, preventing premature conn 2 `session-journal` opens (`stream-open-failed`) and stale `journal_error` (#56).
