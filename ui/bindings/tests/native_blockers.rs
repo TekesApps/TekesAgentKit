@@ -47,7 +47,35 @@ struct BlockerTestEndpoint {
     supports_recovery: Arc<AtomicBool>,
 }
 
-type RenameGate = (Arc<Notify>, Arc<Notify>, std::result::Result<(), String>);
+struct RenameGate {
+    commit_done: Arc<Notify>,
+    receipt_release: Arc<Notify>,
+    receipt_returned: Arc<Notify>,
+    hold_receipt: bool,
+    forced_outcome: std::result::Result<(), String>,
+}
+
+impl RenameGate {
+    fn held(forced_outcome: std::result::Result<(), String>) -> Arc<Self> {
+        Arc::new(Self {
+            commit_done: Arc::new(Notify::new()),
+            receipt_release: Arc::new(Notify::new()),
+            receipt_returned: Arc::new(Notify::new()),
+            hold_receipt: true,
+            forced_outcome,
+        })
+    }
+
+    fn pass_through() -> Arc<Self> {
+        Arc::new(Self {
+            commit_done: Arc::new(Notify::new()),
+            receipt_release: Arc::new(Notify::new()),
+            receipt_returned: Arc::new(Notify::new()),
+            hold_receipt: false,
+            forced_outcome: Ok(()),
+        })
+    }
+}
 
 struct EndpointState {
     rpcs: Vec<(String, Value)>,
@@ -64,7 +92,9 @@ struct EndpointState {
     use_workspace_stream: bool,
     rename_seq: i64,
     reject_rename: bool,
-    rename_gates: BTreeMap<String, RenameGate>,
+    rename_gates: BTreeMap<String, Arc<RenameGate>>,
+    rename_commits: Vec<(String, i64)>,
+    rename_receipts: Vec<(String, std::result::Result<i64, String>)>,
     reject_archive: bool,
     reject_unarchive: bool,
     reject_cancel: bool,
@@ -111,6 +141,8 @@ impl BlockerTestEndpoint {
                 rename_seq: 10,
                 reject_rename: false,
                 rename_gates: BTreeMap::new(),
+                rename_commits: Vec::new(),
+                rename_receipts: Vec::new(),
                 reject_archive: false,
                 reject_unarchive: false,
                 reject_cancel: false,
@@ -452,67 +484,93 @@ impl SessionEndpoint for TestSessionEndpoint {
             "session.rename" => {
                 let sid = payload["sessionId"].as_str().unwrap_or("").to_owned();
                 let title = payload["title"].as_str().unwrap_or("").to_owned();
-                let gate = {
+                let gate = self
+                    .source
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .rename_gates
+                    .remove(&title);
+                let (outcome, reply_value) = if let Some(gate_ref) = &gate
+                    && let Err(err) = &gate_ref.forced_outcome
+                {
+                    (Err(err.clone()), None)
+                } else {
+                    let mut guard = self.source.inner.lock().unwrap();
+                    if guard.reject_rename {
+                        (Err("rename rejected".to_owned()), None)
+                    } else if title.len() > 256 {
+                        (Err("title-invalid: too long".to_owned()), None)
+                    } else {
+                        guard.rename_seq += 1;
+                        let seq = guard.rename_seq;
+                        if let Some(items) = guard.custom_items.as_mut()
+                            && let Some(item) =
+                                items.iter_mut().find(|item| item["sessionId"] == sid)
+                        {
+                            item["projections"] = json!({
+                                "asOfSeq": seq,
+                                "values": { "title": title }
+                            });
+                        }
+                        if let Some(tx) = guard.inventory_tx.clone() {
+                            let updated = guard
+                                .custom_items
+                                .as_ref()
+                                .and_then(|items| {
+                                    items.iter().find(|item| item["sessionId"] == sid).cloned()
+                                })
+                                .unwrap_or_else(|| {
+                                    json!({
+                                        "sessionId": sid,
+                                        "running": guard.running.get(&sid).copied().unwrap_or(false),
+                                        "blank": false,
+                                        "updatedAt": 20,
+                                        "projections": {
+                                            "asOfSeq": seq,
+                                            "values": { "title": title }
+                                        }
+                                    })
+                                });
+                            let _ = tx.send(Ok(json!({
+                                "type": "upsert",
+                                "generation": "g",
+                                "session": updated
+                            })));
+                        }
+                        guard.rename_commits.push((title.clone(), seq));
+                        (Ok(seq), Some(json!({ "seq": seq, "title": title })))
+                    }
+                };
+                if let Some(gate) = gate {
+                    if gate.hold_receipt {
+                        let wait = gate.receipt_release.notified();
+                        tokio::pin!(wait);
+                        wait.as_mut().enable();
+                        gate.commit_done.notify_waiters();
+                        wait.await;
+                    } else {
+                        gate.commit_done.notify_waiters();
+                    }
                     self.source
                         .inner
                         .lock()
                         .unwrap()
-                        .rename_gates
-                        .remove(&title)
-                };
-                if let Some((entered, release, forced_outcome)) = gate {
-                    let wait = release.notified();
-                    tokio::pin!(wait);
-                    wait.as_mut().enable();
-                    entered.notify_waiters();
-                    wait.await;
-                    if let Err(err) = forced_outcome {
-                        return Err(Error::Remote(err.into()));
-                    }
+                        .rename_receipts
+                        .push((title, outcome.clone()));
+                    gate.receipt_returned.notify_waiters();
+                } else {
+                    self.source
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .rename_receipts
+                        .push((title, outcome.clone()));
                 }
-                let mut guard = self.source.inner.lock().unwrap();
-                if guard.reject_rename {
-                    return Err(Error::Remote("rename rejected".into()));
+                match outcome {
+                    Ok(_) => Ok(reply_value.expect("ok rename reply")),
+                    Err(err) => Err(Error::Remote(err.into())),
                 }
-                if title.len() > 256 {
-                    return Err(Error::Remote("title-invalid: too long".into()));
-                }
-                guard.rename_seq += 1;
-                let seq = guard.rename_seq;
-                if let Some(items) = guard.custom_items.as_mut()
-                    && let Some(item) = items.iter_mut().find(|item| item["sessionId"] == sid)
-                {
-                    item["projections"] = json!({
-                        "asOfSeq": seq,
-                        "values": { "title": title }
-                    });
-                }
-                if let Some(tx) = guard.inventory_tx.clone() {
-                    let updated = guard
-                        .custom_items
-                        .as_ref()
-                        .and_then(|items| {
-                            items.iter().find(|item| item["sessionId"] == sid).cloned()
-                        })
-                        .unwrap_or_else(|| {
-                            json!({
-                                "sessionId": sid,
-                                "running": guard.running.get(&sid).copied().unwrap_or(false),
-                                "blank": false,
-                                "updatedAt": 20,
-                                "projections": {
-                                    "asOfSeq": seq,
-                                    "values": { "title": title }
-                                }
-                            })
-                        });
-                    let _ = tx.send(Ok(json!({
-                        "type": "upsert",
-                        "generation": "g",
-                        "session": updated
-                    })));
-                }
-                Ok(json!({ "seq": seq, "title": title }))
             }
             "session.archive" => {
                 let sid = payload["sessionId"].as_str().unwrap_or("").to_owned();
@@ -605,6 +663,7 @@ fn setup_binding(
 #[derive(Default)]
 struct CountingWake {
     count: AtomicUsize,
+    notify: Notify,
 }
 
 impl CountingWake {
@@ -623,11 +682,33 @@ impl CountingWake {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+
+    async fn wait_at_least_async(&self, target: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.count() < target {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.count() >= target {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for wake count {target}, got {}",
+                self.count()
+            )
+        });
+    }
 }
 
 impl UiWakeNotifier for CountingWake {
     fn wake(&self) {
         self.count.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
     }
 }
 
@@ -2996,6 +3077,8 @@ fn sidebar_archive_and_unarchive_preserve_authoritative_state_and_route_explicit
 #[test]
 fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
     let endpoint = BlockerTestEndpoint::new();
+    let stale_invalid_title = "X".repeat(257);
+    let latest_invalid_title = "Y".repeat(257);
     {
         let mut guard = endpoint.inner.lock().unwrap();
         guard.custom_items = Some(vec![
@@ -3003,74 +3086,107 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
             json!({"sessionId": "b", "running": false, "blank": false, "updatedAt": 20, "projections": {"asOfSeq": 10, "values": {"title": "Acceptance B"}}}),
         ]);
     }
-    let old_invalid_entered = Arc::new(Notify::new());
-    let old_invalid_release = Arc::new(Notify::new());
-    let old_valid_entered = Arc::new(Notify::new());
-    let old_valid_release = Arc::new(Notify::new());
-    let before_new_rejection_entered = Arc::new(Notify::new());
-    let before_new_rejection_release = Arc::new(Notify::new());
+    let old_invalid_gate = RenameGate::held(Err("title-invalid".to_owned()));
+    let newer_valid_gate_1 = RenameGate::pass_through();
+    let old_valid_gate = RenameGate::held(Ok(()));
+    let newer_valid_gate_2 = RenameGate::pass_through();
+    let before_new_rejection_gate = RenameGate::held(Ok(()));
+    let new_rejection_gate = RenameGate::held(Ok(()));
     {
         let mut guard = endpoint.inner.lock().unwrap();
+        guard
+            .rename_gates
+            .insert(stale_invalid_title.clone(), Arc::clone(&old_invalid_gate));
         guard.rename_gates.insert(
-            "X".repeat(257),
-            (
-                Arc::clone(&old_invalid_entered),
-                Arc::clone(&old_invalid_release),
-                Err("title-invalid".to_owned()),
-            ),
+            "After invalid newer title".to_owned(),
+            Arc::clone(&newer_valid_gate_1),
         );
         guard.rename_gates.insert(
             "Earlier valid title".to_owned(),
-            (
-                Arc::clone(&old_valid_entered),
-                Arc::clone(&old_valid_release),
-                Ok(()),
-            ),
+            Arc::clone(&old_valid_gate),
+        );
+        guard.rename_gates.insert(
+            "After valid newer title".to_owned(),
+            Arc::clone(&newer_valid_gate_2),
         );
         guard.rename_gates.insert(
             "Earlier before rejected correction".to_owned(),
-            (
-                Arc::clone(&before_new_rejection_entered),
-                Arc::clone(&before_new_rejection_release),
-                Ok(()),
-            ),
+            Arc::clone(&before_new_rejection_gate),
+        );
+        guard.rename_gates.insert(
+            latest_invalid_title.clone(),
+            Arc::clone(&new_rejection_gate),
         );
     }
 
-    let (rt, runtime, binding) = setup_binding(&endpoint);
+    let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+    let init_wakes = wake.count();
     binding.open_initial_session("a").unwrap();
 
-    let wait_title = |expected: &str| {
-        for _ in 0..80 {
-            if binding
-                .sidebar_rows()
-                .into_iter()
-                .find(|r| r.session_id == "b")
-                .is_some_and(|r| r.title == expected)
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("timed out waiting for title `{expected}`");
+    let with_timeout =
+        |label: &str, fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>| {
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), fut)
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+            });
+        };
+    let wait_auth_title = |expected_title: &str, expected_seq: i64| {
+        rt.block_on(wait_store(&runtime, |store| {
+            store.sessions.get("b").is_some_and(|session| {
+                let summary_ok = session.summary.as_ref().is_some_and(|summary| {
+                    summary["projections"]["asOfSeq"].as_i64() == Some(expected_seq)
+                        && summary["projections"]["values"]["title"].as_str()
+                            == Some(expected_title)
+                });
+                let field_ok = session.projections.get("title").is_none_or(|field| {
+                    field.sequence == expected_seq && field.value.as_str() == Some(expected_title)
+                });
+                summary_ok && field_ok
+            })
+        }));
     };
-    wait_title("Acceptance B");
+    let b_row_title = || {
+        binding
+            .sidebar_rows()
+            .into_iter()
+            .find(|r| r.session_id == "b")
+            .expect("session b row")
+            .title
+    };
 
-    // Case 1: old invalid held -> newer valid succeeds -> delayed old rejection must NOT show Rename failed.
-    let gate_1 = old_invalid_entered.notified();
-    binding.rename_session("b", "X".repeat(257));
-    rt.block_on(gate_1);
+    rt.block_on(wait_store(&runtime, |store| {
+        store.sessions.get("a").is_some_and(|s| s.journal_ready) && store.sessions.contains_key("b")
+    }));
+    rt.block_on(wake.wait_at_least_async(init_wakes + 1));
+    wait_auth_title("Acceptance B", 10);
+    assert_eq!(b_row_title(), "Acceptance B");
+
+    // Case 1: old invalid held (receipt not returned yet) -> newer valid commits seq 11 & completes ->
+    // delayed old rejection is released -> must NOT show Rename failed and must preserve newer title.
+    let c1 = Box::pin(old_invalid_gate.commit_done.notified());
+    binding.rename_session("b", stale_invalid_title.clone());
+    with_timeout("old invalid request entry", c1);
+
+    let w_case1_ok = wake.count();
+    let r1_new = Box::pin(newer_valid_gate_1.receipt_returned.notified());
     binding.rename_session("b", "After invalid newer title".to_owned());
-    wait_title("After invalid newer title");
-    std::thread::sleep(Duration::from_millis(40));
+    with_timeout("case 1 newer valid receipt", r1_new);
+    wait_auth_title("After invalid newer title", 11);
+    rt.block_on(wake.wait_at_least_async(w_case1_ok + 2));
+    assert_eq!(b_row_title(), "After invalid newer title");
     assert_eq!(binding.session_error("b"), None);
 
-    old_invalid_release.notify_one();
-    std::thread::sleep(Duration::from_millis(80));
+    let w_case1_rel = wake.count();
+    let r1 = Box::pin(old_invalid_gate.receipt_returned.notified());
+    old_invalid_gate.receipt_release.notify_one();
+    with_timeout("old invalid receipt release", r1);
+    rt.block_on(wake.wait_at_least_async(w_case1_rel + 1));
     assert_eq!(binding.session_error("b"), None);
     assert_eq!(binding.session_error("a"), None);
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
-    wait_title("After invalid newer title");
+    wait_auth_title("After invalid newer title", 11);
+    assert_eq!(b_row_title(), "After invalid newer title");
     binding.set_search_query("After invalid newer title".to_owned());
     assert!(
         binding
@@ -3080,29 +3196,50 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
     );
     binding.set_search_query(String::new());
 
-    // Case 2: old valid held -> newer valid succeeds -> delayed old success keeps newest title & clean error.
-    let gate_2 = old_valid_entered.notified();
+    // Case 2: old valid commits seq 12 & publishes inventory (receipt held) ->
+    // newer valid commits seq 13, publishes inventory, & completes ->
+    // delayed old Ok(12) receipt is released -> authoritative seq 13 title & clean errors remain.
+    let c2 = Box::pin(old_valid_gate.commit_done.notified());
     binding.rename_session("b", "Earlier valid title".to_owned());
-    rt.block_on(gate_2);
+    with_timeout("old valid commit seq 12", c2);
+    wait_auth_title("Earlier valid title", 12);
+
+    let w_case2_ok = wake.count();
+    let r2_new = Box::pin(newer_valid_gate_2.receipt_returned.notified());
     binding.rename_session("b", "After valid newer title".to_owned());
-    wait_title("After valid newer title");
-    old_valid_release.notify_one();
-    std::thread::sleep(Duration::from_millis(80));
+    with_timeout("case 2 newer valid receipt", r2_new);
+    wait_auth_title("After valid newer title", 13);
+    rt.block_on(wake.wait_at_least_async(w_case2_ok + 2));
+    assert_eq!(b_row_title(), "After valid newer title");
+    assert_eq!(binding.session_error("b"), None);
+
+    let w_case2_rel = wake.count();
+    let r2 = Box::pin(old_valid_gate.receipt_returned.notified());
+    old_valid_gate.receipt_release.notify_one();
+    with_timeout("old valid Ok(12) receipt release", r2);
+    rt.block_on(wake.wait_at_least_async(w_case2_rel + 1));
     assert_eq!(binding.session_error("b"), None);
     assert_eq!(binding.session_error("a"), None);
-    wait_title("After valid newer title");
+    wait_auth_title("After valid newer title", 13);
+    assert_eq!(b_row_title(), "After valid newer title");
 
-    // Case 3: earlier valid held -> latest invalid rejects (error recorded) -> old valid resolves -> latest error kept.
-    let gate_3 = before_new_rejection_entered.notified();
+    // Case 3: earlier valid commits seq 14 & publishes inventory (Ok(14) receipt held) ->
+    // latest invalid fails validation (failure receipt held and released on demand; error recorded) ->
+    // delayed old Ok(14) receipt is released -> latest error on session b is preserved, session a clean.
+    let c3 = Box::pin(before_new_rejection_gate.commit_done.notified());
     binding.rename_session("b", "Earlier before rejected correction".to_owned());
-    rt.block_on(gate_3);
-    binding.rename_session("b", "Y".repeat(257));
-    for _ in 0..80 {
-        if binding.session_error("b").is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    with_timeout("earlier valid commit seq 14", c3);
+    wait_auth_title("Earlier before rejected correction", 14);
+
+    let c3_rej = Box::pin(new_rejection_gate.commit_done.notified());
+    binding.rename_session("b", latest_invalid_title.clone());
+    with_timeout("latest invalid request entry", c3_rej);
+
+    let w_case3_rej = wake.count();
+    let r3_rej = Box::pin(new_rejection_gate.receipt_returned.notified());
+    new_rejection_gate.receipt_release.notify_one();
+    with_timeout("latest invalid failure receipt release", r3_rej);
+    rt.block_on(wake.wait_at_least_async(w_case3_rej + 1));
     let latest_err = binding.session_error("b");
     assert!(
         latest_err
@@ -3110,11 +3247,43 @@ fn rename_receipt_ordering_drops_stale_rejection_and_preserves_latest_error() {
             .is_some_and(|e| e.contains("Rename failed"))
     );
 
-    before_new_rejection_release.notify_one();
-    std::thread::sleep(Duration::from_millis(80));
+    let w_case3_rel = wake.count();
+    let r3 = Box::pin(before_new_rejection_gate.receipt_returned.notified());
+    before_new_rejection_gate.receipt_release.notify_one();
+    with_timeout("earlier valid Ok(14) receipt release", r3);
+    rt.block_on(wake.wait_at_least_async(w_case3_rel + 1));
     assert_eq!(binding.session_error("b"), latest_err);
     assert_eq!(binding.session_error("a"), None);
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
+    wait_auth_title("Earlier before rejected correction", 14);
+    assert_eq!(b_row_title(), "Earlier before rejected correction");
+
+    {
+        let guard = endpoint.inner.lock().unwrap();
+        assert_eq!(
+            guard.rename_commits,
+            vec![
+                ("After invalid newer title".to_owned(), 11),
+                ("Earlier valid title".to_owned(), 12),
+                ("After valid newer title".to_owned(), 13),
+                ("Earlier before rejected correction".to_owned(), 14),
+            ]
+        );
+        assert_eq!(
+            guard.rename_receipts,
+            vec![
+                ("After invalid newer title".to_owned(), Ok(11)),
+                (stale_invalid_title, Err("title-invalid".to_owned())),
+                ("After valid newer title".to_owned(), Ok(13)),
+                ("Earlier valid title".to_owned(), Ok(12)),
+                (
+                    latest_invalid_title,
+                    Err("title-invalid: too long".to_owned())
+                ),
+                ("Earlier before rejected correction".to_owned(), Ok(14)),
+            ]
+        );
+    }
 
     rt.block_on(runtime.stop()).unwrap();
 }
