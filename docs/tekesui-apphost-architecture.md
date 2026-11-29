@@ -1,6 +1,6 @@
 # AgentKit × TekesUI `AppHost` 容器架构规范
 
-状态：正式设计基线（消费不可变公开版本 `TekesUI v0.4.13` / `effa355710424bd0211ea91c7433418cdaeb9b24`）。
+状态：正式设计基线（消费不可变公开版本 `TekesUI v0.4.13` / `2d9649b11efacafcc86d27d65c82121aaee03156`）。
 
 ## 1. 四层所有权与边界
 
