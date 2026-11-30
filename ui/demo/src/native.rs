@@ -30,6 +30,9 @@ pub fn run() {
             .expect("render Topology A offscreen PNG");
         rt.executor.block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(2), rt.runtime.stop()).await;
+            for extra in &rt.extra_runtimes {
+                let _ = tokio::time::timeout(Duration::from_secs(2), extra.stop()).await;
+            }
         });
         return;
     }
@@ -130,6 +133,9 @@ pub fn run() {
             .expect("Topology A native selftest AppWindow");
         rt.executor.block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(2), rt.runtime.stop()).await;
+            for extra in &rt.extra_runtimes {
+                let _ = tokio::time::timeout(Duration::from_secs(2), extra.stop()).await;
+            }
         });
         drop(rt);
         println!("SELFTEST_OK");
@@ -140,5 +146,8 @@ pub fn run() {
         .expect("Topology A AppWindow run");
     rt.executor.block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(2), rt.runtime.stop()).await;
+        for extra in &rt.extra_runtimes {
+            let _ = tokio::time::timeout(Duration::from_secs(2), extra.stop()).await;
+        }
     });
 }

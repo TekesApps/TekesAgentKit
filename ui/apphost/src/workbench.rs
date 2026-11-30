@@ -9,7 +9,7 @@ use tekes_agent_contract::{ArtifactSelectionReference, SessionAddress};
 use tekes_agent_ui_bindings::{
     ArtifactOpenRequest, ChildRunBinding, ChildRunOpenRequest, ComposerQuoteRequest,
     HarnessSettingsBinding, RunWorkbenchBinding, SideChatBinding, SideChatOpenRequest,
-    UiWakeNotifier, WorkbenchCommand, WorkspaceBinding,
+    SidebarWorkbenchBinding, UiWakeNotifier, WorkbenchCommand, WorkspaceBinding,
 };
 use tekes_ui_app_host::navigation;
 use tekes_ui_platform_macos::{WakeResult, WindowWake};
@@ -46,7 +46,10 @@ struct WorkbenchInner {
     revision: u64,
     active_session: Option<SessionAddress>,
     active_workspace_id: Option<String>,
-    run: Option<Arc<RunWorkbenchBinding>>,
+    active_endpoint_id: Option<String>,
+    run_bindings: BTreeMap<String, Arc<RunWorkbenchBinding>>,
+    run_order: Vec<String>,
+    sidebar: Option<Arc<SidebarWorkbenchBinding>>,
     workspace: Option<Arc<WorkspaceBinding>>,
     artifact_targets: BTreeMap<String, String>,
     latest_quote: Option<ArtifactSelectionReference>,
@@ -74,15 +77,19 @@ pub struct SharedAgentWorkbench {
     background_note: Arc<Mutex<Option<String>>>,
     last_observed_bg_revision: Rc<Cell<u64>>,
     last_observed_run_revision: Rc<Cell<u64>>,
+    last_observed_sidebar_revision: Rc<Cell<u64>>,
     last_observed_ws_revision: Rc<Cell<u64>>,
     last_observed_aux_revision: Rc<Cell<u64>>,
 }
 
 impl std::fmt::Debug for SharedAgentWorkbench {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.inner.borrow();
         f.debug_struct("SharedAgentWorkbench")
-            .field("revision", &self.revision())
-            .field("has_run", &self.inner.borrow().run.is_some())
+            .field("revision", &inner.revision)
+            .field("has_run", &!inner.run_bindings.is_empty())
+            .field("endpoint_count", &inner.run_bindings.len())
+            .field("has_sidebar", &inner.sidebar.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -100,7 +107,10 @@ impl SharedAgentWorkbench {
                 revision: 1,
                 active_session: None,
                 active_workspace_id: Some("ws-main".to_owned()),
-                run: None,
+                active_endpoint_id: None,
+                run_bindings: BTreeMap::new(),
+                run_order: Vec::new(),
+                sidebar: None,
                 workspace: None,
                 artifact_targets: BTreeMap::new(),
                 latest_quote: None,
@@ -122,6 +132,7 @@ impl SharedAgentWorkbench {
             background_note: Arc::new(Mutex::new(None)),
             last_observed_bg_revision: Rc::new(Cell::new(0)),
             last_observed_run_revision: Rc::new(Cell::new(0)),
+            last_observed_sidebar_revision: Rc::new(Cell::new(0)),
             last_observed_ws_revision: Rc::new(Cell::new(0)),
             last_observed_aux_revision: Rc::new(Cell::new(0)),
         }
@@ -139,23 +150,95 @@ impl SharedAgentWorkbench {
         self.wake_hub.wake();
     }
 
+    fn active_run_from_inner(inner: &WorkbenchInner) -> Option<Arc<RunWorkbenchBinding>> {
+        inner
+            .active_endpoint_id
+            .as_ref()
+            .and_then(|id| inner.run_bindings.get(id))
+            .or_else(|| {
+                inner
+                    .run_order
+                    .first()
+                    .and_then(|id| inner.run_bindings.get(id))
+            })
+            .cloned()
+    }
+
     pub fn attach_run_binding(&self, binding: Arc<RunWorkbenchBinding>) {
+        let endpoint_id = binding.endpoint_id();
         let scope = binding.current_scope();
-        let rev = binding.ui_revision();
-        self.last_observed_run_revision.set(rev);
-        {
+        let (total_rev, sidebar_opt) = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(s) = scope {
+            inner
+                .run_bindings
+                .insert(endpoint_id.clone(), Arc::clone(&binding));
+            if !inner.run_order.contains(&endpoint_id) {
+                inner.run_order.push(endpoint_id.clone());
+            }
+            let is_active = match inner.active_endpoint_id.as_deref() {
+                None => {
+                    inner.active_endpoint_id = Some(endpoint_id.clone());
+                    true
+                }
+                Some(active) => active == endpoint_id,
+            };
+            if is_active && let Some(s) = scope {
                 inner.active_session = Some(s.address());
             }
-            inner.run = Some(binding);
             inner.revision = inner.revision.saturating_add(1);
+            let total_rev = inner
+                .run_bindings
+                .values()
+                .fold(0u64, |acc, r| acc.wrapping_add(r.ui_revision()));
+            (total_rev, inner.sidebar.clone())
+        };
+        if let Some(sb) = sidebar_opt {
+            sb.register_run_binding(binding);
         }
+        self.last_observed_run_revision.set(total_rev);
         self.notify_wakes();
     }
 
     pub fn run_binding(&self) -> Option<Arc<RunWorkbenchBinding>> {
-        self.inner.borrow().run.clone()
+        let inner = self.inner.borrow();
+        Self::active_run_from_inner(&inner)
+    }
+
+    pub fn run_binding_for(&self, endpoint_id: &str) -> Option<Arc<RunWorkbenchBinding>> {
+        self.inner.borrow().run_bindings.get(endpoint_id).cloned()
+    }
+
+    pub fn run_bindings(&self) -> Vec<Arc<RunWorkbenchBinding>> {
+        let inner = self.inner.borrow();
+        inner
+            .run_order
+            .iter()
+            .filter_map(|id| inner.run_bindings.get(id).cloned())
+            .collect()
+    }
+
+    pub fn attach_sidebar_binding(&self, binding: Arc<SidebarWorkbenchBinding>) {
+        let existing_runs: Vec<Arc<RunWorkbenchBinding>> = {
+            let mut inner = self.inner.borrow_mut();
+            let runs = inner
+                .run_order
+                .iter()
+                .filter_map(|id| inner.run_bindings.get(id).cloned())
+                .collect();
+            inner.sidebar = Some(Arc::clone(&binding));
+            inner.revision = inner.revision.saturating_add(1);
+            runs
+        };
+        for run in existing_runs {
+            binding.register_run_binding(run);
+        }
+        self.last_observed_sidebar_revision
+            .set(binding.ui_revision());
+        self.notify_wakes();
+    }
+
+    pub fn sidebar_binding(&self) -> Option<Arc<SidebarWorkbenchBinding>> {
+        self.inner.borrow().sidebar.clone()
     }
 
     pub fn attach_workspace_binding(&self, binding: Arc<WorkspaceBinding>) {
@@ -286,17 +369,22 @@ impl SharedAgentWorkbench {
         let bg_rev = self
             .background_revision
             .load(std::sync::atomic::Ordering::Acquire);
-        let (run_opt, ws_opt, settings_opt, child_list, side_list) = {
+        let (run_list, active_run, sidebar_opt, ws_opt, settings_opt, child_list, side_list) = {
             let inner = self.inner.borrow();
             (
-                inner.run.clone(),
+                inner.run_bindings.values().cloned().collect::<Vec<_>>(),
+                Self::active_run_from_inner(&inner),
+                inner.sidebar.clone(),
                 inner.workspace.clone(),
                 inner.harness_settings.clone(),
                 inner.child_runs.values().cloned().collect::<Vec<_>>(),
                 inner.sidechats.values().cloned().collect::<Vec<_>>(),
             )
         };
-        let run_rev = run_opt.as_ref().map_or(0, |r| r.ui_revision());
+        let run_rev = run_list
+            .iter()
+            .fold(0u64, |acc, r| acc.wrapping_add(r.ui_revision()));
+        let sidebar_rev = sidebar_opt.as_ref().map_or(0, |s| s.ui_revision());
         let ws_rev = ws_opt.as_ref().map_or(0, |w| w.ui_revision());
         let mut aux_rev = settings_opt.as_ref().map_or(0, |s| s.ui_revision());
         for c in child_list {
@@ -308,12 +396,14 @@ impl SharedAgentWorkbench {
 
         let bg_changed = bg_rev != self.last_observed_bg_revision.get();
         let run_changed = run_rev != self.last_observed_run_revision.get();
+        let sidebar_changed = sidebar_rev != self.last_observed_sidebar_revision.get();
         let ws_changed = ws_rev != self.last_observed_ws_revision.get();
         let aux_changed = aux_rev != self.last_observed_aux_revision.get();
 
-        if bg_changed || run_changed || ws_changed || aux_changed {
+        if bg_changed || run_changed || sidebar_changed || ws_changed || aux_changed {
             self.last_observed_bg_revision.set(bg_rev);
             self.last_observed_run_revision.set(run_rev);
+            self.last_observed_sidebar_revision.set(sidebar_rev);
             self.last_observed_ws_revision.set(ws_rev);
             self.last_observed_aux_revision.set(aux_rev);
             let mut inner = self.inner.borrow_mut();
@@ -329,7 +419,7 @@ impl SharedAgentWorkbench {
                     .background_text_updates
                     .insert("background_status".to_owned(), note);
             }
-            if let Some(scope_addr) = run_opt.as_ref().and_then(|r| r.active_session_address()) {
+            if let Some(scope_addr) = active_run.as_ref().and_then(|r| r.active_session_address()) {
                 inner.active_session = Some(scope_addr);
             }
             return inner.revision;
@@ -420,10 +510,25 @@ impl SharedAgentWorkbench {
         }
     }
 
+    pub fn select_session(&self, address: SessionAddress) {
+        let Some(target_run) = self.run_binding_for(&address.endpoint_id) else {
+            return;
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_endpoint_id = Some(address.endpoint_id.clone());
+        }
+        target_run.select_session(&address.session_id);
+        self.set_active_session(address);
+    }
+
     pub fn set_active_session(&self, address: SessionAddress) {
         {
             let mut inner = self.inner.borrow_mut();
             let changed = inner.active_session.as_ref() != Some(&address);
+            if inner.run_bindings.contains_key(&address.endpoint_id) {
+                inner.active_endpoint_id = Some(address.endpoint_id.clone());
+            }
             inner.active_session = Some(address.clone());
             if changed {
                 inner.revision = inner.revision.saturating_add(1);

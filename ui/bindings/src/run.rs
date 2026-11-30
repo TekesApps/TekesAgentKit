@@ -10,7 +10,8 @@ use std::{
 use tekes_agent_contract::{ComposerAnnotation, PromptMode, Result, SessionAddress};
 use tekes_agent_presentation::{
     ActionablePrompt, ComposerArtifact, ComposerDestination, RunController, RunScope, RunSnapshot,
-    SummaryFacts, TranscriptDocument, canonical_session_title, thread_activity,
+    SidebarEndpointSource, SidebarPreferences, SidebarProjection, SummaryFacts, TranscriptDocument,
+    canonical_session_title, project_sidebar, thread_activity,
 };
 use tekes_agent_session::{
     ConnectionState, MemoryProjectionStore, SessionHistoryLease, SessionProjection, SessionRuntime,
@@ -716,6 +717,38 @@ impl RunWorkbenchBinding {
 
     pub fn endpoint_id(&self) -> String {
         self.ui.lock().expect("run ui lock").endpoint_id.clone()
+    }
+
+    pub fn endpoint_label(&self) -> String {
+        let product = self.runtime.inspect(|s| {
+            s.host
+                .as_ref()
+                .map(|h| h.product.name.trim().to_owned())
+                .filter(|n| !n.is_empty())
+        });
+        product.unwrap_or_else(|| self.endpoint_id())
+    }
+
+    pub fn harness_kind(&self) -> String {
+        let lower_id = self.endpoint_id().to_ascii_lowercase();
+        let lower_label = self.endpoint_label().to_ascii_lowercase();
+        if lower_id.contains("pi") || lower_label == "pi" {
+            "pi".to_owned()
+        } else if lower_id.contains("dsh") || lower_label.contains("deepseek") {
+            "dsh".to_owned()
+        } else {
+            "native".to_owned()
+        }
+    }
+
+    pub fn supports_harness_archive(&self) -> bool {
+        self.runtime
+            .inspect(|s| s.endpoint_capabilities.supports("session.archive"))
+    }
+
+    pub fn supports_harness_unarchive(&self) -> bool {
+        self.runtime
+            .inspect(|s| s.endpoint_capabilities.supports("session.unarchive"))
     }
 
     pub fn ui_revision(&self) -> u64 {
@@ -1991,6 +2024,139 @@ impl RunWorkbenchBinding {
                 .await;
             wake.wake();
         });
+    }
+
+    pub fn effective_sidebar_snapshot(&self) -> MemoryProjectionStore {
+        let (endpoint_id, pending_renames, pending_archive_ops) = {
+            let ui = self.ui.lock().expect("run ui lock");
+            (
+                ui.endpoint_id.clone(),
+                ui.pending_renames.clone(),
+                ui.pending_archive_ops.clone(),
+            )
+        };
+        let mut store = (*self.runtime.snapshot()).clone();
+        if store.endpoint_id.is_empty() {
+            store.endpoint_id = endpoint_id;
+        }
+        let archive_overrides: Vec<(String, ArchiveTargetState)> = pending_archive_ops
+            .iter()
+            .filter_map(|(id, pending)| {
+                let (present, authoritative_archived) = authoritative_archived_info(&store, id);
+                (!pending_archive_is_retired_fields(
+                    pending,
+                    store.connection_epoch,
+                    present,
+                    authoritative_archived,
+                ))
+                .then_some((id.clone(), pending.target))
+            })
+            .collect();
+        let connection_epoch = store.connection_epoch;
+        for (id, projection) in &mut store.sessions {
+            let auth_title = authoritative_title_info(projection);
+            if let Some(pending) = pending_renames.get(id)
+                && !pending_rename_is_retired_fields(
+                    pending,
+                    connection_epoch,
+                    auth_title.as_ref().map(|(t, s)| (t.as_str(), *s)),
+                )
+                && let Some(summary) = &mut projection.summary
+            {
+                summary["title"] = Value::String(pending.title.clone());
+                projection.projections.remove("title");
+            }
+        }
+        for (id, target) in archive_overrides {
+            match target {
+                ArchiveTargetState::Archived => {
+                    if !store
+                        .archived_session_ids
+                        .iter()
+                        .any(|existing| existing == &id)
+                    {
+                        store.archived_session_ids.push(id.clone());
+                    }
+                    if let Some(summary) = store
+                        .sessions
+                        .get_mut(&id)
+                        .and_then(|projection| projection.summary.as_mut())
+                    {
+                        summary["status"] = Value::String("archived".to_owned());
+                    }
+                }
+                ArchiveTargetState::Active => {
+                    store
+                        .archived_session_ids
+                        .retain(|existing| existing != &id);
+                    if let Some(summary) = store
+                        .sessions
+                        .get_mut(&id)
+                        .and_then(|projection| projection.summary.as_mut())
+                        && summary.get("status").and_then(Value::as_str) == Some("archived")
+                    {
+                        summary["status"] = Value::String("active".to_owned());
+                    }
+                }
+            }
+        }
+        store
+    }
+
+    pub fn local_pins(&self) -> BTreeSet<String> {
+        self.ui.lock().expect("run ui lock").local_pins.clone()
+    }
+
+    pub fn has_pending_archive_op(&self, session_id: &str) -> bool {
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .pending_archive_ops
+            .contains_key(session_id)
+    }
+
+    pub fn sidebar_projection(&self, preferences: &SidebarPreferences) -> SidebarProjection {
+        let store = self.effective_sidebar_snapshot();
+        let endpoint_label = self.endpoint_label();
+        let harness_kind = self.harness_kind();
+        let (local_pins, search_query, filter_pinned) = {
+            let ui = self.ui.lock().expect("run ui lock");
+            (
+                ui.local_pins.clone(),
+                ui.search_query.clone(),
+                matches!(ui.filter_mode, SidebarFilterMode::Pinned),
+            )
+        };
+        let pinned_addresses: BTreeSet<SessionAddress> = local_pins
+            .into_iter()
+            .map(|sid| SessionAddress {
+                endpoint_id: store.endpoint_id.clone(),
+                session_id: sid,
+            })
+            .collect();
+        let application_archived = BTreeSet::new();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut projection = project_sidebar(
+            &[SidebarEndpointSource {
+                endpoint_id: &store.endpoint_id,
+                endpoint_label: &endpoint_label,
+                harness_kind: &harness_kind,
+                store: &store,
+                application_archived: &application_archived,
+            }],
+            &pinned_addresses,
+            preferences,
+            &search_query,
+            now_ms,
+        );
+        if filter_pinned {
+            projection.groups.clear();
+            projection.archived = None;
+        }
+        projection
     }
 
     pub fn sidebar_rows(&self) -> Vec<SidebarSessionRow> {
