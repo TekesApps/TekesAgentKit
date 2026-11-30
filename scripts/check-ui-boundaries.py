@@ -240,12 +240,56 @@ def check_ui_boundaries(root: Path) -> None:
     assert lock["kind"] == "published-git-revision", "ui must use published-git-revision pin"
     assert lock["repository"] == "https://github.com/TekesApps/TekesUI.git"
     assert re.fullmatch(r"[0-9a-f]{40}", lock["rev"]), "invalid TekesUI commit SHA"
+    pin_type = lock.get("pinType")
+    assert pin_type in {"exact-commit", "annotated-tag"}, (
+        f"tekesui-source.json pinType must be 'exact-commit' or 'annotated-tag', got {pin_type!r}"
+    )
+    if pin_type == "exact-commit":
+        assert lock.get("tag") is None, (
+            f"exact-commit TekesUI pin must keep tag=null (do not conflate old release tag with {lock['rev']}), got {lock.get('tag')!r}"
+        )
+    else:
+        assert isinstance(lock.get("tag"), str) and lock["tag"].strip(), (
+            "annotated-tag TekesUI pin requires non-empty tag"
+        )
 
+    expected_ui_deps: set[str] = set()
     for name, dependency in workspace["dependencies"].items():
         if name.startswith("tekes-ui-"):
+            expected_ui_deps.add(name)
             assert dependency.get("git") == lock["repository"], f"{name} git mismatch"
             assert dependency.get("rev") == lock["rev"], f"{name} rev mismatch"
             assert "path" not in dependency and "branch" not in dependency, f"{name} must not use path/branch"
+
+    lockfile_path = ui / "Cargo.lock"
+    assert lockfile_path.is_file(), "ui/Cargo.lock must exist"
+    expected_lock_source = f"git+{lock['repository']}?rev={lock['rev']}#{lock['rev']}"
+    locked_sources: dict[str, list[str]] = {}
+    cur_name: str | None = None
+    cur_source: str | None = None
+    for raw_line in lockfile_path.read_text().splitlines() + ["[[package]]"]:
+        stripped = raw_line.strip()
+        if stripped == "[[package]]":
+            if cur_name and cur_name.startswith("tekes-ui-"):
+                locked_sources.setdefault(cur_name, []).append(cur_source or "")
+            cur_name = None
+            cur_source = None
+            continue
+        m_name = re.fullmatch(r'name = "([^"]+)"', stripped)
+        if m_name:
+            cur_name = m_name.group(1)
+            continue
+        m_source = re.fullmatch(r'source = "([^"]+)"', stripped)
+        if m_source:
+            cur_source = m_source.group(1)
+    assert expected_ui_deps.issubset(locked_sources), (
+        f"ui/Cargo.lock missing tekes-ui-* packages: {sorted(expected_ui_deps - set(locked_sources))}"
+    )
+    for pkg_name, sources in locked_sources.items():
+        assert len(sources) == 1, f"duplicate ui/Cargo.lock versions for {pkg_name}: {sources}"
+        assert sources[0] == expected_lock_source, (
+            f"ui/Cargo.lock source mismatch for {pkg_name}: {sources[0]} != {expected_lock_source}"
+        )
 
     for member in EXPECTED_MEMBERS:
         manifest = load_toml((ui / member / "Cargo.toml").read_text())
@@ -295,8 +339,13 @@ def main() -> None:
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
     check_ui_boundaries(args.root)
-    tag = json.loads((args.root / "ui/tekesui-source.json").read_text())["tag"]
-    print(f"UI_BOUNDARIES_OK static-only; TekesUI {tag} pin and five-crate AppHost boundaries verified")
+    lock = json.loads((args.root / "ui/tekesui-source.json").read_text())
+    rev = lock["rev"]
+    pin_type = lock["pinType"]
+    print(
+        f"UI_BOUNDARIES_OK static-only; local ui/Cargo.toml and ui/Cargo.lock match TekesUI rev={rev} "
+        f"(pinType={pin_type}; remote tag not dereferenced) and five-crate AppHost boundaries verified"
+    )
 
 
 if __name__ == "__main__":
