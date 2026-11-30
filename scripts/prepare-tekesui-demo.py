@@ -15,14 +15,33 @@ def main() -> None:
     args = parser.parse_args()
     lock = json.loads((ROOT / "ui/tekesui-source.json").read_text())
     if lock.get("kind") == "published-git-revision":
+        pin_type = lock.get("pinType", "annotated-tag" if lock.get("tag") else "exact-commit")
         if args.source is not None:
             src = args.source.resolve(strict=True)
             head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src, text=True).strip()
-            tag = subprocess.check_output(["git", "rev-parse", f"{lock['tag']}^{{commit}}"], cwd=src, text=True).strip()
-            assert tag == lock["rev"], f"tag {lock['tag']} points to {tag}, expected {lock['rev']}"
+            subprocess.check_call(
+                ["git", "cat-file", "-e", f"{lock['rev']}^{{commit}}"],
+                cwd=src,
+            )
+            if lock.get("tag"):
+                tag = subprocess.check_output(
+                    ["git", "rev-parse", f"{lock['tag']}^{{commit}}"], cwd=src, text=True
+                ).strip()
+                assert tag == lock["rev"], (
+                    f"tag {lock['tag']} points to {tag}, expected {lock['rev']}"
+                )
             if head != lock["rev"]:
-                print(f"NOTE: local TekesUI HEAD is {head}; pin requires {lock['rev']} ({lock['tag']})")
-        print("TEKESUI_PIN_READY", lock["repository"], lock["tag"], lock["rev"])
+                print(
+                    f"NOTE: local TekesUI HEAD is {head}; pin requires {lock['rev']} "
+                    f"(pinType={pin_type}, tag={lock.get('tag')})"
+                )
+        print(
+            "TEKESUI_PIN_READY",
+            lock["repository"],
+            pin_type,
+            lock.get("tag"),
+            lock["rev"],
+        )
         return
 
     # Legacy snapshot verification fallback
