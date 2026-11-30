@@ -1,59 +1,82 @@
-//! Session Sidebar surface aligned with Tekes: navigation list with icons, minimal icon
-//! header actions (`+` new thread & collapsible Search), macOS context menu (`Pin`, `Rename`,
-//! `Archive`), and bottom `Settings` action.
+//! Grouped Session Sidebar surface aligned with Tekes: collapsible sections via
+//! `DisclosureContent` + `KeyedSelectableListContent`, view-options menu (`Group by` /
+//! `Sort by` / `Show Archived`), minimal icon header actions, per-row and per-list
+//! context menus (`Pin`, `Rename`, `Archive` / `Unarchive`) keyed by full `SessionAddress`,
+//! and bottom `Settings` action.
 
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
-use crate::ui_helpers::{caption_text, heading_text, icon_button, icon_row, icon_text_button};
-use std::collections::BTreeMap;
+use crate::ui_helpers::{
+    caption_text, heading_text, icon_button, icon_text_button, plain_icon, secondary_text,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use tekes_agent_contract::SessionAddress;
+use tekes_agent_presentation::{
+    SidebarGroup, SidebarGroupBy, SidebarGroupKey, SidebarProjection, SidebarSessionItem,
+    SidebarSessionKind, SidebarSort,
+};
 use tekes_ui_controls::{
     ButtonVariant, ScrollArea,
     composition::{
         Button, Component, ComponentId, Content, ContentActionKind, ContentActionPayload,
-        ContentActionRecord, ContentActionSource, ContentHost, ContentRole,
+        ContentActionRecord, ContentActionSource, ContentHost, ContentRole, DisclosureContent,
         KeyedSelectableListContent, ListDisplayUpdate, ListIntentKind, ListRowDisplay, MenuContent,
         MenuEntry, MenuSelection, ScrollContent, SearchCommandKind, SearchFieldContent,
-        SelectableListContent, StackContent, TextFieldContent, TextSubmitPolicy,
+        SelectableListContent, StackContent, TextContent, TextFieldContent, TextSubmitPolicy,
     },
     extended::{KeyedListItem, KeyedListSnapshot, ListBudget, ListDatasetKey, ListItemKey},
     layout::Insets,
 };
 use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SidebarFilterSelection {
-    #[default]
-    All,
-    Pinned,
-}
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SidebarRowModel {
-    pub session_id: String,
-    pub title: String,
-    pub folder: String,
-    pub activity: String,
-    pub running: bool,
-    pub pinned: bool,
-    pub archived: bool,
+pub struct SidebarViewModel {
+    pub projection: SidebarProjection,
+    pub selected_session: Option<SessionAddress>,
+    pub show_endpoint_badges: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarIntent {
-    SelectSession(String),
+    SelectSession(SessionAddress),
     CreateSession,
     SearchChanged(String),
-    FilterChanged(SidebarFilterSelection),
-    TogglePin(String),
-    RenameSession { session_id: String, title: String },
-    ArchiveSession(String),
-    UnarchiveSession(String),
+    SetGroupBy(SidebarGroupBy),
+    SetSort(SidebarSort),
+    SetGroupCollapsed {
+        group: SidebarGroupKey,
+        collapsed: bool,
+    },
+    ToggleShowArchived,
+    TogglePin(SessionAddress),
+    RenameSession {
+        address: SessionAddress,
+        title: String,
+    },
+    ArchiveSession(SessionAddress),
+    UnarchiveSession(SessionAddress),
     OpenSettings,
+}
+
+#[derive(Clone, Debug)]
+struct MountedGroup {
+    key: SidebarGroupKey,
+    label: String,
+    group_stack_id: ComponentId,
+    disc_id: ComponentId,
+    trigger_id: ComponentId,
+    title_id: ComponentId,
+    count_id: ComponentId,
+    list_id: ComponentId,
+    list_menu_id: ComponentId,
+    list_menu_bound_mount: Option<u64>,
+    item_keys: Vec<ListItemKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RowContextMenuState {
-    session_id: String,
+    address: SessionAddress,
     row_id: ComponentId,
     row_mount: u64,
     menu_id: ComponentId,
@@ -63,28 +86,40 @@ struct RowContextMenuState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenListMenu {
     open_id: Option<usize>,
-    target_sid: String,
+    list_id: ComponentId,
+    target: SessionAddress,
+    archived: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ItemMeta {
+    title: String,
     archived: bool,
 }
 
 #[derive(Debug)]
 pub struct SidebarSurface {
     next_key: u64,
-    id_to_key: BTreeMap<String, ListItemKey>,
-    key_to_id: BTreeMap<ListItemKey, String>,
-    row_archived: BTreeMap<String, bool>,
-    row_context_menus: BTreeMap<ComponentId, RowContextMenuState>,
+    id_to_key: BTreeMap<SessionAddress, ListItemKey>,
+    key_to_id: BTreeMap<ListItemKey, SessionAddress>,
+    item_meta: BTreeMap<SessionAddress, ItemMeta>,
+    visible_expanded_items: BTreeSet<SessionAddress>,
+    mounted_groups: Vec<MountedGroup>,
+    last_group_keys_sig: Option<Vec<SidebarGroupKey>>,
+    last_empty_msg: Option<&'static str>,
     last_row_sigs: BTreeMap<ListItemKey, String>,
-    last_sig: String,
-    last_selected_session: Option<String>,
-    last_menu_archived: Option<bool>,
-    open_list_menu: Option<OpenListMenu>,
-    last_consumed_list_menu_anchor: Option<u64>,
-    last_fallback_menu_target: Option<String>,
+    last_list_sigs: BTreeMap<ComponentId, String>,
+    last_menu_state: Option<(SidebarGroupBy, SidebarSort, bool)>,
+    last_selected_session: Option<SessionAddress>,
+    row_context_menus: BTreeMap<ComponentId, RowContextMenuState>,
+    last_list_menu_archived: BTreeMap<ComponentId, bool>,
+    open_list_menus: BTreeMap<ComponentId, OpenListMenu>,
+    last_consumed_list_menu_anchors: BTreeMap<ComponentId, u64>,
+    last_fallback_menu_targets: BTreeMap<ComponentId, SessionAddress>,
     last_mode: ResponsiveWidthMode,
     search_query: String,
     search_open: bool,
-    renaming_session_id: Option<String>,
+    renaming_session: Option<SessionAddress>,
 }
 
 impl Default for SidebarSurface {
@@ -99,19 +134,33 @@ impl SidebarSurface {
             next_key: 1,
             id_to_key: BTreeMap::new(),
             key_to_id: BTreeMap::new(),
-            row_archived: BTreeMap::new(),
-            row_context_menus: BTreeMap::new(),
+            item_meta: BTreeMap::new(),
+            visible_expanded_items: BTreeSet::new(),
+            mounted_groups: Vec::new(),
+            last_group_keys_sig: None,
+            last_empty_msg: None,
             last_row_sigs: BTreeMap::new(),
-            last_sig: String::new(),
+            last_list_sigs: BTreeMap::new(),
+            last_menu_state: None,
             last_selected_session: None,
-            last_menu_archived: None,
-            open_list_menu: None,
-            last_consumed_list_menu_anchor: None,
-            last_fallback_menu_target: None,
+            row_context_menus: BTreeMap::new(),
+            last_list_menu_archived: BTreeMap::new(),
+            open_list_menus: BTreeMap::new(),
+            last_consumed_list_menu_anchors: BTreeMap::new(),
+            last_fallback_menu_targets: BTreeMap::new(),
             last_mode: ResponsiveWidthMode::Expanded,
             search_query: String::new(),
             search_open: false,
-            renaming_session_id: None,
+            renaming_session: None,
+        }
+    }
+
+    fn budget() -> ListBudget {
+        ListBudget {
+            max_items: 512,
+            max_display_items: 512,
+            max_utf8_bytes: 512_000,
+            max_staging_units: 64_000,
         }
     }
 
@@ -127,16 +176,102 @@ impl SidebarSurface {
         ]
     }
 
-    fn budget() -> ListBudget {
-        ListBudget {
-            max_items: 512,
-            max_display_items: 512,
-            max_utf8_bytes: 512_000,
-            max_staging_units: 64_000,
-        }
+    fn view_menu_entries(
+        group_by: SidebarGroupBy,
+        sort: SidebarSort,
+        show_archived: bool,
+    ) -> Vec<MenuEntry> {
+        vec![
+            MenuEntry::Item {
+                value: "header:group".to_owned(),
+                label: "Group by".to_owned(),
+                checked: None,
+                disabled: true,
+            },
+            MenuEntry::Item {
+                value: "group:folder".to_owned(),
+                label: "Projects".to_owned(),
+                checked: Some(group_by == SidebarGroupBy::Folder),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "group:time".to_owned(),
+                label: "Time".to_owned(),
+                checked: Some(group_by == SidebarGroupBy::Time),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "group:activity".to_owned(),
+                label: "Status".to_owned(),
+                checked: Some(group_by == SidebarGroupBy::Activity),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "group:endpoint".to_owned(),
+                label: "Endpoint".to_owned(),
+                checked: Some(group_by == SidebarGroupBy::Endpoint),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "group:none".to_owned(),
+                label: "None (All threads)".to_owned(),
+                checked: Some(group_by == SidebarGroupBy::None),
+                disabled: false,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                value: "header:sort".to_owned(),
+                label: "Sort by".to_owned(),
+                checked: None,
+                disabled: true,
+            },
+            MenuEntry::Item {
+                value: "sort:recent".to_owned(),
+                label: "Most Recent".to_owned(),
+                checked: Some(sort == SidebarSort::RecentActivity),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "sort:titleAsc".to_owned(),
+                label: "Title (A\u{2013}Z)".to_owned(),
+                checked: Some(sort == SidebarSort::TitleAscending),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "sort:titleDesc".to_owned(),
+                label: "Title (Z\u{2013}A)".to_owned(),
+                checked: Some(sort == SidebarSort::TitleDescending),
+                disabled: false,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                value: "toggle:archived".to_owned(),
+                label: "Show Archived".to_owned(),
+                checked: Some(show_archived),
+                disabled: false,
+            },
+        ]
     }
 
     pub fn build_content() -> Content {
+        let mut view_menu = MenuContent::new("View options", Vec::new())
+            .with_trigger_content(
+                "Group and sort threads",
+                plain_icon(SIDEBAR_VIEW_MENU_ICON_ID, "tekes-sort"),
+            )
+            .expect("valid sidebar view menu trigger");
+        view_menu.set_trigger_variant(ButtonVariant::Quiet);
+        view_menu.set_trigger_transparent_chrome(true);
+        view_menu.set_trigger_toolbar_icon_slot(true);
+        view_menu.set_trigger_help(Some("Group and sort threads".to_owned()));
+        view_menu
+            .set_entries(Self::view_menu_entries(
+                SidebarGroupBy::Folder,
+                SidebarSort::RecentActivity,
+                false,
+            ))
+            .expect("valid sidebar view menu entries");
+
         let new_btn = icon_button(SIDEBAR_NEW_ICON_ID, "tekes-new", "New thread");
         let search_toggle = icon_button(SIDEBAR_SEARCH_ICON_ID, "tekes-search", "Search threads");
 
@@ -145,6 +280,7 @@ impl SidebarSurface {
             StackContent::horizontal(
                 Spacing::Micro.value(),
                 vec![
+                    Content::new(SIDEBAR_VIEW_MENU_ID, view_menu),
                     Content::new(SIDEBAR_NEW_BTN_ID, new_btn),
                     Content::new(SIDEBAR_SEARCH_TOGGLE_BTN_ID, search_toggle),
                 ],
@@ -165,27 +301,12 @@ impl SidebarSurface {
             StackContent::vertical(0.0, Vec::new()),
         );
 
-        let section_caption = Content::new(SIDEBAR_SECTION_CAPTION_ID, caption_text("Projects"));
+        let groups_stack = Content::new(
+            SIDEBAR_GROUPS_STACK_ID,
+            StackContent::vertical(Spacing::Tight.value(), Vec::new()),
+        );
 
-        let initial_snap = KeyedListSnapshot {
-            dataset: ListDatasetKey(1),
-            items: Vec::new(),
-            display_items: Vec::new(),
-        };
-        let mut initial_rows = Vec::new();
-        let mut list = SelectableListContent::keyed(
-            "Sessions",
-            &initial_snap,
-            &mut initial_rows,
-            Self::budget(),
-        )
-        .expect("initial empty keyed list");
-        list.set_navigation_layout(true);
-        list.set_navigation_selection_fill_only(true);
-
-        let list_scroll =
-            ScrollContent::new(ScrollArea::default(), Content::new(SIDEBAR_LIST_ID, list))
-                .scrollbar(true);
+        let list_scroll = ScrollContent::new(ScrollArea::default(), groups_stack).scrollbar(true);
 
         let rename_slot = Content::new(
             SIDEBAR_RENAME_ROW_ID,
@@ -215,7 +336,6 @@ impl SidebarSurface {
             vec![
                 top_bar,
                 search_slot,
-                section_caption,
                 Content::new(SIDEBAR_LIST_SCROLL_ID, list_scroll),
                 rename_slot,
                 Content::new(SIDEBAR_SETTINGS_BTN_ID, settings_btn),
@@ -227,23 +347,37 @@ impl SidebarSurface {
         .into_content_with_padding(SIDEBAR_ROOT_ID, Insets::new(12.0, 12.0, 12.0, 12.0))
     }
 
-    pub fn bind_context_menu(host: &mut ContentHost) {
-        let _ = host.bind_context_menu(SIDEBAR_LIST_ID, SIDEBAR_CONTEXT_MENU_ID);
-    }
+    /// Context menus are bound per-row and per-group-list inside `sync()`.
+    /// Kept as a public entry point for callers upgrading from flat list binding.
+    pub fn bind_context_menu(_host: &mut ContentHost) {}
 
-    /// Context menu `ComponentId` bound to `session_id`'s rendered row, if currently mounted.
-    pub fn row_context_menu_id(&self, session_id: &str) -> Option<ComponentId> {
+    /// Context menu `ComponentId` bound to `address`'s rendered row, if currently mounted.
+    pub fn row_context_menu_id(&self, address: &SessionAddress) -> Option<ComponentId> {
         self.row_context_menus
             .values()
-            .find(|state| state.session_id == session_id)
+            .find(|state| &state.address == address)
             .map(|state| state.menu_id)
     }
 
-    /// Currently open context menu `ComponentId` (row-targeted or list-level), if any.
+    /// Mounted group `KeyedSelectableListContent` IDs in visual order.
+    pub fn group_list_ids(&self) -> Vec<ComponentId> {
+        self.mounted_groups.iter().map(|g| g.list_id).collect()
+    }
+
+    /// Context menu `ComponentId` bound to a group's `KeyedSelectableListContent` ID.
+    pub fn list_context_menu_id(&self, list_id: ComponentId) -> Option<ComponentId> {
+        self.mounted_groups
+            .iter()
+            .find(|g| g.list_id == list_id)
+            .map(|g| g.list_menu_id)
+    }
+
+    /// Currently open context menu `ComponentId` (row-targeted or group-list-level), if any.
     pub fn open_context_menu_id(&self, host: &ContentHost) -> Option<ComponentId> {
         self.row_context_menus
             .keys()
             .copied()
+            .chain(self.mounted_groups.iter().map(|g| g.list_menu_id))
             .chain(std::iter::once(SIDEBAR_CONTEXT_MENU_ID))
             .find(|menu_id| {
                 host.get(*menu_id)
@@ -252,22 +386,89 @@ impl SidebarSurface {
             })
     }
 
-    fn key_for(&mut self, session_id: &str) -> ListItemKey {
-        if let Some(existing) = self.id_to_key.get(session_id) {
+    fn key_for(&mut self, address: &SessionAddress) -> ListItemKey {
+        if let Some(existing) = self.id_to_key.get(address) {
             return *existing;
         }
         let key = ListItemKey(self.next_key);
         self.next_key += 1;
-        self.id_to_key.insert(session_id.to_owned(), key);
-        self.key_to_id.insert(key, session_id.to_owned());
+        self.id_to_key.insert(address.clone(), key);
+        self.key_to_id.insert(key, address.clone());
         key
+    }
+
+    fn icon_for(item: &SidebarSessionItem) -> &'static str {
+        if item.activity.status == "running" {
+            "tekes-progress"
+        } else if item.activity.status == "waitingForInput" {
+            "tekes-warning-fill"
+        } else if item.pinned {
+            "tekes-pinned"
+        } else if item.archived {
+            "tekes-archive"
+        } else if item.kind == SidebarSessionKind::DurableFork {
+            "tekes-fork"
+        } else {
+            "tekes-side-chat"
+        }
+    }
+
+    fn display_title_for(item: &SidebarSessionItem) -> String {
+        if item.archived {
+            format!("{} (Archived)", item.title)
+        } else {
+            item.title.clone()
+        }
+    }
+
+    fn badge_for(item: &SidebarSessionItem, view_model: &SidebarViewModel) -> Option<String> {
+        if !view_model.show_endpoint_badges
+            || view_model.projection.group_by == SidebarGroupBy::Endpoint
+        {
+            return None;
+        }
+        let trimmed = item.endpoint_label.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.graphemes(true).count() > 10 {
+            let truncated: String = trimmed.graphemes(true).take(9).collect();
+            Some(format!("{truncated}\u{2026}"))
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    fn row_content(
+        key: ListItemKey,
+        icon_name: &str,
+        title: String,
+        endpoint_badge: Option<&str>,
+    ) -> Content {
+        let decor_base = SIDEBAR_ROW_DECOR_BASE + key.0 * 4;
+        let row_id = ComponentId(decor_base);
+        let icon_id = ComponentId(decor_base + 1);
+        let title_id = ComponentId(decor_base + 2);
+        let badge_id = ComponentId(decor_base + 3);
+        let mut children = vec![
+            plain_icon(icon_id, icon_name),
+            Content::new(title_id, TextContent::new(title)),
+        ];
+        if let Some(badge) = endpoint_badge {
+            children.push(Content::new(badge_id, caption_text(badge)));
+        }
+        Content::new(
+            row_id,
+            StackContent::horizontal(Spacing::Tight.value(), children)
+                .with_flexible_child(title_id),
+        )
     }
 
     fn set_search_visible(&self, host: &mut ContentHost, visible: bool) {
         let is_mounted = host.get(SIDEBAR_SEARCH_ID).is_some();
         if visible && !is_mounted {
             let mut search = SearchFieldContent::new("Search threads", &self.search_query);
-            search.set_placeholder(Some("Search threads…".to_owned()));
+            search.set_placeholder(Some("Search threads\u{2026}".to_owned()));
             replace_stack_children(
                 host,
                 SIDEBAR_SEARCH_SLOT_ID,
@@ -284,10 +485,10 @@ impl SidebarSurface {
             let mut input = TextFieldContent::new("Thread name", initial_title);
             input.show_metadata = false;
             input.submit_policy = TextSubmitPolicy::Enter;
-            input.set_placeholder(Some("Rename thread…".to_owned()));
+            input.set_placeholder(Some("Rename thread\u{2026}".to_owned()));
             let mut save_btn = Button::new("Save");
             save_btn.set_variant(ButtonVariant::Primary);
-            let mut cancel_btn = Button::new("×").with_accessible_name("Cancel rename");
+            let mut cancel_btn = Button::new("\u{00d7}").with_accessible_name("Cancel rename");
             cancel_btn.set_variant(ButtonVariant::Quiet);
             if let Some(slot) = host
                 .get_mut(SIDEBAR_RENAME_ROW_ID)
@@ -316,40 +517,58 @@ impl SidebarSurface {
         }
     }
 
+    fn ordered_groups(projection: &SidebarProjection) -> Vec<&SidebarGroup> {
+        projection
+            .pinned
+            .iter()
+            .chain(projection.groups.iter())
+            .chain(projection.archived.iter())
+            .filter(|g| !g.items.is_empty())
+            .collect()
+    }
+
     fn resolve_list_context_target(
         &self,
         host: &ContentHost,
-        selected_session_id: Option<&str>,
-    ) -> Option<String> {
-        host.get(SIDEBAR_LIST_ID)
+        mounted: &MountedGroup,
+        selected_session: Option<&SessionAddress>,
+    ) -> Option<SessionAddress> {
+        host.get(mounted.list_id)
             .and_then(|c| c.component::<KeyedSelectableListContent>())
             .and_then(|list| list.focused_key().or_else(|| list.selected_key()))
+            .filter(|key| mounted.item_keys.contains(key))
             .and_then(|key| self.key_to_id.get(&key))
-            .filter(|sid| self.row_archived.contains_key(*sid))
+            .filter(|addr| self.item_meta.contains_key(*addr))
             .cloned()
             .or_else(|| {
-                selected_session_id
-                    .filter(|sid| self.row_archived.contains_key(*sid))
-                    .map(str::to_owned)
+                selected_session
+                    .filter(|addr| {
+                        self.item_meta.contains_key(*addr)
+                            && self
+                                .id_to_key
+                                .get(*addr)
+                                .is_some_and(|key| mounted.item_keys.contains(key))
+                    })
+                    .cloned()
             })
     }
 
-    fn retire_list_context_menu(host: &mut ContentHost) {
-        if host
-            .bind_context_menu(SIDEBAR_LIST_ID, SIDEBAR_CONTEXT_MENU_ID)
-            .is_err()
+    fn retire_list_context_menu(
+        host: &mut ContentHost,
+        list_id: ComponentId,
+        list_menu_id: ComponentId,
+    ) {
+        if host.bind_context_menu(list_id, list_menu_id).is_err()
             && let Some(menu) = host
-                .get_mut(SIDEBAR_CONTEXT_MENU_ID)
+                .get_mut(list_menu_id)
                 .and_then(|c| c.component_mut::<MenuContent>())
         {
             menu.close();
         }
     }
 
-    fn list_menu_open_identity(host: &ContentHost) -> Option<usize> {
-        let menu = host
-            .get(SIDEBAR_CONTEXT_MENU_ID)
-            .and_then(|c| c.component::<MenuContent>())?;
+    fn list_menu_open_identity(host: &ContentHost, list_menu_id: ComponentId) -> Option<usize> {
+        let menu = host.get(list_menu_id)?.component::<MenuContent>()?;
         if !menu.is_open() {
             return None;
         }
@@ -359,36 +578,51 @@ impl SidebarSurface {
             .map(|part| part.index)
     }
 
-    fn observe_open_list_menu(&mut self, host: &ContentHost, selected_session_id: Option<&str>) {
-        let is_open = host
-            .get(SIDEBAR_CONTEXT_MENU_ID)
-            .and_then(|c| c.component::<MenuContent>())
-            .is_some_and(MenuContent::is_open);
-        if !is_open {
-            self.open_list_menu = None;
-            return;
-        }
-        let current_open_id = Self::list_menu_open_identity(host);
-        match &mut self.open_list_menu {
-            Some(open) if open.open_id.is_some() && open.open_id == current_open_id => {}
-            Some(open) if open.open_id.is_none() => {
-                if current_open_id.is_some() {
-                    open.open_id = current_open_id;
-                }
+    fn observe_open_list_menus(
+        &mut self,
+        host: &ContentHost,
+        selected_session: Option<&SessionAddress>,
+    ) {
+        let mounted = self.mounted_groups.clone();
+        self.open_list_menus
+            .retain(|menu_id, _| mounted.iter().any(|g| &g.list_menu_id == menu_id));
+
+        for group in &mounted {
+            let is_open = host
+                .get(group.list_menu_id)
+                .and_then(|c| c.component::<MenuContent>())
+                .is_some_and(MenuContent::is_open);
+            if !is_open {
+                self.open_list_menus.remove(&group.list_menu_id);
+                continue;
             }
-            _ => {
-                self.open_list_menu =
-                    self.resolve_list_context_target(host, selected_session_id)
-                        .or_else(|| self.last_fallback_menu_target.clone())
-                        .and_then(|target_sid| {
-                            self.row_archived.get(&target_sid).copied().map(|archived| {
-                                OpenListMenu {
-                                    open_id: current_open_id,
-                                    target_sid,
-                                    archived,
-                                }
-                            })
-                        });
+            let current_open_id = Self::list_menu_open_identity(host, group.list_menu_id);
+            match self.open_list_menus.get_mut(&group.list_menu_id) {
+                Some(open) if open.open_id.is_some() && open.open_id == current_open_id => {}
+                Some(open) if open.open_id.is_none() => {
+                    if current_open_id.is_some() {
+                        open.open_id = current_open_id;
+                    }
+                }
+                _ => {
+                    if let Some(target) = self
+                        .resolve_list_context_target(host, group, selected_session)
+                        .or_else(|| self.last_fallback_menu_targets.get(&group.list_id).cloned())
+                        && let Some(meta) = self.item_meta.get(&target)
+                    {
+                        self.open_list_menus.insert(
+                            group.list_menu_id,
+                            OpenListMenu {
+                                open_id: current_open_id,
+                                list_id: group.list_id,
+                                target,
+                                archived: meta.archived,
+                            },
+                        );
+                    } else {
+                        self.open_list_menus.remove(&group.list_menu_id);
+                    }
+                }
             }
         }
     }
@@ -396,110 +630,428 @@ impl SidebarSurface {
     pub fn sync(
         &mut self,
         host: &mut ContentHost,
-        rows: &[SidebarRowModel],
-        selected_session_id: Option<&str>,
-        _filter: SidebarFilterSelection,
+        view_model: &SidebarViewModel,
         width_mode: ResponsiveWidthMode,
     ) {
         self.last_mode = width_mode;
 
         let previous_selected = self.last_selected_session.clone();
-        self.observe_open_list_menu(host, previous_selected.as_deref());
+        self.observe_open_list_menus(host, previous_selected.as_ref());
 
         let show_search = self.search_open || !self.search_query.is_empty();
         self.set_search_visible(host, show_search);
 
-        let mut sig = String::new();
-        let mut new_row_sigs = BTreeMap::new();
-        let mut list_items = Vec::with_capacity(rows.len());
-        let mut display_items = Vec::with_capacity(rows.len());
-        let mut display_rows = Vec::with_capacity(rows.len());
-
-        self.row_archived.clear();
-        for row in rows {
-            self.row_archived
-                .insert(row.session_id.clone(), row.archived);
-            let key = self.key_for(&row.session_id);
-            let icon_name = if row.running {
-                "tekes-progress"
-            } else if row.pinned {
-                "tekes-pinned"
-            } else if row.archived {
-                "tekes-archive"
-            } else {
-                "tekes-side-chat"
-            };
-            let title = if row.archived {
-                format!("{} (Archived)", row.title)
-            } else {
-                row.title.clone()
-            };
-            let row_sig = format!("{}:{}:{icon_name}:{}", key.0, row.folder, title);
-            sig.push_str(&row_sig);
-            sig.push('|');
-            list_items.push(KeyedListItem {
-                key,
-                name: title.clone(),
-            });
-            display_items.push(key);
-            let display = if self.last_row_sigs.get(&key) == Some(&row_sig) {
-                ListDisplayUpdate::Keep
-            } else {
-                let decor_base = SIDEBAR_ROW_DECOR_BASE + key.0 * 4;
-                ListDisplayUpdate::Replace(icon_row(
-                    ComponentId(decor_base),
-                    ComponentId(decor_base + 1),
-                    ComponentId(decor_base + 2),
-                    icon_name,
-                    title,
-                ))
-            };
-            new_row_sigs.insert(key, row_sig);
-            display_rows.push(ListRowDisplay {
-                key,
-                row_id: ComponentId(SIDEBAR_ROW_BASE + key.0),
-                display,
-            });
+        let menu_state = (
+            view_model.projection.group_by,
+            view_model.projection.sort,
+            view_model.projection.show_archived,
+        );
+        if self.last_menu_state != Some(menu_state) {
+            if let Some(menu) = host
+                .get_mut(SIDEBAR_VIEW_MENU_ID)
+                .and_then(|c| c.component_mut::<MenuContent>())
+            {
+                let _ = menu.set_entries(Self::view_menu_entries(
+                    menu_state.0,
+                    menu_state.1,
+                    menu_state.2,
+                ));
+            }
+            self.last_menu_state = Some(menu_state);
         }
 
-        let mut list_replaced = false;
-        if sig != self.last_sig {
-            let snap = KeyedListSnapshot {
-                dataset: ListDatasetKey(1),
-                items: list_items,
-                display_items,
-            };
-            if host
-                .replace_keyed_list(SIDEBAR_LIST_ID, &snap, &mut display_rows, None)
-                .is_ok()
-            {
-                self.last_sig = sig;
-                self.last_row_sigs = new_row_sigs;
-                list_replaced = true;
+        let groups = Self::ordered_groups(&view_model.projection);
+        let empty_msg = if self.search_query.trim().is_empty() {
+            "No threads yet"
+        } else {
+            "No matching threads"
+        };
+
+        self.item_meta.clear();
+        self.visible_expanded_items.clear();
+        for group in &groups {
+            for item in &group.items {
+                self.item_meta.insert(
+                    item.address.clone(),
+                    ItemMeta {
+                        title: item.title.clone(),
+                        archived: item.archived,
+                    },
+                );
+                if !group.collapsed {
+                    self.visible_expanded_items.insert(item.address.clone());
+                }
             }
         }
 
-        let sel_owned = selected_session_id.map(str::to_owned);
-        if list_replaced || self.last_selected_session != sel_owned {
-            let key = sel_owned
-                .as_deref()
-                .and_then(|id| self.id_to_key.get(id).copied());
-            let _ = host.set_keyed_list_selection(SIDEBAR_LIST_ID, key);
-            self.last_selected_session = sel_owned;
+        let group_keys: Vec<SidebarGroupKey> = groups.iter().map(|g| g.key.clone()).collect();
+        let structure_changed = if groups.is_empty() {
+            self.last_empty_msg != Some(empty_msg) || self.last_group_keys_sig.is_some()
+        } else {
+            self.last_group_keys_sig.as_ref() != Some(&group_keys)
+        };
+
+        let mut list_replaced_any = false;
+        if structure_changed {
+            // Clean up any open menus & dynamic row/list context menus before replacing groups.
+            self.open_list_menus.clear();
+            let old_menus: Vec<ComponentId> = self
+                .row_context_menus
+                .keys()
+                .copied()
+                .chain(
+                    self.mounted_groups
+                        .iter()
+                        .filter(|g| g.list_menu_id != SIDEBAR_CONTEXT_MENU_ID)
+                        .map(|g| g.list_menu_id),
+                )
+                .collect();
+            self.row_context_menus.clear();
+            self.last_list_menu_archived.clear();
+            self.last_row_sigs.clear();
+            self.last_list_sigs.clear();
+            for menu_id in old_menus {
+                let _ = host.remove(menu_id);
+            }
+
+            if groups.is_empty() {
+                replace_stack_children(
+                    host,
+                    SIDEBAR_GROUPS_STACK_ID,
+                    vec![Content::new(
+                        SIDEBAR_EMPTY_STATE_ID,
+                        secondary_text(empty_msg),
+                    )],
+                );
+                self.mounted_groups.clear();
+                self.last_group_keys_sig = None;
+                self.last_empty_msg = Some(empty_msg);
+            } else {
+                let mut children = Vec::with_capacity(groups.len());
+                let mut mounted = Vec::with_capacity(groups.len());
+                for (idx, group) in groups.iter().enumerate() {
+                    let base = SIDEBAR_GROUP_DISC_BASE + (idx as u64) * 16;
+                    let disc_id = ComponentId(base);
+                    let trigger_id = ComponentId(base + 1);
+                    let header_id = ComponentId(base + 2);
+                    let title_id = ComponentId(base + 3);
+                    let count_id = ComponentId(base + 4);
+                    let list_id = ComponentId(base + 5);
+                    let list_menu_id = if idx == 0 {
+                        SIDEBAR_CONTEXT_MENU_ID
+                    } else {
+                        ComponentId(base + 6)
+                    };
+                    let group_stack_id = ComponentId(base + 7);
+                    let disc_empty_body_id = ComponentId(base + 8);
+
+                    if list_menu_id != SIDEBAR_CONTEXT_MENU_ID
+                        && let Ok(menu) = MenuContent::context_menu(
+                            "Thread actions",
+                            Self::context_menu_entries(false),
+                        )
+                    {
+                        let _ =
+                            host.insert(SIDEBAR_CONTEXT_MENUS_ID, Content::new(list_menu_id, menu));
+                    }
+
+                    let header = Content::new(
+                        header_id,
+                        StackContent::horizontal(
+                            Spacing::Tight.value(),
+                            vec![
+                                Content::new(title_id, caption_text(&group.label)),
+                                Content::new(count_id, caption_text(group.items.len().to_string())),
+                            ],
+                        )
+                        .with_flexible_child(title_id),
+                    );
+
+                    let disc = DisclosureContent::new(
+                        trigger_id,
+                        header,
+                        Content::new(disc_empty_body_id, StackContent::vertical(0.0, Vec::new())),
+                        !group.collapsed,
+                    )
+                    .with_section_header_layout()
+                    .with_trigger_focusable(false);
+
+                    let mut list_sig = String::new();
+                    let mut item_keys = Vec::with_capacity(group.items.len());
+                    let mut list_items = Vec::with_capacity(group.items.len());
+                    let mut display_rows = Vec::with_capacity(group.items.len());
+                    for item in &group.items {
+                        let key = self.key_for(&item.address);
+                        let icon_name = Self::icon_for(item);
+                        let title = Self::display_title_for(item);
+                        let badge = Self::badge_for(item, view_model);
+                        let row_sig = format!(
+                            "{}:{icon_name}:{title}:{}",
+                            key.0,
+                            badge.as_deref().unwrap_or("")
+                        );
+                        list_sig.push_str(&row_sig);
+                        list_sig.push('|');
+                        if !group.collapsed {
+                            self.last_row_sigs.insert(key, row_sig);
+                        }
+                        item_keys.push(key);
+                        list_items.push(KeyedListItem {
+                            key,
+                            name: title.clone(),
+                        });
+                        display_rows.push(ListRowDisplay {
+                            key,
+                            row_id: ComponentId(SIDEBAR_ROW_BASE + key.0),
+                            display: ListDisplayUpdate::Replace(Self::row_content(
+                                key,
+                                icon_name,
+                                title,
+                                badge.as_deref(),
+                            )),
+                        });
+                    }
+
+                    let mut group_children = vec![Content::new(disc_id, disc)];
+                    if !group.collapsed {
+                        let snap = KeyedListSnapshot {
+                            dataset: ListDatasetKey((idx as u64) + 1),
+                            items: list_items,
+                            display_items: item_keys.clone(),
+                        };
+                        if let Ok(mut list) = SelectableListContent::keyed(
+                            &group.label,
+                            &snap,
+                            &mut display_rows,
+                            Self::budget(),
+                        ) {
+                            list.set_navigation_layout(true);
+                            list.set_navigation_selection_fill_only(true);
+                            group_children.push(Content::new(list_id, list));
+                            self.last_list_sigs.insert(list_id, list_sig);
+                        }
+                    }
+                    children.push(Content::new(
+                        group_stack_id,
+                        StackContent::vertical(0.0, group_children),
+                    ));
+                    mounted.push(MountedGroup {
+                        key: group.key.clone(),
+                        label: group.label.clone(),
+                        group_stack_id,
+                        disc_id,
+                        trigger_id,
+                        title_id,
+                        count_id,
+                        list_id,
+                        list_menu_id,
+                        list_menu_bound_mount: None,
+                        item_keys,
+                    });
+                }
+                replace_stack_children(host, SIDEBAR_GROUPS_STACK_ID, children);
+                self.mounted_groups = mounted;
+                self.last_group_keys_sig = Some(group_keys);
+                self.last_empty_msg = None;
+                list_replaced_any = true;
+            }
+        } else if !groups.is_empty() {
+            // Update headers and per-group keyed lists IN-PLACE so unchanged rows preserve their mounts!
+            let mut mounted_groups = std::mem::take(&mut self.mounted_groups);
+            for (idx, (mounted, group)) in mounted_groups.iter_mut().zip(groups.iter()).enumerate()
+            {
+                if mounted.label != group.label
+                    && let Some(text) = host
+                        .get_mut(mounted.title_id)
+                        .and_then(|c| c.component_mut::<TextContent>())
+                {
+                    text.set_text(group.label.clone());
+                    mounted.label = group.label.clone();
+                }
+                if let Some(count_text) = host
+                    .get_mut(mounted.count_id)
+                    .and_then(|c| c.component_mut::<TextContent>())
+                {
+                    let count_str = group.items.len().to_string();
+                    if count_text.text() != count_str {
+                        count_text.set_text(count_str);
+                    }
+                }
+
+                if group.collapsed {
+                    if host.get(mounted.list_id).is_some() {
+                        let _ = host.remove(mounted.list_id);
+                        mounted.list_menu_bound_mount = None;
+                    }
+                    self.last_list_sigs.remove(&mounted.list_id);
+                    for item in &group.items {
+                        let key = self.key_for(&item.address);
+                        self.last_row_sigs.remove(&key);
+                    }
+                    mounted.item_keys = group
+                        .items
+                        .iter()
+                        .map(|item| self.key_for(&item.address))
+                        .collect();
+                    continue;
+                }
+
+                let list_mounted = host.get(mounted.list_id).is_some();
+                let mut list_sig = String::new();
+                let mut item_keys = Vec::with_capacity(group.items.len());
+                let mut list_items = Vec::with_capacity(group.items.len());
+                let mut display_rows = Vec::with_capacity(group.items.len());
+                let mut updated_row_sigs = Vec::with_capacity(group.items.len());
+                for item in &group.items {
+                    let key = if let Some(existing) = self.id_to_key.get(&item.address) {
+                        *existing
+                    } else {
+                        let key = ListItemKey(self.next_key);
+                        self.next_key += 1;
+                        self.id_to_key.insert(item.address.clone(), key);
+                        self.key_to_id.insert(key, item.address.clone());
+                        key
+                    };
+                    let icon_name = Self::icon_for(item);
+                    let title = Self::display_title_for(item);
+                    let badge = Self::badge_for(item, view_model);
+                    let row_sig = format!(
+                        "{}:{icon_name}:{title}:{}",
+                        key.0,
+                        badge.as_deref().unwrap_or("")
+                    );
+                    list_sig.push_str(&row_sig);
+                    list_sig.push('|');
+                    item_keys.push(key);
+                    list_items.push(KeyedListItem {
+                        key,
+                        name: title.clone(),
+                    });
+                    let display = if list_mounted && self.last_row_sigs.get(&key) == Some(&row_sig)
+                    {
+                        ListDisplayUpdate::Keep
+                    } else {
+                        ListDisplayUpdate::Replace(Self::row_content(
+                            key,
+                            icon_name,
+                            title,
+                            badge.as_deref(),
+                        ))
+                    };
+                    updated_row_sigs.push((key, row_sig));
+                    display_rows.push(ListRowDisplay {
+                        key,
+                        row_id: ComponentId(SIDEBAR_ROW_BASE + key.0),
+                        display,
+                    });
+                }
+
+                if !list_mounted {
+                    let snap = KeyedListSnapshot {
+                        dataset: ListDatasetKey((idx as u64) + 1),
+                        items: list_items,
+                        display_items: item_keys.clone(),
+                    };
+                    if let Ok(mut list) = SelectableListContent::keyed(
+                        &group.label,
+                        &snap,
+                        &mut display_rows,
+                        Self::budget(),
+                    ) {
+                        list.set_navigation_layout(true);
+                        list.set_navigation_selection_fill_only(true);
+                        if host
+                            .insert(mounted.group_stack_id, Content::new(mounted.list_id, list))
+                            .is_ok()
+                        {
+                            for (k, s) in updated_row_sigs {
+                                self.last_row_sigs.insert(k, s);
+                            }
+                            self.last_list_sigs.insert(mounted.list_id, list_sig);
+                            mounted.item_keys = item_keys;
+                            mounted.list_menu_bound_mount = None;
+                            list_replaced_any = true;
+                        }
+                    }
+                } else if self.last_list_sigs.get(&mounted.list_id) != Some(&list_sig) {
+                    let snap = KeyedListSnapshot {
+                        dataset: ListDatasetKey((idx as u64) + 1),
+                        items: list_items,
+                        display_items: item_keys.clone(),
+                    };
+                    if host
+                        .replace_keyed_list(mounted.list_id, &snap, &mut display_rows, None)
+                        .is_ok()
+                    {
+                        for (k, s) in updated_row_sigs {
+                            self.last_row_sigs.insert(k, s);
+                        }
+                        self.last_list_sigs.insert(mounted.list_id, list_sig);
+                        mounted.item_keys = item_keys;
+                        list_replaced_any = true;
+                    }
+                }
+            }
+            self.mounted_groups = mounted_groups;
         }
 
-        if let Some(sid) = self.renaming_session_id.as_deref()
-            && !self.row_archived.contains_key(sid)
+        for (mounted, group) in self.mounted_groups.iter().zip(groups.iter()) {
+            let expected_expanded = !group.collapsed;
+            if let Some(disc) = host
+                .get_mut(mounted.disc_id)
+                .and_then(|c| c.component_mut::<DisclosureContent>())
+                && disc.expanded() != expected_expanded
+            {
+                let _ = disc.set_expanded(expected_expanded);
+            }
+        }
+
+        for (mounted, group) in self.mounted_groups.iter_mut().zip(groups.iter()) {
+            if group.collapsed {
+                continue;
+            }
+            let current_mount = host.get(mounted.list_id).map(|n| n.mount_identity());
+            if mounted.list_menu_bound_mount != current_mount {
+                if let Some(list) = host
+                    .get_mut(mounted.list_id)
+                    .and_then(|c| c.component_mut::<KeyedSelectableListContent>())
+                {
+                    let _ = list.prepare_exposure();
+                }
+                if host
+                    .bind_context_menu(mounted.list_id, mounted.list_menu_id)
+                    .is_ok()
+                {
+                    mounted.list_menu_bound_mount = current_mount;
+                }
+            }
+        }
+
+        if list_replaced_any || self.last_selected_session != view_model.selected_session {
+            let selected_key = view_model
+                .selected_session
+                .as_ref()
+                .and_then(|addr| self.id_to_key.get(addr).copied());
+            for mounted in &self.mounted_groups {
+                let target_key = selected_key.filter(|k| mounted.item_keys.contains(k));
+                let _ = host.set_keyed_list_selection(mounted.list_id, target_key);
+            }
+            self.last_selected_session = view_model.selected_session.clone();
+        }
+
+        if let Some(addr) = self.renaming_session.as_ref()
+            && !self.item_meta.contains_key(addr)
         {
-            self.renaming_session_id = None;
+            self.renaming_session = None;
             self.set_rename_visible(host, false, "");
         }
 
+        // Remove context menus for rows no longer mounted & expanded.
         let obsolete_menus: Vec<ComponentId> = self
             .row_context_menus
             .iter()
             .filter_map(|(menu_id, state)| {
-                (!self.row_archived.contains_key(&state.session_id)).then_some(*menu_id)
+                (!self.visible_expanded_items.contains(&state.address)).then_some(*menu_id)
             })
             .collect();
         for menu_id in obsolete_menus {
@@ -507,131 +1059,166 @@ impl SidebarSurface {
             let _ = host.remove(menu_id);
         }
 
-        for row in rows {
-            let Some(&key) = self.id_to_key.get(&row.session_id) else {
+        // Bind per-row context menus 1-to-1 with each visible row's mount identity.
+        for group in &groups {
+            if group.collapsed {
                 continue;
-            };
-            let row_id = ComponentId(SIDEBAR_ROW_BASE + key.0);
-            let menu_id = ComponentId(SIDEBAR_ROW_CONTEXT_MENU_BASE + key.0);
-            let Some(row_mount) = host.get(row_id).map(|node| node.mount_identity()) else {
-                continue;
-            };
-            if let Some(existing) = self.row_context_menus.get_mut(&menu_id) {
-                if existing.archived != row.archived
-                    && let Some(menu) = host
-                        .get_mut(menu_id)
-                        .and_then(|c| c.component_mut::<MenuContent>())
-                    && menu
-                        .set_entries(Self::context_menu_entries(row.archived))
-                        .is_ok()
+            }
+            for item in &group.items {
+                let Some(&key) = self.id_to_key.get(&item.address) else {
+                    continue;
+                };
+                let row_id = ComponentId(SIDEBAR_ROW_BASE + key.0);
+                let menu_id = ComponentId(SIDEBAR_ROW_CONTEXT_MENU_BASE + key.0);
+                let Some(row_mount) = host.get(row_id).map(|node| node.mount_identity()) else {
+                    continue;
+                };
+                if let Some(existing) = self.row_context_menus.get_mut(&menu_id) {
+                    if existing.archived != item.archived
+                        && let Some(menu) = host
+                            .get_mut(menu_id)
+                            .and_then(|c| c.component_mut::<MenuContent>())
+                        && menu
+                            .set_entries(Self::context_menu_entries(item.archived))
+                            .is_ok()
+                    {
+                        existing.archived = item.archived;
+                    }
+                    if (existing.row_mount != row_mount
+                        || existing.row_id != row_id
+                        || existing.address != item.address)
+                        && host.bind_context_menu(row_id, menu_id).is_ok()
+                    {
+                        existing.address = item.address.clone();
+                        existing.row_id = row_id;
+                        existing.row_mount = row_mount;
+                    }
+                } else if let Ok(menu) = MenuContent::context_menu(
+                    "Thread actions",
+                    Self::context_menu_entries(item.archived),
+                ) && host
+                    .insert(SIDEBAR_CONTEXT_MENUS_ID, Content::new(menu_id, menu))
+                    .is_ok()
                 {
-                    existing.archived = row.archived;
-                }
-                if (existing.row_mount != row_mount
-                    || existing.row_id != row_id
-                    || existing.session_id != row.session_id)
-                    && host.bind_context_menu(row_id, menu_id).is_ok()
-                {
-                    existing.session_id = row.session_id.clone();
-                    existing.row_id = row_id;
-                    existing.row_mount = row_mount;
-                }
-            } else if let Ok(menu) = MenuContent::context_menu(
-                "Thread actions",
-                Self::context_menu_entries(row.archived),
-            ) && host
-                .insert(SIDEBAR_CONTEXT_MENUS_ID, Content::new(menu_id, menu))
-                .is_ok()
-            {
-                if host.bind_context_menu(row_id, menu_id).is_ok() {
-                    self.row_context_menus.insert(
-                        menu_id,
-                        RowContextMenuState {
-                            session_id: row.session_id.clone(),
-                            row_id,
-                            row_mount,
+                    if host.bind_context_menu(row_id, menu_id).is_ok() {
+                        self.row_context_menus.insert(
                             menu_id,
-                            archived: row.archived,
-                        },
-                    );
-                } else {
-                    let _ = host.remove(menu_id);
+                            RowContextMenuState {
+                                address: item.address.clone(),
+                                row_id,
+                                row_mount,
+                                menu_id,
+                                archived: item.archived,
+                            },
+                        );
+                    } else {
+                        let _ = host.remove(menu_id);
+                    }
                 }
             }
         }
 
-        let fallback_target = self.resolve_list_context_target(host, selected_session_id);
-        let fallback_archived = fallback_target
-            .as_deref()
-            .and_then(|sid| self.row_archived.get(sid).copied())
-            .unwrap_or(false);
-        let list_menu_open_after = host
-            .get(SIDEBAR_CONTEXT_MENU_ID)
-            .and_then(|c| c.component::<MenuContent>())
-            .is_some_and(MenuContent::is_open);
-        if list_menu_open_after {
-            let captured = self.open_list_menu.as_ref();
-            let target_stale = captured.map(|open| &open.target_sid) != fallback_target.as_ref()
-                || captured.is_none_or(|open| {
-                    self.row_archived.get(&open.target_sid).copied() != Some(open.archived)
-                })
-                || self.last_menu_archived != Some(fallback_archived);
-            if target_stale {
-                Self::retire_list_context_menu(host);
-                self.open_list_menu = None;
+        // Retire any stale open group-list context menu and keep entries aligned.
+        let mounted_snapshot = self.mounted_groups.clone();
+        for (mounted, group) in mounted_snapshot.iter().zip(groups.iter()) {
+            let fallback_target = if group.collapsed {
+                None
+            } else {
+                self.resolve_list_context_target(
+                    host,
+                    mounted,
+                    view_model.selected_session.as_ref(),
+                )
+            };
+            let fallback_archived = fallback_target
+                .as_ref()
+                .and_then(|addr| self.item_meta.get(addr))
+                .is_some_and(|meta| meta.archived);
+            let list_menu_open_after = host
+                .get(mounted.list_menu_id)
+                .and_then(|c| c.component::<MenuContent>())
+                .is_some_and(MenuContent::is_open);
+            if list_menu_open_after {
+                let captured = self.open_list_menus.get(&mounted.list_menu_id);
+                let target_stale = group.collapsed
+                    || captured.map(|open| &open.target) != fallback_target.as_ref()
+                    || captured.is_none_or(|open| {
+                        self.item_meta
+                            .get(&open.target)
+                            .is_none_or(|meta| meta.archived != open.archived)
+                    })
+                    || self
+                        .last_list_menu_archived
+                        .get(&mounted.list_menu_id)
+                        .copied()
+                        != Some(fallback_archived);
+                if target_stale {
+                    Self::retire_list_context_menu(host, mounted.list_id, mounted.list_menu_id);
+                    self.open_list_menus.remove(&mounted.list_menu_id);
+                }
+            } else {
+                self.open_list_menus.remove(&mounted.list_menu_id);
             }
-        } else {
-            self.open_list_menu = None;
-        }
-        self.last_fallback_menu_target = fallback_target;
-        if self.last_menu_archived != Some(fallback_archived)
-            && let Some(menu) = host
-                .get_mut(SIDEBAR_CONTEXT_MENU_ID)
-                .and_then(|c| c.component_mut::<MenuContent>())
-            && menu
-                .set_entries(Self::context_menu_entries(fallback_archived))
-                .is_ok()
-        {
-            self.last_menu_archived = Some(fallback_archived);
+            if let Some(target) = fallback_target {
+                self.last_fallback_menu_targets
+                    .insert(mounted.list_id, target);
+            } else {
+                self.last_fallback_menu_targets.remove(&mounted.list_id);
+            }
+            if self
+                .last_list_menu_archived
+                .get(&mounted.list_menu_id)
+                .copied()
+                != Some(fallback_archived)
+                && let Some(menu) = host
+                    .get_mut(mounted.list_menu_id)
+                    .and_then(|c| c.component_mut::<MenuContent>())
+                && menu
+                    .set_entries(Self::context_menu_entries(fallback_archived))
+                    .is_ok()
+            {
+                self.last_list_menu_archived
+                    .insert(mounted.list_menu_id, fallback_archived);
+            }
         }
     }
 
     fn dispatch_menu_action(
         &mut self,
         host: &mut ContentHost,
-        sid: &str,
+        address: &SessionAddress,
         sel: &MenuSelection,
         out: &mut Vec<SidebarIntent>,
     ) {
-        let Some(&archived) = self.row_archived.get(sid) else {
+        let Some(meta) = self.item_meta.get(address).cloned() else {
             return;
         };
         match sel.value_path() {
             Some([action]) if action == "pin" => {
-                out.push(SidebarIntent::TogglePin(sid.to_owned()));
+                out.push(SidebarIntent::TogglePin(address.clone()));
             }
             Some([action]) if action == "rename" => {
-                self.renaming_session_id = Some(sid.to_owned());
-                self.set_rename_visible(host, true, "");
+                self.renaming_session = Some(address.clone());
+                self.set_rename_visible(host, true, &meta.title);
             }
             Some([action]) if action == "archive" => {
-                out.push(SidebarIntent::ArchiveSession(sid.to_owned()));
+                out.push(SidebarIntent::ArchiveSession(address.clone()));
             }
             Some([action]) if action == "unarchive" => {
-                out.push(SidebarIntent::UnarchiveSession(sid.to_owned()));
+                out.push(SidebarIntent::UnarchiveSession(address.clone()));
             }
             Some(_) => {}
             None => match sel.index() {
-                0 => out.push(SidebarIntent::TogglePin(sid.to_owned())),
+                0 => out.push(SidebarIntent::TogglePin(address.clone())),
                 1 => {
-                    self.renaming_session_id = Some(sid.to_owned());
-                    self.set_rename_visible(host, true, "");
+                    self.renaming_session = Some(address.clone());
+                    self.set_rename_visible(host, true, &meta.title);
                 }
                 2 => {
-                    if archived {
-                        out.push(SidebarIntent::UnarchiveSession(sid.to_owned()));
+                    if meta.archived {
+                        out.push(SidebarIntent::UnarchiveSession(address.clone()));
                     } else {
-                        out.push(SidebarIntent::ArchiveSession(sid.to_owned()));
+                        out.push(SidebarIntent::ArchiveSession(address.clone()));
                     }
                 }
                 _ => {}
@@ -640,10 +1227,10 @@ impl SidebarSurface {
     }
 
     fn submit_rename(&mut self, host: &mut ContentHost, out: &mut Vec<SidebarIntent>) {
-        if let Some(sid) = self
-            .renaming_session_id
-            .as_deref()
-            .filter(|sid| self.row_archived.contains_key(*sid))
+        if let Some(addr) = self
+            .renaming_session
+            .as_ref()
+            .filter(|addr| self.item_meta.contains_key(*addr))
             && let Some(field) = host
                 .get(SIDEBAR_RENAME_INPUT_ID)
                 .and_then(|c| c.component::<TextFieldContent>())
@@ -651,19 +1238,19 @@ impl SidebarSurface {
             let title = field.text().trim().to_owned();
             if !title.is_empty() {
                 out.push(SidebarIntent::RenameSession {
-                    session_id: sid.to_owned(),
+                    address: addr.clone(),
                     title,
                 });
             }
         }
-        self.renaming_session_id = None;
+        self.renaming_session = None;
         self.set_rename_visible(host, false, "");
     }
 
     pub fn handle_actions(
         &mut self,
         host: &mut ContentHost,
-        selected_session_id: Option<&str>,
+        selected_session: Option<&SessionAddress>,
         records: &[ContentActionRecord],
     ) -> Vec<SidebarIntent> {
         let mut out = Vec::new();
@@ -693,19 +1280,75 @@ impl SidebarSurface {
                 out.push(SidebarIntent::SearchChanged(q));
                 continue;
             }
+            if let Some(ContentActionPayload::DisclosureExpansion(intent)) = &record.payload
+                && let Some(mounted) = self
+                    .mounted_groups
+                    .iter()
+                    .find(|g| g.trigger_id == record.action.target)
+            {
+                let accepted = if let Some(disc) = host
+                    .get_mut(mounted.disc_id)
+                    .and_then(|c| c.component_mut::<DisclosureContent>())
+                {
+                    disc.confirm(intent, true)
+                } else {
+                    true
+                };
+                if accepted {
+                    out.push(SidebarIntent::SetGroupCollapsed {
+                        group: mounted.key.clone(),
+                        collapsed: !intent.expanded(),
+                    });
+                }
+                continue;
+            }
             if let Some(ContentActionPayload::ListIntent(list)) = &record.payload
-                && record.action.target == SIDEBAR_LIST_ID
+                && self
+                    .mounted_groups
+                    .iter()
+                    .any(|g| g.list_id == record.action.target)
                 && matches!(
                     list.kind,
                     ListIntentKind::SelectionChanged | ListIntentKind::Activated
                 )
             {
-                if let Some(sid) = self.key_to_id.get(&list.key) {
-                    out.push(SidebarIntent::SelectSession(sid.clone()));
+                if let Some(addr) = self.key_to_id.get(&list.key) {
+                    out.push(SidebarIntent::SelectSession(addr.clone()));
                 }
                 continue;
             }
             if let Some(ContentActionPayload::MenuSelection(sel)) = &record.payload {
+                if record.action.target == SIDEBAR_VIEW_MENU_ID {
+                    match sel.value_path().and_then(|p| p.last()).map(String::as_str) {
+                        Some("group:folder") => {
+                            out.push(SidebarIntent::SetGroupBy(SidebarGroupBy::Folder));
+                        }
+                        Some("group:time") => {
+                            out.push(SidebarIntent::SetGroupBy(SidebarGroupBy::Time));
+                        }
+                        Some("group:activity") => {
+                            out.push(SidebarIntent::SetGroupBy(SidebarGroupBy::Activity));
+                        }
+                        Some("group:endpoint") => {
+                            out.push(SidebarIntent::SetGroupBy(SidebarGroupBy::Endpoint));
+                        }
+                        Some("group:none") => {
+                            out.push(SidebarIntent::SetGroupBy(SidebarGroupBy::None));
+                        }
+                        Some("sort:recent") => {
+                            out.push(SidebarIntent::SetSort(SidebarSort::RecentActivity));
+                        }
+                        Some("sort:titleAsc") => {
+                            out.push(SidebarIntent::SetSort(SidebarSort::TitleAscending));
+                        }
+                        Some("sort:titleDesc") => {
+                            out.push(SidebarIntent::SetSort(SidebarSort::TitleDescending));
+                        }
+                        Some("toggle:archived") => out.push(SidebarIntent::ToggleShowArchived),
+                        _ => {}
+                    }
+                    continue;
+                }
                 if let Some(state) = self.row_context_menus.get(&record.action.target).cloned() {
                     let request_matches = sel.context_request().is_some_and(|req| {
                         req.owner() == state.row_id && req.owner_mount() == state.row_mount
@@ -714,56 +1357,75 @@ impl SidebarSurface {
                         .get(state.row_id)
                         .is_some_and(|node| node.mount_identity() == state.row_mount);
                     if request_matches && row_still_mounted {
-                        self.dispatch_menu_action(host, &state.session_id, sel, &mut out);
+                        self.dispatch_menu_action(host, &state.address, sel, &mut out);
                     }
                     continue;
                 }
-                if record.action.target == SIDEBAR_CONTEXT_MENU_ID {
+                if let Some(mounted) = self
+                    .mounted_groups
+                    .iter()
+                    .find(|g| g.list_menu_id == record.action.target)
+                    .cloned()
+                {
                     if sel
                         .context_request()
                         .is_some_and(|req| req.source() == ContentActionSource::Pointer)
                     {
                         continue;
                     }
+                    let last_anchor = self
+                        .last_consumed_list_menu_anchors
+                        .get(&mounted.list_menu_id)
+                        .copied();
                     let request_valid = sel.context_request().is_none_or(|req| {
-                        req.owner() == SIDEBAR_LIST_ID
+                        req.owner() == mounted.list_id
                             && host
-                                .get(SIDEBAR_LIST_ID)
+                                .get(mounted.list_id)
                                 .is_some_and(|node| node.mount_identity() == req.owner_mount())
-                            && self.last_consumed_list_menu_anchor != Some(req.anchor_identity())
+                            && last_anchor != Some(req.anchor_identity())
                     });
                     if !request_valid {
                         continue;
                     }
                     if let Some(req) = sel.context_request() {
-                        self.last_consumed_list_menu_anchor = Some(req.anchor_identity());
+                        self.last_consumed_list_menu_anchors
+                            .insert(mounted.list_menu_id, req.anchor_identity());
                     }
-                    let target_sid = if let Some(open) = self.open_list_menu.take() {
-                        (self.row_archived.get(&open.target_sid).copied() == Some(open.archived))
-                            .then_some(open.target_sid)
-                    } else {
-                        host.get(SIDEBAR_LIST_ID)
-                            .and_then(|c| c.component::<KeyedSelectableListContent>())
-                            .and_then(|list| {
-                                if let Some(focused) = list.focused_key() {
-                                    self.key_to_id
-                                        .get(&focused)
-                                        .filter(|sid| self.row_archived.contains_key(*sid))
-                                        .cloned()
-                                } else {
-                                    list.selected_key()
-                                        .and_then(|selected| self.key_to_id.get(&selected))
-                                        .filter(|sid| {
-                                            self.row_archived.contains_key(*sid)
-                                                && self.last_fallback_menu_target.as_deref()
-                                                    == Some(sid.as_str())
-                                        })
-                                        .cloned()
-                                }
-                            })
-                    };
-                    if let Some(sid) = target_sid {
-                        self.dispatch_menu_action(host, &sid, sel, &mut out);
+                    let target_addr =
+                        if let Some(open) = self.open_list_menus.remove(&mounted.list_menu_id) {
+                            self.item_meta
+                                .get(&open.target)
+                                .is_some_and(|meta| meta.archived == open.archived)
+                                .then_some(open.target)
+                        } else {
+                            host.get(mounted.list_id)
+                                .and_then(|c| c.component::<KeyedSelectableListContent>())
+                                .and_then(|list| {
+                                    if let Some(focused) = list.focused_key() {
+                                        mounted
+                                            .item_keys
+                                            .contains(&focused)
+                                            .then(|| self.key_to_id.get(&focused))
+                                            .flatten()
+                                            .filter(|addr| self.item_meta.contains_key(*addr))
+                                            .cloned()
+                                    } else {
+                                        list.selected_key()
+                                            .filter(|selected| mounted.item_keys.contains(selected))
+                                            .and_then(|selected| self.key_to_id.get(&selected))
+                                            .filter(|addr| {
+                                                self.item_meta.contains_key(*addr)
+                                                    && self
+                                                        .last_fallback_menu_targets
+                                                        .get(&mounted.list_id)
+                                                        == Some(*addr)
+                                            })
+                                            .cloned()
+                                    }
+                                })
+                        };
+                    if let Some(addr) = target_addr {
+                        self.dispatch_menu_action(host, &addr, sel, &mut out);
                     }
                     continue;
                 }
@@ -790,7 +1452,7 @@ impl SidebarSurface {
                     }
                     id if id == SIDEBAR_RENAME_BTN_ID => self.submit_rename(host, &mut out),
                     id if id == SIDEBAR_RENAME_CANCEL_BTN_ID => {
-                        self.renaming_session_id = None;
+                        self.renaming_session = None;
                         self.set_rename_visible(host, false, "");
                     }
                     id if id == SIDEBAR_SETTINGS_BTN_ID => out.push(SidebarIntent::OpenSettings),
@@ -798,13 +1460,22 @@ impl SidebarSurface {
                 }
             }
         }
-        self.observe_open_list_menu(host, selected_session_id);
+        self.observe_open_list_menus(host, selected_session);
         out
     }
 
     pub fn row_count(&self, host: &ContentHost) -> usize {
-        host.get(SIDEBAR_LIST_ID)
-            .and_then(|c| c.component::<KeyedSelectableListContent>())
-            .map_or(0, |l| l.model().snapshot().display_items.len())
+        self.mounted_groups
+            .iter()
+            .filter_map(|g| {
+                host.get(g.list_id)
+                    .and_then(|c| c.component::<KeyedSelectableListContent>())
+                    .map(|l| l.model().snapshot().display_items.len())
+            })
+            .sum()
+    }
+
+    pub fn group_count(&self) -> usize {
+        self.mounted_groups.len()
     }
 }

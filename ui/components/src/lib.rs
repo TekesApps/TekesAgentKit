@@ -26,7 +26,7 @@ pub use settings::{
     SettingFieldModel,
 };
 pub use shell::AgentContainerShell;
-pub use sidebar::{SidebarFilterSelection, SidebarIntent, SidebarRowModel, SidebarSurface};
+pub use sidebar::{SidebarIntent, SidebarSurface, SidebarViewModel};
 pub use sidechat::{SideChatIntent, SideChatSurface, SideChatSurfaceAccess};
 pub use summary::{SummaryIntent, SummarySurface};
 pub use tasks_queue::{

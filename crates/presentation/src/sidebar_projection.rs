@@ -1,0 +1,1017 @@
+//! Multi-endpoint, multi-mode Sidebar session projection and grouping.
+//! Normalizes Kernel, Pi, DSH, and fixture summaries into one renderer-neutral view model.
+
+use crate::{
+    SidebarActivityBucket, SidebarFolderIdentity, SidebarFolderKey, SidebarGroupBy,
+    SidebarGroupKey, SidebarPreferences, SidebarSort, SidebarTimeBucket, canonical_session_title,
+    compare_sidebar_identity, thread_activity,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use tekes_agent_contract::{SessionAddress, ThreadActivity};
+use tekes_agent_session::{MemoryProjectionStore, SessionProjection};
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SidebarSessionKind {
+    Main,
+    DurableFork,
+    Subagent,
+    Ephemeral,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarSessionItem {
+    pub address: SessionAddress,
+    pub endpoint_label: String,
+    pub harness_kind: String,
+    pub title: String,
+    pub kind: SidebarSessionKind,
+    pub parent_session_id: Option<String>,
+    pub folder_key: SidebarFolderKey,
+    pub folder_label: Option<String>,
+    pub cwd: Option<String>,
+    pub activity: ThreadActivity,
+    pub updated_at_ms: i64,
+    pub pinned: bool,
+    pub archived: bool,
+    pub application_archived: bool,
+    pub harness_archived: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SidebarEndpointSource<'a> {
+    pub endpoint_id: &'a str,
+    pub endpoint_label: &'a str,
+    pub harness_kind: &'a str,
+    pub store: &'a MemoryProjectionStore,
+    pub application_archived: &'a BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarGroup {
+    pub key: SidebarGroupKey,
+    pub label: String,
+    pub collapsed: bool,
+    pub items: Vec<SidebarSessionItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarProjection {
+    pub group_by: SidebarGroupBy,
+    pub sort: SidebarSort,
+    pub show_archived: bool,
+    pub pinned: Option<SidebarGroup>,
+    pub groups: Vec<SidebarGroup>,
+    pub archived_count: usize,
+    pub archived: Option<SidebarGroup>,
+}
+
+pub fn normalize_timestamp_ms(raw: f64) -> i64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0;
+    }
+    // Fixture or legacy callers occasionally emit Unix seconds (< 1e10, valid until year 2286).
+    let ms = if raw < 10_000_000_000.0 {
+        raw * 1000.0
+    } else {
+        raw
+    };
+    ms.round().clamp(0.0, i64::MAX as f64) as i64
+}
+
+pub fn classify_session_kind(summary: &Value) -> SidebarSessionKind {
+    if summary.get("ephemeral").and_then(Value::as_bool) == Some(true) {
+        return SidebarSessionKind::Ephemeral;
+    }
+    if summary.get("origin").and_then(Value::as_str) == Some("subagent") {
+        return SidebarSessionKind::Subagent;
+    }
+    if summary
+        .get("parentSessionId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return SidebarSessionKind::DurableFork;
+    }
+    SidebarSessionKind::Main
+}
+
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn path_basename(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let trimmed_slashes = trimmed.trim_end_matches(['/', '\\']);
+    if trimmed_slashes.is_empty() {
+        return Some("/".to_owned());
+    }
+    trimmed_slashes
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub fn resolve_session_folder(
+    store: &MemoryProjectionStore,
+    session_id: &str,
+    session: &SessionProjection,
+    summary: &Value,
+) -> (SidebarFolderKey, Option<String>, Option<String>) {
+    let cwd = non_empty_str(summary.get("cwd"))
+        .or_else(|| {
+            session
+                .projections
+                .get("workingDirectory")
+                .and_then(|v| non_empty_str(Some(&v.value)))
+        })
+        .or_else(|| {
+            summary
+                .get("projections")
+                .and_then(|p| p.get("values"))
+                .and_then(|v| non_empty_str(v.get("workingDirectory")))
+        })
+        .map(str::to_owned);
+
+    let summary_ws_id = non_empty_str(summary.get("workspaceId"));
+    let matched_ws = summary_ws_id
+        .and_then(|ws_id| {
+            store
+                .workspaces
+                .iter()
+                .find(|w| non_empty_str(w.get("workspaceId")) == Some(ws_id))
+        })
+        .or_else(|| {
+            store.workspaces.iter().find(|w| {
+                w.get("sessionIds")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(session_id)))
+            })
+        })
+        .or_else(|| {
+            cwd.as_deref().and_then(|cwd_str| {
+                store
+                    .workspaces
+                    .iter()
+                    .find(|w| non_empty_str(w.get("path")) == Some(cwd_str))
+            })
+        });
+
+    let (identity, label) = if let Some(ws) = matched_ws {
+        let ws_id = non_empty_str(ws.get("workspaceId"))
+            .or(summary_ws_id)
+            .unwrap_or("workspace")
+            .to_owned();
+        let ws_path = non_empty_str(ws.get("path"));
+        let label = non_empty_str(ws.get("title"))
+            .or_else(|| non_empty_str(ws.get("name")))
+            .map(str::to_owned)
+            .or_else(|| ws_path.and_then(path_basename))
+            .or_else(|| cwd.as_deref().and_then(path_basename))
+            .unwrap_or_else(|| ws_id.clone());
+        (SidebarFolderIdentity::Id(ws_id), Some(label))
+    } else if let Some(ws_id) = summary_ws_id {
+        let label = cwd
+            .as_deref()
+            .and_then(path_basename)
+            .unwrap_or_else(|| ws_id.to_owned());
+        (SidebarFolderIdentity::Id(ws_id.to_owned()), Some(label))
+    } else if let Some(cwd_str) = cwd.as_deref() {
+        let label = path_basename(cwd_str).unwrap_or_else(|| cwd_str.to_owned());
+        (SidebarFolderIdentity::Path(cwd_str.to_owned()), Some(label))
+    } else {
+        (SidebarFolderIdentity::None, None)
+    };
+
+    let endpoint_id = if store.endpoint_id.trim().is_empty() {
+        "default".to_owned()
+    } else {
+        store.endpoint_id.clone()
+    };
+    (
+        SidebarFolderKey {
+            endpoint_id,
+            identity,
+        },
+        label,
+        cwd,
+    )
+}
+
+pub fn classify_time_bucket(updated_at_ms: i64, now_ms: i64) -> SidebarTimeBucket {
+    if updated_at_ms <= 0 || now_ms <= 0 {
+        return SidebarTimeBucket::Unknown;
+    }
+    let today_day = now_ms.div_euclid(MS_PER_DAY);
+    let item_day = updated_at_ms.div_euclid(MS_PER_DAY);
+    let delta_days = today_day.saturating_sub(item_day);
+    if delta_days <= 0 {
+        SidebarTimeBucket::Today
+    } else if delta_days == 1 {
+        SidebarTimeBucket::Yesterday
+    } else if delta_days <= 7 {
+        SidebarTimeBucket::Last7Days
+    } else if delta_days <= 30 {
+        SidebarTimeBucket::Last30Days
+    } else {
+        SidebarTimeBucket::Older
+    }
+}
+
+pub fn classify_activity_bucket(activity: &ThreadActivity) -> SidebarActivityBucket {
+    match activity.status.as_str() {
+        "waitingForInput" => SidebarActivityBucket::WaitingForInput,
+        "running" => SidebarActivityBucket::Running,
+        "queued" => SidebarActivityBucket::Queued,
+        "failed" | "cancelled" => SidebarActivityBucket::Failed,
+        "completed" | "idle" => SidebarActivityBucket::Idle,
+        "notStarted" => SidebarActivityBucket::NotStarted,
+        _ => SidebarActivityBucket::Unknown,
+    }
+}
+
+pub fn time_bucket_label(bucket: SidebarTimeBucket) -> &'static str {
+    match bucket {
+        SidebarTimeBucket::Today => "Today",
+        SidebarTimeBucket::Yesterday => "Yesterday",
+        SidebarTimeBucket::Last7Days => "Previous 7 Days",
+        SidebarTimeBucket::Last30Days => "Previous 30 Days",
+        SidebarTimeBucket::Older => "Older",
+        SidebarTimeBucket::Unknown => "Unknown Time",
+    }
+}
+
+pub fn activity_bucket_label(bucket: SidebarActivityBucket) -> &'static str {
+    match bucket {
+        SidebarActivityBucket::WaitingForInput => "Waiting for Input",
+        SidebarActivityBucket::Running => "Running",
+        SidebarActivityBucket::Queued => "Queued",
+        SidebarActivityBucket::Failed => "Failed / Cancelled",
+        SidebarActivityBucket::Idle => "Idle / Completed",
+        SidebarActivityBucket::NotStarted => "Not Started",
+        SidebarActivityBucket::Unknown => "Unknown",
+    }
+}
+
+fn sort_items(items: &mut [SidebarSessionItem], sort: SidebarSort) {
+    items.sort_by(|a, b| {
+        let primary = match sort {
+            SidebarSort::RecentActivity => b.updated_at_ms.cmp(&a.updated_at_ms),
+            SidebarSort::TitleAscending => a
+                .title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.title.cmp(&b.title)),
+            SidebarSort::TitleDescending => b
+                .title
+                .to_lowercase()
+                .cmp(&a.title.to_lowercase())
+                .then_with(|| b.title.cmp(&a.title)),
+        };
+        primary.then_with(|| compare_sidebar_identity(&a.address, &b.address))
+    });
+}
+
+fn sort_pinned_items(
+    items: &mut [SidebarSessionItem],
+    pin_order: &[SessionAddress],
+    sort: SidebarSort,
+) {
+    let rank: BTreeMap<&SessionAddress, usize> = pin_order
+        .iter()
+        .enumerate()
+        .map(|(idx, addr)| (addr, idx))
+        .collect();
+    items.sort_by(|a, b| {
+        let ra = rank.get(&a.address).copied();
+        let rb = rank.get(&b.address).copied();
+        let by_pin_order = match (ra, rb) {
+            (Some(ia), Some(ib)) => ia.cmp(&ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        by_pin_order
+            .then_with(|| match sort {
+                SidebarSort::RecentActivity => b.updated_at_ms.cmp(&a.updated_at_ms),
+                SidebarSort::TitleAscending => a
+                    .title
+                    .to_lowercase()
+                    .cmp(&b.title.to_lowercase())
+                    .then_with(|| a.title.cmp(&b.title)),
+                SidebarSort::TitleDescending => b
+                    .title
+                    .to_lowercase()
+                    .cmp(&a.title.to_lowercase())
+                    .then_with(|| b.title.cmp(&a.title)),
+            })
+            .then_with(|| compare_sidebar_identity(&a.address, &b.address))
+    });
+}
+
+fn matches_search(item: &SidebarSessionItem, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    item.title.to_lowercase().contains(query_lower)
+        || item.address.session_id.to_lowercase().contains(query_lower)
+        || item
+            .address
+            .endpoint_id
+            .to_lowercase()
+            .contains(query_lower)
+        || item.endpoint_label.to_lowercase().contains(query_lower)
+        || item
+            .folder_label
+            .as_deref()
+            .is_some_and(|label| label.to_lowercase().contains(query_lower))
+        || item
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| cwd.to_lowercase().contains(query_lower))
+}
+
+/// Project sessions from one or more endpoints into standalone `Pinned`, grouped active sections,
+/// and optional `Archived` section according to `preferences`.
+pub fn project_sidebar(
+    sources: &[SidebarEndpointSource<'_>],
+    pinned_addresses: &BTreeSet<SessionAddress>,
+    preferences: &SidebarPreferences,
+    search_query: &str,
+    now_ms: i64,
+) -> SidebarProjection {
+    let query_lower = search_query.trim().to_lowercase();
+    let mut source_order = BTreeMap::<String, usize>::new();
+    let mut endpoint_labels = BTreeMap::<String, String>::new();
+
+    let mut active_pinned = Vec::new();
+    let mut active_unpinned = Vec::new();
+    let mut archived_items = Vec::new();
+
+    for (idx, source) in sources.iter().enumerate() {
+        let endpoint_id = if source.endpoint_id.is_empty() {
+            source.store.endpoint_id.as_str()
+        } else {
+            source.endpoint_id
+        };
+        source_order.entry(endpoint_id.to_owned()).or_insert(idx);
+        endpoint_labels
+            .entry(endpoint_id.to_owned())
+            .or_insert_with(|| {
+                if source.endpoint_label.trim().is_empty() {
+                    endpoint_id.to_owned()
+                } else {
+                    source.endpoint_label.to_owned()
+                }
+            });
+
+        for (session_id, projection) in &source.store.sessions {
+            let Some(summary) = projection.summary.as_ref() else {
+                continue;
+            };
+            let kind = classify_session_kind(summary);
+            if matches!(
+                kind,
+                SidebarSessionKind::Subagent | SidebarSessionKind::Ephemeral
+            ) {
+                continue;
+            }
+            let address = SessionAddress {
+                endpoint_id: endpoint_id.to_owned(),
+                session_id: session_id.clone(),
+            };
+            let title = canonical_session_title(
+                summary,
+                projection.projections.get("title").map(|v| &v.value),
+            );
+            let (mut folder_key, folder_label, cwd) =
+                resolve_session_folder(source.store, session_id, projection, summary);
+            folder_key.endpoint_id = endpoint_id.to_owned();
+            let activity = thread_activity(source.store, session_id);
+            let updated_at_ms =
+                normalize_timestamp_ms(summary["updatedAt"].as_f64().unwrap_or(0.0));
+            let pinned = pinned_addresses.contains(&address)
+                || source
+                    .store
+                    .pinned_session_ids
+                    .iter()
+                    .any(|id| id == session_id);
+            let application_archived = source.application_archived.contains(session_id);
+            let harness_archived = source
+                .store
+                .archived_session_ids
+                .iter()
+                .any(|id| id == session_id)
+                || summary.get("status").and_then(Value::as_str) == Some("archived");
+            let archived = application_archived || harness_archived;
+            let parent_session_id =
+                non_empty_str(summary.get("parentSessionId")).map(str::to_owned);
+
+            let item = SidebarSessionItem {
+                address,
+                endpoint_label: endpoint_labels
+                    .get(endpoint_id)
+                    .cloned()
+                    .unwrap_or_else(|| endpoint_id.to_owned()),
+                harness_kind: source.harness_kind.to_owned(),
+                title,
+                kind,
+                parent_session_id,
+                folder_key,
+                folder_label,
+                cwd,
+                activity,
+                updated_at_ms,
+                pinned,
+                archived,
+                application_archived,
+                harness_archived,
+            };
+
+            if !matches_search(&item, &query_lower) {
+                continue;
+            }
+            if item.archived {
+                archived_items.push(item);
+            } else if item.pinned {
+                active_pinned.push(item);
+            } else {
+                active_unpinned.push(item);
+            }
+        }
+    }
+
+    let pinned = if active_pinned.is_empty() {
+        None
+    } else {
+        sort_pinned_items(&mut active_pinned, &preferences.pin_order, preferences.sort);
+        let key = SidebarGroupKey::Pinned;
+        Some(SidebarGroup {
+            collapsed: preferences.is_group_collapsed(&key),
+            key,
+            label: "Pinned".to_owned(),
+            items: active_pinned,
+        })
+    };
+
+    let groups = build_active_groups(
+        active_unpinned,
+        preferences,
+        &source_order,
+        &endpoint_labels,
+        sources.len() > 1,
+        now_ms,
+    );
+
+    let archived_count = archived_items.len();
+    let archived = if preferences.show_archived && !archived_items.is_empty() {
+        sort_items(&mut archived_items, preferences.sort);
+        let key = SidebarGroupKey::Archived;
+        Some(SidebarGroup {
+            collapsed: preferences.is_group_collapsed(&key),
+            key,
+            label: "Archived".to_owned(),
+            items: archived_items,
+        })
+    } else {
+        None
+    };
+
+    SidebarProjection {
+        group_by: preferences.group_by,
+        sort: preferences.sort,
+        show_archived: preferences.show_archived,
+        pinned,
+        groups,
+        archived_count,
+        archived,
+    }
+}
+
+fn build_active_groups(
+    mut items: Vec<SidebarSessionItem>,
+    preferences: &SidebarPreferences,
+    source_order: &BTreeMap<String, usize>,
+    endpoint_labels: &BTreeMap<String, String>,
+    multi_endpoint: bool,
+    now_ms: i64,
+) -> Vec<SidebarGroup> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    match preferences.group_by {
+        SidebarGroupBy::None => {
+            sort_items(&mut items, preferences.sort);
+            let key = SidebarGroupKey::All;
+            vec![SidebarGroup {
+                collapsed: preferences.is_group_collapsed(&key),
+                key,
+                label: "Threads".to_owned(),
+                items,
+            }]
+        }
+        SidebarGroupBy::Folder => {
+            let mut buckets =
+                BTreeMap::<SidebarFolderKey, (Option<String>, Vec<SidebarSessionItem>)>::new();
+            for item in items {
+                let entry = buckets
+                    .entry(item.folder_key.clone())
+                    .or_insert_with(|| (item.folder_label.clone(), Vec::new()));
+                if entry.0.is_none() && item.folder_label.is_some() {
+                    entry.0 = item.folder_label.clone();
+                }
+                entry.1.push(item);
+            }
+
+            // Count distinct folder keys sharing the same display label across endpoints.
+            let mut label_counts = BTreeMap::<String, usize>::new();
+            for (folder_key, (label, _)) in &buckets {
+                if !matches!(folder_key.identity, SidebarFolderIdentity::None) {
+                    let display = label.clone().unwrap_or_else(|| "Unassigned".to_owned());
+                    *label_counts.entry(display).or_insert(0) += 1;
+                }
+            }
+
+            let mut groups: Vec<(SidebarFolderKey, String, i64, Vec<SidebarSessionItem>)> = buckets
+                .into_iter()
+                .map(|(folder_key, (label, mut group_items))| {
+                    sort_items(&mut group_items, preferences.sort);
+                    let max_updated = group_items
+                        .iter()
+                        .map(|i| i.updated_at_ms)
+                        .max()
+                        .unwrap_or(0);
+                    let base_label = match &folder_key.identity {
+                        SidebarFolderIdentity::None => "Unassigned".to_owned(),
+                        _ => label.unwrap_or_else(|| "Unassigned".to_owned()),
+                    };
+                    let display_label = if multi_endpoint
+                        && !matches!(folder_key.identity, SidebarFolderIdentity::None)
+                        && label_counts.get(&base_label).copied().unwrap_or(0) > 1
+                    {
+                        let ep = endpoint_labels
+                            .get(&folder_key.endpoint_id)
+                            .map(String::as_str)
+                            .unwrap_or(&folder_key.endpoint_id);
+                        format!("{base_label} · {ep}")
+                    } else {
+                        base_label
+                    };
+                    (folder_key, display_label, max_updated, group_items)
+                })
+                .collect();
+
+            groups.sort_by(|(ka, la, ua, _), (kb, lb, ub, _)| {
+                let a_unassigned = matches!(ka.identity, SidebarFolderIdentity::None);
+                let b_unassigned = matches!(kb.identity, SidebarFolderIdentity::None);
+                a_unassigned
+                    .cmp(&b_unassigned)
+                    .then_with(|| match preferences.sort {
+                        SidebarSort::RecentActivity => ub
+                            .cmp(ua)
+                            .then_with(|| la.to_lowercase().cmp(&lb.to_lowercase())),
+                        SidebarSort::TitleAscending => la
+                            .to_lowercase()
+                            .cmp(&lb.to_lowercase())
+                            .then_with(|| la.cmp(lb)),
+                        SidebarSort::TitleDescending => lb
+                            .to_lowercase()
+                            .cmp(&la.to_lowercase())
+                            .then_with(|| lb.cmp(la)),
+                    })
+                    .then_with(|| ka.cmp(kb))
+            });
+
+            groups
+                .into_iter()
+                .map(|(folder_key, label, _, items)| {
+                    let key = SidebarGroupKey::Folder(folder_key);
+                    SidebarGroup {
+                        collapsed: preferences.is_group_collapsed(&key),
+                        key,
+                        label,
+                        items,
+                    }
+                })
+                .collect()
+        }
+        SidebarGroupBy::Time => {
+            let order = [
+                SidebarTimeBucket::Today,
+                SidebarTimeBucket::Yesterday,
+                SidebarTimeBucket::Last7Days,
+                SidebarTimeBucket::Last30Days,
+                SidebarTimeBucket::Older,
+                SidebarTimeBucket::Unknown,
+            ];
+            let mut buckets = BTreeMap::<SidebarTimeBucket, Vec<SidebarSessionItem>>::new();
+            for item in items {
+                buckets
+                    .entry(classify_time_bucket(item.updated_at_ms, now_ms))
+                    .or_default()
+                    .push(item);
+            }
+            let mut out = Vec::new();
+            for bucket in order {
+                if let Some(mut group_items) = buckets.remove(&bucket) {
+                    sort_items(&mut group_items, preferences.sort);
+                    let key = SidebarGroupKey::Time(bucket);
+                    out.push(SidebarGroup {
+                        collapsed: preferences.is_group_collapsed(&key),
+                        key,
+                        label: time_bucket_label(bucket).to_owned(),
+                        items: group_items,
+                    });
+                }
+            }
+            out
+        }
+        SidebarGroupBy::Activity => {
+            let order = [
+                SidebarActivityBucket::WaitingForInput,
+                SidebarActivityBucket::Running,
+                SidebarActivityBucket::Queued,
+                SidebarActivityBucket::Failed,
+                SidebarActivityBucket::Idle,
+                SidebarActivityBucket::NotStarted,
+                SidebarActivityBucket::Unknown,
+            ];
+            let mut buckets = BTreeMap::<SidebarActivityBucket, Vec<SidebarSessionItem>>::new();
+            for item in items {
+                buckets
+                    .entry(classify_activity_bucket(&item.activity))
+                    .or_default()
+                    .push(item);
+            }
+            let mut out = Vec::new();
+            for bucket in order {
+                if let Some(mut group_items) = buckets.remove(&bucket) {
+                    sort_items(&mut group_items, preferences.sort);
+                    let key = SidebarGroupKey::Activity(bucket);
+                    out.push(SidebarGroup {
+                        collapsed: preferences.is_group_collapsed(&key),
+                        key,
+                        label: activity_bucket_label(bucket).to_owned(),
+                        items: group_items,
+                    });
+                }
+            }
+            out
+        }
+        SidebarGroupBy::Endpoint => {
+            let mut buckets = BTreeMap::<String, Vec<SidebarSessionItem>>::new();
+            for item in items {
+                buckets
+                    .entry(item.address.endpoint_id.clone())
+                    .or_default()
+                    .push(item);
+            }
+            let mut entries: Vec<(usize, String, Vec<SidebarSessionItem>)> = buckets
+                .into_iter()
+                .map(|(endpoint_id, mut group_items)| {
+                    sort_items(&mut group_items, preferences.sort);
+                    let idx = source_order
+                        .get(&endpoint_id)
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    (idx, endpoint_id, group_items)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            entries
+                .into_iter()
+                .map(|(_, endpoint_id, items)| {
+                    let label = endpoint_labels
+                        .get(&endpoint_id)
+                        .cloned()
+                        .unwrap_or_else(|| endpoint_id.clone());
+                    let key = SidebarGroupKey::Endpoint(endpoint_id);
+                    SidebarGroup {
+                        collapsed: preferences.is_group_collapsed(&key),
+                        key,
+                        label,
+                        items,
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_store(endpoint_id: &str) -> MemoryProjectionStore {
+        let mut store = MemoryProjectionStore::new(endpoint_id);
+        store.connection = tekes_agent_session::ConnectionState::Ready;
+        store.inventory_ready = true;
+        store.control_ready = true;
+        store.actionables_ready = true;
+        store
+    }
+
+    fn insert_session(store: &mut MemoryProjectionStore, id: &str, summary: Value) {
+        store.sessions.insert(
+            id.into(),
+            SessionProjection {
+                summary: Some(summary),
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn projects_real_folders_keeps_durable_forks_and_excludes_subagents_and_ephemeral() {
+        let mut store = make_store("native");
+        store.workspaces = vec![json!({
+            "workspaceId": "ws-1",
+            "path": "/work/alpha",
+            "title": "Alpha Workspace"
+        })];
+        insert_session(
+            &mut store,
+            "main",
+            json!({
+                "sessionId": "main",
+                "title": "Main thread",
+                "workspaceId": "ws-1",
+                "cwd": "/work/alpha",
+                "updatedAt": 1_760_000_200_000.0,
+                "running": false,
+                "blank": false
+            }),
+        );
+        insert_session(
+            &mut store,
+            "fork",
+            json!({
+                "sessionId": "fork",
+                "title": "Durable fork",
+                "parentSessionId": "main",
+                "origin": "fork",
+                "cwd": "/work/beta",
+                "updatedAt": 1_760_000_100.0, // seconds should normalize to ms
+                "running": false,
+                "blank": false
+            }),
+        );
+        insert_session(
+            &mut store,
+            "subagent",
+            json!({
+                "sessionId": "subagent",
+                "title": "Subagent run",
+                "parentSessionId": "main",
+                "origin": "subagent",
+                "cwd": "/work/alpha",
+                "updatedAt": 1_760_000_300_000.0,
+                "running": true,
+                "blank": false
+            }),
+        );
+        insert_session(
+            &mut store,
+            "sidechat",
+            json!({
+                "sessionId": "sidechat",
+                "title": "Ephemeral sidechat",
+                "parentSessionId": "main",
+                "origin": "fork",
+                "ephemeral": true,
+                "cwd": "/work/alpha",
+                "updatedAt": 1_760_000_400_000.0,
+                "running": false,
+                "blank": false
+            }),
+        );
+        insert_session(
+            &mut store,
+            "unassigned",
+            json!({
+                "sessionId": "unassigned",
+                "updatedAt": 1_760_000_050_000.0,
+                "running": false,
+                "blank": true
+            }),
+        );
+        // Title projection clears or overrides summary title.
+        store
+            .sessions
+            .get_mut("unassigned")
+            .unwrap()
+            .projections
+            .insert(
+                "title".into(),
+                tekes_agent_session::VersionedValue {
+                    sequence: 3,
+                    value: json!("Projected Title"),
+                },
+            );
+
+        let app_archived = BTreeSet::new();
+        let pinned = BTreeSet::new();
+        let prefs = SidebarPreferences::default();
+        assert_eq!(prefs.group_by, SidebarGroupBy::Folder);
+
+        let proj = project_sidebar(
+            &[SidebarEndpointSource {
+                endpoint_id: "native",
+                endpoint_label: "Tekes Kernel",
+                harness_kind: "native",
+                store: &store,
+                application_archived: &app_archived,
+            }],
+            &pinned,
+            &prefs,
+            "",
+            1_760_000_500_000,
+        );
+
+        assert!(proj.pinned.is_none());
+        assert_eq!(proj.groups.len(), 3);
+        assert_eq!(proj.groups[0].label, "Alpha Workspace");
+        assert_eq!(proj.groups[0].items[0].address.session_id, "main");
+        assert_eq!(proj.groups[1].label, "beta");
+        assert_eq!(proj.groups[1].items[0].address.session_id, "fork");
+        assert_eq!(
+            proj.groups[1].items[0].kind,
+            SidebarSessionKind::DurableFork
+        );
+        assert_eq!(proj.groups[1].items[0].updated_at_ms, 1_760_000_100_000);
+        assert_eq!(proj.groups[2].label, "Unassigned");
+        assert_eq!(proj.groups[2].items[0].title, "Projected Title");
+    }
+
+    #[test]
+    fn supports_standalone_pinned_and_all_five_grouping_modes_across_endpoints() {
+        let now_ms: i64 = 1_760_050_000_000;
+        let mut kernel = make_store("kernel");
+        insert_session(
+            &mut kernel,
+            "s-today-run",
+            json!({
+                "sessionId": "s-today-run",
+                "title": "Running Today",
+                "cwd": "/repo/app",
+                "updatedAt": now_ms - 3_600_000,
+                "running": true,
+                "blank": false
+            }),
+        );
+        insert_session(
+            &mut kernel,
+            "s-yesterday-wait",
+            json!({
+                "sessionId": "s-yesterday-wait",
+                "title": "Needs Approval",
+                "cwd": "/repo/app",
+                "updatedAt": now_ms - MS_PER_DAY,
+                "running": false,
+                "blank": false
+            }),
+        );
+        kernel
+            .actionables
+            .insert("act-1".into(), json!({ "sessionId": "s-yesterday-wait" }));
+
+        let mut pi = make_store("pi");
+        insert_session(
+            &mut pi,
+            "s-today-run", // same sessionId on different endpoint must stay distinct
+            json!({
+                "sessionId": "s-today-run",
+                "title": "Pi Week Old",
+                "cwd": "/repo/app",
+                "updatedAt": now_ms - 4 * MS_PER_DAY,
+                "running": false,
+                "blank": false,
+                "status": "failed"
+            }),
+        );
+        insert_session(
+            &mut pi,
+            "s-archived",
+            json!({
+                "sessionId": "s-archived",
+                "title": "Archived Thread",
+                "cwd": "/repo/docs",
+                "updatedAt": now_ms - 40 * MS_PER_DAY,
+                "running": false,
+                "blank": false
+            }),
+        );
+
+        let sources = [
+            SidebarEndpointSource {
+                endpoint_id: "kernel",
+                endpoint_label: "Tekes Kernel",
+                harness_kind: "native",
+                store: &kernel,
+                application_archived: &BTreeSet::new(),
+            },
+            SidebarEndpointSource {
+                endpoint_id: "pi",
+                endpoint_label: "Pi",
+                harness_kind: "pi",
+                store: &pi,
+                application_archived: &BTreeSet::from(["s-archived".to_owned()]),
+            },
+        ];
+
+        let pinned_addr = SessionAddress {
+            endpoint_id: "kernel".into(),
+            session_id: "s-today-run".into(),
+        };
+        let pinned = BTreeSet::from([pinned_addr.clone()]);
+
+        // 1. Folder mode disambiguates colliding folder labels across endpoints + isolates Pinned & Archived.
+        let mut prefs = SidebarPreferences {
+            show_archived: true,
+            ..Default::default()
+        };
+        let folder_proj = project_sidebar(&sources, &pinned, &prefs, "", now_ms);
+        assert_eq!(folder_proj.pinned.as_ref().unwrap().items.len(), 1);
+        assert_eq!(
+            folder_proj.pinned.as_ref().unwrap().items[0].address,
+            pinned_addr
+        );
+        assert_eq!(folder_proj.archived_count, 1);
+        assert_eq!(folder_proj.archived.as_ref().unwrap().items.len(), 1);
+        assert_eq!(folder_proj.groups.len(), 2);
+        let labels: Vec<&str> = folder_proj
+            .groups
+            .iter()
+            .map(|g| g.label.as_str())
+            .collect();
+        assert!(labels.contains(&"app · Tekes Kernel"));
+        assert!(labels.contains(&"app · Pi"));
+
+        // 2. Time mode.
+        prefs.set_group_by(SidebarGroupBy::Time);
+        let time_proj = project_sidebar(&sources, &pinned, &prefs, "", now_ms);
+        assert_eq!(time_proj.pinned.as_ref().unwrap().items.len(), 1);
+        assert_eq!(
+            time_proj
+                .groups
+                .iter()
+                .map(|g| g.key.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                SidebarGroupKey::Time(SidebarTimeBucket::Yesterday),
+                SidebarGroupKey::Time(SidebarTimeBucket::Last7Days),
+            ]
+        );
+
+        // 3. Activity mode.
+        prefs.set_group_by(SidebarGroupBy::Activity);
+        let act_proj = project_sidebar(&sources, &pinned, &prefs, "", now_ms);
+        assert_eq!(
+            act_proj
+                .groups
+                .iter()
+                .map(|g| g.key.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                SidebarGroupKey::Activity(SidebarActivityBucket::WaitingForInput),
+                SidebarGroupKey::Activity(SidebarActivityBucket::Failed),
+            ]
+        );
+
+        // 4. Endpoint mode.
+        prefs.set_group_by(SidebarGroupBy::Endpoint);
+        let ep_proj = project_sidebar(&sources, &pinned, &prefs, "", now_ms);
+        assert_eq!(
+            ep_proj
+                .groups
+                .iter()
+                .map(|g| (g.label.as_str(), g.items.len()))
+                .collect::<Vec<_>>(),
+            vec![("Tekes Kernel", 1), ("Pi", 1)]
+        );
+
+        // 5. None (flat) mode still keeps standalone Pinned above Threads.
+        prefs.set_group_by(SidebarGroupBy::None);
+        let flat_proj = project_sidebar(&sources, &pinned, &prefs, "", now_ms);
+        assert_eq!(flat_proj.pinned.as_ref().unwrap().items.len(), 1);
+        assert_eq!(flat_proj.groups.len(), 1);
+        assert_eq!(flat_proj.groups[0].key, SidebarGroupKey::All);
+        assert_eq!(flat_proj.groups[0].items.len(), 2);
+    }
+}

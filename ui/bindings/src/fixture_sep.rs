@@ -18,12 +18,25 @@ use tokio::sync::broadcast;
 
 pub const DEFAULT_MAIN_SESSION_ID: &str = "session-alpha";
 pub const SECONDARY_SESSION_ID: &str = "session-beta";
+pub const TERTIARY_SESSION_ID: &str = "session-gamma";
 pub const CHILD_SUBAGENT_SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+const MS_PER_DAY: f64 = 86_400_000.0;
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(1_760_000_500_000.0)
+}
 
 #[derive(Clone, Debug)]
 struct SessionMeta {
     title: String,
-    folder: String,
+    cwd: String,
+    workspace_id: Option<String>,
+    origin: Option<String>,
+    ephemeral: bool,
     running: bool,
     status: String,
     updated_at: f64,
@@ -47,6 +60,8 @@ struct FixtureQueueItem {
 }
 
 struct FixtureState {
+    product_name: String,
+    workspaces: Vec<Value>,
     sessions: BTreeMap<String, SessionLine>,
     pinned_ids: Vec<String>,
     archived_ids: Vec<String>,
@@ -66,7 +81,7 @@ fn entry(seq: i64, kind: &str, data: Value) -> HistoryEntry {
     serde_json::from_value(json!({
         "event": {
             "seq": seq,
-            "time": 1_760_000_000.0 + seq as f64,
+            "time": now_ms() + seq as f64,
             "type": kind,
             "data": data
         }
@@ -88,7 +103,7 @@ fn summary_value(id: &str, line: &SessionLine) -> Value {
     let mut obj = json!({
         "sessionId": id,
         "title": line.meta.title,
-        "folder": line.meta.folder,
+        "cwd": line.meta.cwd,
         "running": line.meta.running,
         "blank": line.rows.is_empty(),
         "status": line.meta.status,
@@ -101,14 +116,24 @@ fn summary_value(id: &str, line: &SessionLine) -> Value {
             }
         }
     });
+    if let Some(ws_id) = &line.meta.workspace_id {
+        obj["workspaceId"] = json!(ws_id);
+    }
     if let Some(parent) = &line.meta.parent_session_id {
         obj["parentSessionId"] = json!(parent);
+    }
+    if let Some(origin) = &line.meta.origin {
+        obj["origin"] = json!(origin);
+    }
+    if line.meta.ephemeral {
+        obj["ephemeral"] = json!(true);
     }
     obj
 }
 
 #[derive(Clone)]
 pub struct FixtureSessionEndpoint {
+    identity: String,
     inner: Arc<Mutex<FixtureState>>,
     connects: Arc<AtomicU64>,
     connect_delay: Duration,
@@ -131,6 +156,7 @@ impl FixtureSessionEndpoint {
         let (control_tx, _) = broadcast::channel(128);
         let (actionables_tx, _) = broadcast::channel(128);
         let mut sessions = BTreeMap::new();
+        let base_now = now_ms();
 
         // 1. Primary session with 26 turns (> 80 entries) so pagination + tool report + markdown render cleanly.
         {
@@ -138,10 +164,13 @@ impl FixtureSessionEndpoint {
             let mut line = SessionLine {
                 meta: SessionMeta {
                     title: "AppHost 视图与会话工作台".into(),
-                    folder: "TekesAgentKit".into(),
+                    cwd: "/fixture/tekes-agentkit".into(),
+                    workspace_id: Some("ws-main".into()),
+                    origin: None,
+                    ephemeral: false,
                     running: false,
                     status: "active".into(),
-                    updated_at: 1_760_000_260.0,
+                    updated_at: base_now - 1_800_000.0,
                     parent_session_id: None,
                 },
                 rows: Vec::new(),
@@ -355,10 +384,13 @@ impl FixtureSessionEndpoint {
             let mut line = SessionLine {
                 meta: SessionMeta {
                     title: "验证工作区 Diff 与 Citation 引用".into(),
-                    folder: "workspace-qa".into(),
+                    cwd: "/fixture/workspace-qa".into(),
+                    workspace_id: Some("ws-qa".into()),
+                    origin: None,
+                    ephemeral: false,
                     running: false,
                     status: "active".into(),
-                    updated_at: 1_760_000_200.0,
+                    updated_at: base_now - MS_PER_DAY,
                     parent_session_id: None,
                 },
                 rows: Vec::new(),
@@ -440,10 +472,13 @@ impl FixtureSessionEndpoint {
             let mut line = SessionLine {
                 meta: SessionMeta {
                     title: "子代理：审计 WorkspaceServiceEndpoint 只读边界".into(),
-                    folder: "subagents".into(),
+                    cwd: "/fixture/workspace-qa".into(),
+                    workspace_id: Some("ws-qa".into()),
+                    origin: Some("subagent".into()),
+                    ephemeral: false,
                     running: false,
                     status: "completed".into(),
-                    updated_at: 1_760_000_190.0,
+                    updated_at: base_now - MS_PER_DAY - 60_000.0,
                     parent_session_id: Some(SECONDARY_SESSION_ID.into()),
                 },
                 rows: Vec::new(),
@@ -489,6 +524,65 @@ impl FixtureSessionEndpoint {
                 );
             }
             sessions.insert(CHILD_SUBAGENT_SESSION_ID.into(), line);
+        }
+
+        // 4. Durable fork session (must appear in Sidebar, unlike subagent/ephemeral sessions).
+        {
+            let (sender, _) = broadcast::channel(256);
+            let mut line = SessionLine {
+                meta: SessionMeta {
+                    title: "分支验证：多端 Sidebar 分组契约".into(),
+                    cwd: "/fixture/tekes-agentkit".into(),
+                    workspace_id: Some("ws-main".into()),
+                    origin: Some("fork".into()),
+                    ephemeral: false,
+                    running: false,
+                    status: "active".into(),
+                    updated_at: base_now - 4.0 * MS_PER_DAY,
+                    parent_session_id: Some(DEFAULT_MAIN_SESSION_ID.into()),
+                },
+                rows: Vec::new(),
+                sender,
+                cancel: Arc::new(AtomicBool::new(false)),
+                turn: 1,
+                todos: json!([]),
+                token_usage: json!({
+                    "uncachedInputTokens": 180,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "outputTokens": 64
+                }),
+            };
+            append_row(&mut line, "turn/start", json!({ "turn": 1 }));
+            append_row(
+                &mut line,
+                "user/message",
+                json!({
+                    "turn": 1,
+                    "id": "gamma-u-1",
+                    "content": [{ "type": "text", "text": "验证持久分叉会话在 Sidebar 中的可见性与分组。" }]
+                }),
+            );
+            append_row(
+                &mut line,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "sessionFinal": true,
+                    "message": {
+                        "id": "gamma-a-1",
+                        "content": [{ "type": "text", "text": "持久分叉会话（origin=fork, ephemeral=false）属于用户显式分支，应在 Sidebar 中保留。" }],
+                        "usage": { "inputTokens": 180, "outputTokens": 64 }
+                    }
+                }),
+            );
+            append_row(
+                &mut line,
+                "turn/end",
+                json!({ "turn": 1, "reason": "completed" }),
+            );
+            sessions.insert(TERTIARY_SESSION_ID.into(), line);
         }
 
         let mut actionables = BTreeMap::new();
@@ -548,9 +642,25 @@ impl FixtureSessionEndpoint {
         );
 
         Self {
+            identity: "fixture".into(),
             inner: Arc::new(Mutex::new(FixtureState {
+                product_name: "Local".into(),
+                workspaces: vec![
+                    json!({
+                        "workspaceId": "ws-main",
+                        "path": "/fixture/tekes-agentkit",
+                        "name": "TekesAgentKit",
+                        "title": "TekesAgentKit"
+                    }),
+                    json!({
+                        "workspaceId": "ws-qa",
+                        "path": "/fixture/workspace-qa",
+                        "name": "workspace-qa",
+                        "title": "workspace-qa"
+                    }),
+                ],
                 sessions,
-                pinned_ids: vec![DEFAULT_MAIN_SESSION_ID.into()],
+                pinned_ids: Vec::new(),
                 archived_ids: Vec::new(),
                 queues,
                 jobs,
@@ -562,6 +672,235 @@ impl FixtureSessionEndpoint {
                 control_tx,
                 actionables_tx,
                 next_id: 1,
+            })),
+            connects: Arc::new(AtomicU64::new(0)),
+            connect_delay,
+            chunk_delay,
+        }
+    }
+
+    pub fn secondary_pi_fixture(connect_delay: Duration, chunk_delay: Duration) -> Self {
+        let (inventory_tx, _) = broadcast::channel(128);
+        let (control_tx, _) = broadcast::channel(128);
+        let (actionables_tx, _) = broadcast::channel(128);
+        let mut sessions = BTreeMap::new();
+        let base_now = now_ms();
+
+        {
+            let (sender, _) = broadcast::channel(256);
+            let mut line = SessionLine {
+                meta: SessionMeta {
+                    title: "Pi 扩展插件与协议适配验证".into(),
+                    cwd: "/fixture/tekes-agentkit".into(),
+                    workspace_id: Some("pi-ws-kit".into()),
+                    origin: None,
+                    ephemeral: false,
+                    running: false,
+                    status: "active".into(),
+                    updated_at: base_now - 7_200_000.0,
+                    parent_session_id: None,
+                },
+                rows: Vec::new(),
+                sender,
+                cancel: Arc::new(AtomicBool::new(false)),
+                turn: 1,
+                todos: json!([]),
+                token_usage: json!({
+                    "uncachedInputTokens": 240,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "outputTokens": 88
+                }),
+            };
+            append_row(&mut line, "turn/start", json!({ "turn": 1 }));
+            append_row(
+                &mut line,
+                "user/message",
+                json!({
+                    "turn": 1,
+                    "id": "pi-1-u1",
+                    "content": [{ "type": "text", "text": "检查 Pi 端点上的会话标题与工作区目录映射。" }]
+                }),
+            );
+            append_row(
+                &mut line,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "sessionFinal": true,
+                    "message": {
+                        "id": "pi-1-a1",
+                        "content": [{ "type": "text", "text": "Pi 端点已就绪：支持跨端点切换、独立工作区标识与归档管理。" }],
+                        "usage": { "inputTokens": 240, "outputTokens": 88 }
+                    }
+                }),
+            );
+            append_row(
+                &mut line,
+                "turn/end",
+                json!({ "turn": 1, "reason": "completed" }),
+            );
+            sessions.insert("pi-session-1".into(), line);
+        }
+
+        {
+            let (sender, _) = broadcast::channel(256);
+            let mut line = SessionLine {
+                meta: SessionMeta {
+                    title: "文档站点架构评审与部署".into(),
+                    cwd: "/fixture/docs-site".into(),
+                    workspace_id: Some("pi-ws-docs".into()),
+                    origin: None,
+                    ephemeral: false,
+                    running: false,
+                    status: "completed".into(),
+                    updated_at: base_now - 12.0 * MS_PER_DAY,
+                    parent_session_id: None,
+                },
+                rows: Vec::new(),
+                sender,
+                cancel: Arc::new(AtomicBool::new(false)),
+                turn: 1,
+                todos: json!([]),
+                token_usage: json!({
+                    "uncachedInputTokens": 150,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "outputTokens": 52
+                }),
+            };
+            append_row(&mut line, "turn/start", json!({ "turn": 1 }));
+            append_row(
+                &mut line,
+                "user/message",
+                json!({
+                    "turn": 1,
+                    "id": "pi-2-u1",
+                    "content": [{ "type": "text", "text": "梳理 docs-site 目录下的静态构建配置。" }]
+                }),
+            );
+            append_row(
+                &mut line,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "sessionFinal": true,
+                    "message": {
+                        "id": "pi-2-a1",
+                        "content": [{ "type": "text", "text": "已完成 docs-site 目录检查，所有路由与静态资产索引正常。" }],
+                        "usage": { "inputTokens": 150, "outputTokens": 52 }
+                    }
+                }),
+            );
+            append_row(
+                &mut line,
+                "turn/end",
+                json!({ "turn": 1, "reason": "completed" }),
+            );
+            sessions.insert("pi-session-2".into(), line);
+        }
+
+        {
+            let (sender, _) = broadcast::channel(256);
+            let mut line = SessionLine {
+                meta: SessionMeta {
+                    title: "旧版迁移归档记录".into(),
+                    cwd: "/fixture/docs-site".into(),
+                    workspace_id: Some("pi-ws-docs".into()),
+                    origin: None,
+                    ephemeral: false,
+                    running: false,
+                    status: "archived".into(),
+                    updated_at: base_now - 40.0 * MS_PER_DAY,
+                    parent_session_id: None,
+                },
+                rows: Vec::new(),
+                sender,
+                cancel: Arc::new(AtomicBool::new(false)),
+                turn: 1,
+                todos: json!([]),
+                token_usage: json!({
+                    "uncachedInputTokens": 80,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "outputTokens": 24
+                }),
+            };
+            append_row(&mut line, "turn/start", json!({ "turn": 1 }));
+            append_row(
+                &mut line,
+                "user/message",
+                json!({
+                    "turn": 1,
+                    "id": "pi-arch-u1",
+                    "content": [{ "type": "text", "text": "旧版文档迁移检查。" }]
+                }),
+            );
+            append_row(
+                &mut line,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "sessionFinal": true,
+                    "message": {
+                        "id": "pi-arch-a1",
+                        "content": [{ "type": "text", "text": "该迁移任务已归档。" }]
+                    }
+                }),
+            );
+            append_row(
+                &mut line,
+                "turn/end",
+                json!({ "turn": 1, "reason": "completed" }),
+            );
+            sessions.insert("pi-session-archived".into(), line);
+        }
+
+        let mut settings_values = BTreeMap::new();
+        settings_values.insert(
+            "execution".into(),
+            json!({
+                "approvalPolicy": "ask",
+                "sandboxMode": "workspace-write",
+                "maxTurns": 16,
+                "apiToken": "sk-pi-fixture-secret"
+            }),
+        );
+
+        Self {
+            identity: "pi-local".into(),
+            inner: Arc::new(Mutex::new(FixtureState {
+                product_name: "Pi".into(),
+                workspaces: vec![
+                    json!({
+                        "workspaceId": "pi-ws-kit",
+                        "path": "/fixture/tekes-agentkit",
+                        "name": "TekesAgentKit",
+                        "title": "TekesAgentKit"
+                    }),
+                    json!({
+                        "workspaceId": "pi-ws-docs",
+                        "path": "/fixture/docs-site",
+                        "name": "docs-site",
+                        "title": "docs-site"
+                    }),
+                ],
+                sessions,
+                pinned_ids: Vec::new(),
+                archived_ids: vec!["pi-session-archived".into()],
+                queues: BTreeMap::new(),
+                jobs: BTreeMap::new(),
+                actionables: BTreeMap::new(),
+                settings_revision: 1,
+                settings_values,
+                settings_read_only: false,
+                inventory_tx,
+                control_tx,
+                actionables_tx,
+                next_id: 100,
             })),
             connects: Arc::new(AtomicU64::new(0)),
             connect_delay,
@@ -617,9 +956,13 @@ impl EndpointConnector for FixtureSessionEndpoint {
             "fixture-gen-{}",
             self.connects.fetch_add(1, Ordering::SeqCst)
         );
+        let (product_name, attached_sessions) = {
+            let guard = self.inner.lock().expect("fixture lock");
+            (guard.product_name.clone(), guard.sessions.len() as i64)
+        };
         let host: HostDescription = serde_json::from_value(json!({
             "protocolVersion": 4,
-            "product": { "name": "Local SEP Fixture", "version": "1.0.0" },
+            "product": { "name": product_name, "version": "1.0.0" },
             "capabilities": [
                 "workspace-sync",
                 "session-inventory-sync",
@@ -629,7 +972,7 @@ impl EndpointConnector for FixtureSessionEndpoint {
             ],
             "cwd": "/fixture/tekes-agentkit",
             "home": "/fixture",
-            "attachedSessions": 2,
+            "attachedSessions": attached_sessions,
             "canOpenPath": false
         }))?;
         Ok(Arc::new(ConnectedFixtureEndpoint {
@@ -643,7 +986,7 @@ impl EndpointConnector for FixtureSessionEndpoint {
 #[async_trait]
 impl SessionEndpoint for ConnectedFixtureEndpoint {
     fn identity(&self) -> &str {
-        "fixture"
+        &self.fixture.identity
     }
 
     fn host(&self) -> &HostDescription {
@@ -676,19 +1019,19 @@ impl SessionEndpoint for ConnectedFixtureEndpoint {
         let g = self.generation.clone();
         match target {
             StreamTarget::WorkspaceInventory => {
-                let (pinned, archived) = {
+                let (workspaces, pinned, archived) = {
                     let guard = self.fixture.inner.lock().expect("fixture lock");
-                    (guard.pinned_ids.clone(), guard.archived_ids.clone())
+                    (
+                        guard.workspaces.clone(),
+                        guard.pinned_ids.clone(),
+                        guard.archived_ids.clone(),
+                    )
                 };
                 let baseline = json!({
                     "type": "baseline",
                     "generation": g,
                     "snapshot": {
-                        "items": [{
-                            "workspaceId": "ws-main",
-                            "path": "/fixture/tekes-agentkit",
-                            "name": "TekesAgentKit"
-                        }],
+                        "items": workspaces,
                         "archivedSessionIds": archived,
                         "pinnedSessionIds": pinned,
                     }
@@ -926,14 +1269,29 @@ impl SessionEndpoint for ConnectedFixtureEndpoint {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("session-new-{}", guard.next_id));
+                let cwd = payload["cwd"]
+                    .as_str()
+                    .or_else(|| payload["execution"]["cwd"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("/fixture/tekes-agentkit")
+                    .to_owned();
+                let workspace_id = guard
+                    .workspaces
+                    .iter()
+                    .find(|w| w["path"].as_str() == Some(cwd.as_str()))
+                    .and_then(|w| w["workspaceId"].as_str())
+                    .map(str::to_owned);
                 let (sender, _) = broadcast::channel(256);
                 let line = SessionLine {
                     meta: SessionMeta {
                         title: format!("新建对话 {}", guard.next_id),
-                        folder: "tekes-agentkit".into(),
+                        cwd,
+                        workspace_id,
+                        origin: None,
+                        ephemeral: false,
                         running: false,
                         status: "active".into(),
-                        updated_at: 1_760_000_300.0 + guard.next_id as f64,
+                        updated_at: now_ms(),
                         parent_session_id: None,
                     },
                     rows: Vec::new(),
@@ -958,22 +1316,36 @@ impl SessionEndpoint for ConnectedFixtureEndpoint {
             }
             "session.fork" => {
                 let parent_id = string(&payload, "sessionId")?.to_owned();
+                let ephemeral = payload["ephemeral"].as_bool().unwrap_or(true);
                 let mut guard = self.fixture.inner.lock().expect("fixture lock");
                 guard.next_id += 1;
                 let fork_id = format!("sidechat-{}", guard.next_id);
-                let parent_title = guard
+                let (parent_title, parent_cwd, parent_ws) = guard
                     .sessions
                     .get(&parent_id)
-                    .map(|l| l.meta.title.clone())
-                    .unwrap_or_else(|| parent_id.clone());
+                    .map(|l| {
+                        (
+                            l.meta.title.clone(),
+                            l.meta.cwd.clone(),
+                            l.meta.workspace_id.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| (parent_id.clone(), "/fixture/tekes-agentkit".into(), None));
                 let (sender, _) = broadcast::channel(256);
                 let mut line = SessionLine {
                     meta: SessionMeta {
-                        title: format!("SideChat · {parent_title}"),
-                        folder: "sidechats".into(),
+                        title: if ephemeral {
+                            format!("SideChat · {parent_title}")
+                        } else {
+                            format!("{parent_title} (Fork)")
+                        },
+                        cwd: parent_cwd,
+                        workspace_id: parent_ws,
+                        origin: Some("fork".into()),
+                        ephemeral,
                         running: false,
                         status: "active".into(),
-                        updated_at: 1_760_000_400.0 + guard.next_id as f64,
+                        updated_at: now_ms(),
                         parent_session_id: Some(parent_id),
                     },
                     rows: Vec::new(),
@@ -1117,7 +1489,8 @@ impl SessionEndpoint for ConnectedFixtureEndpoint {
                         json!({
                             "sessionId": id,
                             "title": line.meta.title,
-                            "folder": line.meta.folder,
+                            "cwd": line.meta.cwd,
+                            "workspaceId": line.meta.workspace_id,
                         })
                     })
                     .collect();
@@ -1215,7 +1588,7 @@ impl SessionEndpoint for ConnectedFixtureEndpoint {
                     let mut guard = endpoint.inner.lock().expect("fixture lock");
                     if let Some(line) = guard.sessions.get_mut(&id) {
                         line.meta.running = false;
-                        line.meta.updated_at += 1.0;
+                        line.meta.updated_at = now_ms();
                         append_row(
                             line,
                             "assistant/message",

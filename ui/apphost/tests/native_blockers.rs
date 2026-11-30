@@ -10,25 +10,28 @@ use tekes_agent_apphost::{
 };
 use tekes_agent_components_ui::{
     COMPOSER_SEND_BTN_ID, ComposerIntent, ComposerSurface, RUN_CONTAINER_STACK_ID,
-    ResponsiveWidthMode, SIDEBAR_CONTEXT_MENU_ID, SIDEBAR_LIST_ID, SIDEBAR_RENAME_BTN_ID,
-    SIDEBAR_RENAME_INPUT_ID, SidebarFilterSelection, SidebarIntent, SidebarRowModel,
-    SidebarSurface, TASKS_ERROR_ID, TRANSCRIPT_ERROR_PANEL_ID, TRANSCRIPT_ROOT_ID,
-    TRANSCRIPT_STATUS_ID, TasksQueueSurface, TasksQueueViewModel, TranscriptSurface,
+    ResponsiveWidthMode, SIDEBAR_CONTEXT_MENU_ID, SIDEBAR_RENAME_BTN_ID, SIDEBAR_RENAME_INPUT_ID,
+    SidebarIntent, SidebarSurface, SidebarViewModel, TASKS_ERROR_ID, TRANSCRIPT_ERROR_PANEL_ID,
+    TRANSCRIPT_ROOT_ID, TRANSCRIPT_STATUS_ID, TasksQueueSurface, TasksQueueViewModel,
+    TranscriptSurface,
 };
 use tekes_agent_contract::{
     EndpointCapabilities, EndpointConnector, Error, FrameStream, HistoryPage, HistoryRequest,
-    HostDescription, SessionEndpoint, StreamTarget, unsupported,
+    HostDescription, SessionAddress, SessionEndpoint, StreamTarget, unsupported,
 };
-use tekes_agent_presentation::{ComposerDestination, RunController, RunScope};
+use tekes_agent_presentation::{
+    ComposerDestination, RunController, RunScope, SidebarPreferences, ThreadPreferences,
+};
 use tekes_agent_session::{MemoryProjectionStore, SessionRuntime};
 use tekes_agent_ui_bindings::{
-    DEFAULT_MAIN_SESSION_ID, FixtureSessionEndpoint, RunWorkbenchBinding, UiWakeNotifier,
+    DEFAULT_MAIN_SESSION_ID, FixtureSessionEndpoint, RunWorkbenchBinding, SidebarWorkbenchBinding,
+    UiWakeNotifier,
 };
 use tekes_ui_app_host::{AppWindow, PresentationOptions};
 use tekes_ui_controls::{
     ControlKey,
     composition::{
-        AccessibilityAction, Component, Content, ContentActionSource, ContentEvent, ContentHost,
+        AccessibilityAction, Component, ComponentId, Content, ContentEvent, ContentHost,
         ContentKeyEvent, ContentRole, InputModifiers, KeyedSelectableListContent, MenuContent,
         PointerButton, PointerEvent, PointerModifiers, PointerPhase, StackContent, TextContent,
     },
@@ -278,6 +281,7 @@ fn blocker1_pointer_stop_after_rendered_turn_never_clears_geometry_and_cancels_a
 
 #[derive(Clone)]
 struct ErrorScopeEndpoint {
+    identity: String,
     inner: Arc<Mutex<ErrorScopeState>>,
     cancel_gate_a: Arc<Notify>,
     cancel_gate_entered: Arc<Notify>,
@@ -305,7 +309,12 @@ struct ErrorScopeState {
 
 impl ErrorScopeEndpoint {
     fn new() -> Self {
+        Self::with_identity("error-scope")
+    }
+
+    fn with_identity(identity: impl Into<String>) -> Self {
         Self {
+            identity: identity.into(),
             inner: Arc::new(Mutex::new(ErrorScopeState {
                 rpcs: Vec::new(),
                 journal_txs: BTreeMap::new(),
@@ -371,7 +380,7 @@ impl EndpointConnector for ErrorScopeEndpoint {
 #[async_trait]
 impl SessionEndpoint for ErrorScopeSessionEndpoint {
     fn identity(&self) -> &str {
-        "error-scope"
+        &self.source.identity
     }
     fn host(&self) -> &HostDescription {
         &self.host
@@ -557,6 +566,32 @@ impl SessionEndpoint for ErrorScopeSessionEndpoint {
                     }));
                 }
                 Ok(json!({ "sessionId": sid }))
+            }
+            "session.rename" => {
+                let sid = payload["sessionId"].as_str().unwrap_or("").to_owned();
+                let title = payload["title"].as_str().unwrap_or("").to_owned();
+                let mut guard = self.source.inner.lock().unwrap();
+                let mut snapshot_to_send = None;
+                if let Some(items) = guard.custom_items.as_mut() {
+                    for item in items.iter_mut() {
+                        if item["sessionId"] == sid {
+                            let next_seq = item["projections"]["asOfSeq"].as_i64().unwrap_or(1) + 1;
+                            item["projections"] = json!({
+                                "asOfSeq": next_seq,
+                                "values": {"title": title}
+                            });
+                            snapshot_to_send = Some(json!({
+                                "type": "upsert",
+                                "generation": "g",
+                                "session": item.clone()
+                            }));
+                        }
+                    }
+                }
+                if let (Some(tx), Some(frame)) = (guard.inventory_tx.as_ref(), snapshot_to_send) {
+                    let _ = tx.send(Ok(frame));
+                }
+                Ok(json!({ "sessionId": sid, "title": title }))
             }
             _ => Ok(json!({ "accepted": true })),
         }
@@ -1333,6 +1368,76 @@ fn overlapping_same_turn_stop_late_rejection_does_not_resurrect_error_in_transcr
     rt.block_on(runtime.stop()).unwrap();
 }
 
+fn visible_sidebar_names(host: &ContentHost, surface: &SidebarSurface) -> Vec<String> {
+    surface
+        .group_list_ids()
+        .into_iter()
+        .flat_map(|list_id| {
+            host.get(list_id)
+                .and_then(|c| c.component::<KeyedSelectableListContent>())
+                .map(|list| {
+                    list.semantic_parts()
+                        .into_iter()
+                        .map(|p| p.semantics.name)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn find_row_list_and_frame(
+    host: &ContentHost,
+    surface: &SidebarSurface,
+    label: &str,
+) -> (tekes_ui_controls::composition::ComponentId, Rect, usize) {
+    for list_id in surface.group_list_ids() {
+        if let Some(list) = host
+            .get(list_id)
+            .and_then(|n| n.component::<KeyedSelectableListContent>())
+            && let Some(part) = list
+                .semantic_parts()
+                .into_iter()
+                .find(|p| p.semantics.name == label)
+        {
+            return (list_id, part.frame, part.index);
+        }
+    }
+    panic!("missing row `{label}` in rendered sidebar groups");
+}
+
+fn row_center_in_groups(host: &ContentHost, surface: &SidebarSurface, label: &str) -> Point {
+    let (_, frame, _) = find_row_list_and_frame(host, surface, label);
+    Point::new(
+        frame.origin.x + frame.size.width * 0.5,
+        frame.origin.y + frame.size.height * 0.5,
+    )
+}
+
+fn sync_binding_sidebar(
+    binding: &RunWorkbenchBinding,
+    prefs: &SidebarPreferences,
+    host: &mut ContentHost,
+    surface: &mut SidebarSurface,
+    text: &mut TestTextBackend,
+    rect: Rect,
+) {
+    let vm = SidebarViewModel {
+        projection: binding.sidebar_projection(prefs),
+        selected_session: binding.active_session_address(),
+        show_endpoint_badges: false,
+    };
+    surface.sync(host, &vm, ResponsiveWidthMode::Expanded);
+    host.render(
+        &mut Scene::new(),
+        text,
+        rect,
+        rect,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+}
+
 #[test]
 fn session_sidebar_container_renders_confirmed_titles_matches_search_and_routes_explicit_archive_unarchive()
  {
@@ -1372,70 +1477,28 @@ fn session_sidebar_container_renders_confirmed_titles_matches_search_and_routes_
     binding.open_initial_session("a").unwrap();
     workbench.attach_run_binding(Arc::clone(&binding));
 
-    // Mount only public AppHost containers and wire AppWindow navigation.
     let main = AgentRunContainer::build("run", workbench.clone()).unwrap();
-    let sidebar = SessionSidebarContainer::build("sidebar", workbench.clone()).unwrap();
+    let sidebar = SessionSidebarContainer::build("sidebar", workbench).unwrap();
     let _app = AppWindow::from_containers(
         vec![sidebar.into(), main.into()],
         PresentationOptions::new("run").nav_bar("sidebar"),
     )
     .unwrap();
 
-    // Drive SidebarSurface on ContentHost to verify rendered row titles, search hit, and context menu actions.
     let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
     host.set_window_active(true);
     host.set_action_events(true);
+    SidebarSurface::bind_context_menu(&mut host);
     let mut surface = SidebarSurface::new();
     let mut text = TestTextBackend::new();
-
-    let sync_sidebar =
-        |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
-            let rows: Vec<SidebarRowModel> = binding
-                .sidebar_rows()
-                .into_iter()
-                .map(|r| SidebarRowModel {
-                    session_id: r.session_id,
-                    title: r.title,
-                    folder: r.folder,
-                    activity: r.activity,
-                    running: r.running,
-                    pinned: r.pinned,
-                    archived: r.archived,
-                })
-                .collect();
-            let selected = binding.current_scope().map(|s| s.session_id);
-            surface.sync(
-                host,
-                &rows,
-                selected.as_deref(),
-                SidebarFilterSelection::All,
-                ResponsiveWidthMode::Expanded,
-            );
-            let rect = Rect::new(0.0, 0.0, 320.0, 640.0);
-            host.render(
-                &mut Scene::new(),
-                text,
-                rect,
-                rect,
-                Palette::from(Theme::LIGHT),
-            )
-            .unwrap();
-        };
-
-    sync_sidebar(&mut host, &mut surface, &mut text);
-    let menu_binding = host
-        .bind_context_menu(SIDEBAR_LIST_ID, SIDEBAR_CONTEXT_MENU_ID)
-        .unwrap();
-    let visible_names = |host: &ContentHost| -> Vec<String> {
-        host.get(SIDEBAR_LIST_ID)
-            .and_then(|c| c.component::<KeyedSelectableListContent>())
-            .unwrap()
-            .semantic_parts()
-            .into_iter()
-            .map(|p| p.semantics.name)
-            .collect()
+    let rect = Rect::new(0.0, 0.0, 320.0, 640.0);
+    let prefs = SidebarPreferences {
+        show_archived: true,
+        ..Default::default()
     };
-    let names = visible_names(&host);
+
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
+    let names = visible_sidebar_names(&host, &surface);
     assert!(
         names.iter().any(|n| n == "Acceptance B"),
         "names: {names:?}"
@@ -1443,15 +1506,21 @@ fn session_sidebar_container_renders_confirmed_titles_matches_search_and_routes_
 
     binding.select_session("b");
     rt.block_on(wait_store(&runtime, |s| s.sessions["b"].journal_ready));
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
 
     let trigger_menu_item = |host: &mut ContentHost,
                              surface: &mut SidebarSurface,
                              text: &mut TestTextBackend,
-                             label: &str| {
-        host.request_context_menu(menu_binding, ContentActionSource::Accessibility)
-            .unwrap();
-        let rect = Rect::new(0.0, 0.0, 320.0, 640.0);
+                             target_title: &str,
+                             item_label: &str| {
+        let (list_id, _, _) = find_row_list_and_frame(host, surface, target_title);
+        let menu_id = surface
+            .list_context_menu_id(list_id)
+            .expect("list context menu bound");
+        assert!(
+            host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
+                .consumed
+        );
         host.render(
             &mut Scene::new(),
             text,
@@ -1461,33 +1530,38 @@ fn session_sidebar_container_renders_confirmed_titles_matches_search_and_routes_
         )
         .unwrap();
         let part_id = host
-            .get(SIDEBAR_CONTEXT_MENU_ID)
+            .get(menu_id)
             .and_then(|c| c.component::<MenuContent>())
             .unwrap()
             .semantic_parts()
             .into_iter()
-            .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == label)
-            .unwrap_or_else(|| panic!("expected MenuItem `{label}`"))
+            .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == item_label)
+            .unwrap_or_else(|| panic!("expected MenuItem `{item_label}`"))
             .index;
-        let pick_resp = host.accessibility_action(
-            SIDEBAR_CONTEXT_MENU_ID,
-            Some(part_id),
-            AccessibilityAction::Press,
-        );
+        let pick_resp =
+            host.accessibility_action(menu_id, Some(part_id), AccessibilityAction::Press);
         assert!(pick_resp.activated);
         let records = host.drain_action_records();
-        let selected = binding.current_scope().map(|s| s.session_id);
-        for intent in surface.handle_actions(host, selected.as_deref(), &records) {
+        let selected = binding.active_session_address();
+        for intent in surface.handle_actions(host, selected.as_ref(), &records) {
             match intent {
-                SidebarIntent::ArchiveSession(sid) => binding.archive_session(&sid),
-                SidebarIntent::UnarchiveSession(sid) => binding.unarchive_session(&sid),
+                SidebarIntent::ArchiveSession(addr) => binding.archive_session(&addr.session_id),
+                SidebarIntent::UnarchiveSession(addr) => {
+                    binding.unarchive_session(&addr.session_id)
+                }
                 _ => {}
             }
         }
     };
 
     // Archive B, restore B externally, reconnect -> B reappears active -> menu "Archive" sends session.archive to B.
-    trigger_menu_item(&mut host, &mut surface, &mut text, "Archive");
+    trigger_menu_item(
+        &mut host,
+        &mut surface,
+        &mut text,
+        "Acceptance B",
+        "Archive",
+    );
     for _ in 0..80 {
         if endpoint
             .inner
@@ -1506,11 +1580,21 @@ fn session_sidebar_container_renders_confirmed_titles_matches_search_and_routes_
     rt.block_on(runtime.reconnect()).unwrap();
     binding.select_session("b");
     rt.block_on(wait_store(&runtime, |s| s.sessions["b"].journal_ready));
-    sync_sidebar(&mut host, &mut surface, &mut text);
-    assert!(visible_names(&host).iter().any(|n| n == "Acceptance B"));
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
+    assert!(
+        visible_sidebar_names(&host, &surface)
+            .iter()
+            .any(|n| n == "Acceptance B")
+    );
 
     let rpc_start = endpoint.inner.lock().unwrap().rpcs.len();
-    trigger_menu_item(&mut host, &mut surface, &mut text, "Archive");
+    trigger_menu_item(
+        &mut host,
+        &mut surface,
+        &mut text,
+        "Acceptance B",
+        "Archive",
+    );
     for _ in 0..80 {
         if endpoint.inner.lock().unwrap().rpcs[rpc_start..]
             .iter()
@@ -1531,14 +1615,20 @@ fn session_sidebar_container_renders_confirmed_titles_matches_search_and_routes_
     // Selecting authoritatively archived row C flips context menu to "Unarchive" and routes to session.unarchive.
     binding.select_session("c");
     rt.block_on(wait_store(&runtime, |s| s.sessions["c"].journal_ready));
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert!(
-        visible_names(&host)
+        visible_sidebar_names(&host, &surface)
             .iter()
             .any(|n| n == "Archived C (Archived)")
     );
     let c_rpc_start = endpoint.inner.lock().unwrap().rpcs.len();
-    trigger_menu_item(&mut host, &mut surface, &mut text, "Unarchive");
+    trigger_menu_item(
+        &mut host,
+        &mut surface,
+        &mut text,
+        "Archived C (Archived)",
+        "Unarchive",
+    );
     for _ in 0..80 {
         if endpoint.inner.lock().unwrap().rpcs[c_rpc_start..]
             .iter()
@@ -1612,54 +1702,14 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
     let mut surface = SidebarSurface::new();
     let mut text = TestTextBackend::new();
     let rect = Rect::new(0.0, 0.0, 320.0, 640.0);
+    let mut prefs = SidebarPreferences {
+        show_archived: true,
+        ..Default::default()
+    };
 
-    let sync_sidebar =
-        |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
-            let rows: Vec<SidebarRowModel> = binding
-                .sidebar_rows()
-                .into_iter()
-                .map(|r| SidebarRowModel {
-                    session_id: r.session_id,
-                    title: r.title,
-                    folder: r.folder,
-                    activity: r.activity,
-                    running: r.running,
-                    pinned: r.pinned,
-                    archived: r.archived,
-                })
-                .collect();
-            let selected = binding.current_scope().map(|s| s.session_id);
-            surface.sync(
-                host,
-                &rows,
-                selected.as_deref(),
-                SidebarFilterSelection::All,
-                ResponsiveWidthMode::Expanded,
-            );
-            host.render(
-                &mut Scene::new(),
-                text,
-                rect,
-                rect,
-                Palette::from(Theme::LIGHT),
-            )
-            .unwrap();
-        };
-
-    let row_center = |host: &ContentHost, label: &str| -> Point {
-        let frame = host
-            .get(SIDEBAR_LIST_ID)
-            .and_then(|n| n.component::<KeyedSelectableListContent>())
-            .unwrap()
-            .semantic_parts()
-            .into_iter()
-            .find(|p| p.semantics.name == label)
-            .unwrap_or_else(|| panic!("missing row `{label}`"))
-            .frame;
-        Point::new(
-            frame.origin.x + frame.size.width * 0.5,
-            frame.origin.y + frame.size.height * 0.5,
-        )
+    let addr = |sid: &str| SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: sid.to_owned(),
     };
 
     let dispatch_row_menu = |host: &mut ContentHost,
@@ -1669,7 +1719,7 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
                              expected_sid: &str,
                              item_label: &str|
      -> Vec<SidebarIntent> {
-        let point = row_center(host, row_label);
+        let point = row_center_in_groups(host, surface, row_label);
         let resp = host
             .event_with_text(
                 &ContentEvent::Pointer(PointerEvent {
@@ -1697,7 +1747,10 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         let menu_id = surface
             .open_context_menu_id(host)
             .expect("row context menu must open");
-        assert_eq!(Some(menu_id), surface.row_context_menu_id(expected_sid));
+        assert_eq!(
+            Some(menu_id),
+            surface.row_context_menu_id(&addr(expected_sid))
+        );
         let part_id = host
             .get(menu_id)
             .and_then(|c| c.component::<MenuContent>())
@@ -1711,11 +1764,11 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
             host.accessibility_action(menu_id, Some(part_id), AccessibilityAction::Press);
         assert!(pick_resp.activated);
         let records = host.drain_action_records();
-        let selected = binding.current_scope().map(|s| s.session_id);
-        surface.handle_actions(host, selected.as_deref(), &records)
+        let selected = binding.active_session_address();
+        surface.handle_actions(host, selected.as_ref(), &records)
     };
 
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
 
     // 1. While A is selected, right-clicking archived B opens B's menu ("Unarchive") and dispatches to B.
@@ -1727,10 +1780,7 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         "b",
         "Unarchive",
     );
-    assert_eq!(
-        intents,
-        vec![SidebarIntent::UnarchiveSession("b".to_owned())]
-    );
+    assert_eq!(intents, vec![SidebarIntent::UnarchiveSession(addr("b"))]);
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
     let rpc_start = endpoint.inner.lock().unwrap().rpcs.len();
     binding.unarchive_session("b");
@@ -1744,7 +1794,7 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         std::thread::sleep(Duration::from_millis(10));
     }
     rt.block_on(runtime.reconnect()).unwrap();
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
 
     // 2. While A is selected, right-clicking active C -> Archive targets C, NOT A.
     let rpc_start_c = endpoint.inner.lock().unwrap().rpcs.len();
@@ -1756,13 +1806,10 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         "c",
         "Archive",
     );
-    assert_eq!(
-        intents_c,
-        vec![SidebarIntent::ArchiveSession("c".to_owned())]
-    );
+    assert_eq!(intents_c, vec![SidebarIntent::ArchiveSession(addr("c"))]);
     for intent in intents_c {
-        if let SidebarIntent::ArchiveSession(sid) = intent {
-            binding.archive_session(&sid);
+        if let SidebarIntent::ArchiveSession(a) = intent {
+            binding.archive_session(&a.session_id);
         }
     }
     for _ in 0..80 {
@@ -1787,7 +1834,7 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
     );
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
     rt.block_on(runtime.reconnect()).unwrap();
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
 
     // 3. While A is selected, Pin / Unpin and Rename on visible B target B while keeping A selected.
     let pin_intents = dispatch_row_menu(
@@ -1798,7 +1845,7 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         "b",
         "Pin / Unpin",
     );
-    assert_eq!(pin_intents, vec![SidebarIntent::TogglePin("b".to_owned())]);
+    assert_eq!(pin_intents, vec![SidebarIntent::TogglePin(addr("b"))]);
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
 
     let rename_open = dispatch_row_menu(
@@ -1818,29 +1865,33 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         Palette::from(Theme::LIGHT),
     )
     .unwrap();
-    host.get_mut(SIDEBAR_RENAME_INPUT_ID)
+    let rename_field = host
+        .get_mut(SIDEBAR_RENAME_INPUT_ID)
         .and_then(|n| n.component_mut::<tekes_ui_controls::composition::TextFieldContent>())
-        .unwrap()
-        .insert_text("B Renamed Off Selection", None);
+        .unwrap();
+    rename_field.select_all();
+    rename_field.insert_text("B Renamed Off Selection", None);
     let save_resp =
         host.accessibility_action(SIDEBAR_RENAME_BTN_ID, None, AccessibilityAction::Press);
     assert!(save_resp.activated);
     let save_records = host.drain_action_records();
-    let rename_intents = surface.handle_actions(&mut host, Some("a"), &save_records);
+    let a_addr = addr("a");
+    let rename_intents = surface.handle_actions(&mut host, Some(&a_addr), &save_records);
     assert_eq!(
         rename_intents,
         vec![SidebarIntent::RenameSession {
-            session_id: "b".to_owned(),
+            address: addr("b"),
             title: "B Renamed Off Selection".to_owned(),
         }]
     );
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
 
-    // 4. Empty space right-click inside SIDEBAR_LIST_ID does NOT target selected A.
-    let list_frame = host.get(SIDEBAR_LIST_ID).unwrap().frame();
+    // 4. Empty space right-click inside group 0 list does NOT target selected A.
+    let list0_id = surface.group_list_ids()[0];
+    let list_frame = host.get(list0_id).unwrap().frame();
     let empty_point = Point::new(
         list_frame.origin.x + list_frame.size.width * 0.5,
-        list_frame.origin.y + list_frame.size.height - 10.0,
+        list_frame.origin.y + list_frame.size.height + 2.0,
     );
     let _ = host.event_with_text(
         &ContentEvent::Pointer(PointerEvent {
@@ -1880,7 +1931,7 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
             AccessibilityAction::Press,
         );
         let empty_records = host.drain_action_records();
-        let empty_intents = surface.handle_actions(&mut host, Some("a"), &empty_records);
+        let empty_intents = surface.handle_actions(&mut host, Some(&a_addr), &empty_records);
         assert!(
             empty_intents.is_empty(),
             "empty-space pointer menu must not hit A: {empty_intents:?}"
@@ -1901,24 +1952,10 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         .and_then(|n| n.component_mut::<tekes_ui_controls::composition::TextFieldContent>())
         .unwrap()
         .insert_text("Should Cancel", None);
-    let only_a = vec![SidebarRowModel {
-        session_id: "a".to_owned(),
-        title: "Acceptance A".to_owned(),
-        folder: "默认".to_owned(),
-        activity: "idle".to_owned(),
-        running: false,
-        pinned: false,
-        archived: false,
-    }];
-    surface.sync(
-        &mut host,
-        &only_a,
-        Some("a"),
-        SidebarFilterSelection::All,
-        ResponsiveWidthMode::Expanded,
-    );
+    prefs.show_archived = false;
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert!(host.get(SIDEBAR_RENAME_INPUT_ID).is_none());
-    assert!(surface.row_context_menu_id("b").is_none());
+    assert!(surface.row_context_menu_id(&addr("b")).is_none());
 
     rt.block_on(runtime.stop()).unwrap();
 }
@@ -1973,39 +2010,12 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
     let mut surface = SidebarSurface::new();
     let mut text = TestTextBackend::new();
     let rect = Rect::new(0.0, 0.0, 320.0, 640.0);
+    let prefs = SidebarPreferences::default();
 
-    let sync_sidebar =
-        |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
-            let rows: Vec<SidebarRowModel> = binding
-                .sidebar_rows()
-                .into_iter()
-                .map(|r| SidebarRowModel {
-                    session_id: r.session_id,
-                    title: r.title,
-                    folder: r.folder,
-                    activity: r.activity,
-                    running: r.running,
-                    pinned: r.pinned,
-                    archived: r.archived,
-                })
-                .collect();
-            let selected = binding.current_scope().map(|s| s.session_id);
-            surface.sync(
-                host,
-                &rows,
-                selected.as_deref(),
-                SidebarFilterSelection::All,
-                ResponsiveWidthMode::Expanded,
-            );
-            host.render(
-                &mut Scene::new(),
-                text,
-                rect,
-                rect,
-                Palette::from(Theme::LIGHT),
-            )
-            .unwrap();
-        };
+    let addr = |sid: &str| SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: sid.to_owned(),
+    };
 
     let trigger_archive_item =
         |host: &mut ContentHost,
@@ -2026,23 +2036,23 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
                 host.accessibility_action(menu_id, Some(part_id), AccessibilityAction::Press);
             assert!(resp.activated);
             let records = host.drain_action_records();
-            let selected = binding.current_scope().map(|s| s.session_id);
-            surface.handle_actions(host, selected.as_deref(), &records)
+            let selected = binding.active_session_address();
+            surface.handle_actions(host, selected.as_ref(), &records)
         };
 
-    // Match SessionSidebarContainer order: sync first, bind_context_menu after.
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     SidebarSurface::bind_context_menu(&mut host);
+    let list_id = surface.group_list_ids()[0];
 
     // 1. Accessibility ShowMenu on A without list focus -> switch to C + sync retires stale menu and NEVER archives C.
     let list_keys = host
-        .get(SIDEBAR_LIST_ID)
+        .get(list_id)
         .and_then(|c| c.component::<KeyedSelectableListContent>())
         .map(|l| (l.focused_key(), l.selected_key()))
         .unwrap();
     assert!(list_keys.0.is_none() && list_keys.1.is_some());
     assert!(
-        host.accessibility_action(SIDEBAR_LIST_ID, None, AccessibilityAction::ShowMenu)
+        host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
             .consumed
     );
     host.render(
@@ -2059,13 +2069,13 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
     );
     binding.select_session("c");
     assert_eq!(binding.current_scope().unwrap().session_id, "c");
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert_eq!(surface.open_context_menu_id(&host), None);
     let _ = host.drain_action_records();
 
     // Subsequent ShowMenu on C still opens cleanly and targets C.
     assert!(
-        host.accessibility_action(SIDEBAR_LIST_ID, None, AccessibilityAction::ShowMenu)
+        host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
             .consumed
     );
     host.render(
@@ -2081,16 +2091,13 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
         Some(SIDEBAR_CONTEXT_MENU_ID)
     );
     let c_intents = trigger_archive_item(&mut host, &mut surface, SIDEBAR_CONTEXT_MENU_ID);
-    assert_eq!(
-        c_intents,
-        vec![SidebarIntent::ArchiveSession("c".to_owned())]
-    );
+    assert_eq!(c_intents, vec![SidebarIntent::ArchiveSession(addr("c"))]);
 
     // 2. Stable ShowMenu on A (selection stays A) archives A.
     binding.select_session("a");
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert!(
-        host.accessibility_action(SIDEBAR_LIST_ID, None, AccessibilityAction::ShowMenu)
+        host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
             .consumed
     );
     host.render(
@@ -2104,12 +2111,12 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
     let stable_intents = trigger_archive_item(&mut host, &mut surface, SIDEBAR_CONTEXT_MENU_ID);
     assert_eq!(
         stable_intents,
-        vec![SidebarIntent::ArchiveSession("a".to_owned())]
+        vec![SidebarIntent::ArchiveSession(addr("a"))]
     );
 
     // 3. Keyboard Shift+F10 on focused row A -> switch selection to C + sync keeps focus on A -> archives A.
-    sync_sidebar(&mut host, &mut surface, &mut text);
-    let _ = host.focus(Some(SIDEBAR_LIST_ID), true);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
+    let _ = host.focus(Some(list_id), true);
     let shift_f10 = ContentKeyEvent {
         key: None,
         down: true,
@@ -2136,31 +2143,16 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
         Some(SIDEBAR_CONTEXT_MENU_ID)
     );
     binding.select_session("c");
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert_eq!(
         surface.open_context_menu_id(&host),
         Some(SIDEBAR_CONTEXT_MENU_ID)
     );
     let kbd_intents = trigger_archive_item(&mut host, &mut surface, SIDEBAR_CONTEXT_MENU_ID);
-    assert_eq!(
-        kbd_intents,
-        vec![SidebarIntent::ArchiveSession("a".to_owned())]
-    );
+    assert_eq!(kbd_intents, vec![SidebarIntent::ArchiveSession(addr("a"))]);
 
     // 4. Pointer right-click on non-current row B -> switch selection to C + sync -> archives B.
-    let frame_b = host
-        .get(SIDEBAR_LIST_ID)
-        .and_then(|n| n.component::<KeyedSelectableListContent>())
-        .unwrap()
-        .semantic_parts()
-        .into_iter()
-        .find(|p| p.semantics.name == "Acceptance B")
-        .unwrap()
-        .frame;
-    let point_b = Point::new(
-        frame_b.origin.x + frame_b.size.width * 0.5,
-        frame_b.origin.y + frame_b.size.height * 0.5,
-    );
+    let point_b = row_center_in_groups(&host, &surface, "Acceptance B");
     assert!(
         host.event(&ContentEvent::Pointer(PointerEvent {
             position: point_b,
@@ -2179,15 +2171,12 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
         Palette::from(Theme::LIGHT),
     )
     .unwrap();
-    let row_b_menu = surface.row_context_menu_id("b").unwrap();
+    let row_b_menu = surface.row_context_menu_id(&addr("b")).unwrap();
     assert_eq!(surface.open_context_menu_id(&host), Some(row_b_menu));
     binding.select_session("c");
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     let ptr_intents = trigger_archive_item(&mut host, &mut surface, row_b_menu);
-    assert_eq!(
-        ptr_intents,
-        vec![SidebarIntent::ArchiveSession("b".to_owned())]
-    );
+    assert_eq!(ptr_intents, vec![SidebarIntent::ArchiveSession(addr("b"))]);
 
     assert!(
         !endpoint
@@ -2251,46 +2240,20 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
     let mut surface = SidebarSurface::new();
     let mut text = TestTextBackend::new();
     let rect = Rect::new(0.0, 0.0, 320.0, 640.0);
+    let prefs = SidebarPreferences::default();
+    let addr = |sid: &str| SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: sid.to_owned(),
+    };
+    let a_addr = addr("a");
 
-    let sync_sidebar =
-        |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
-            let rows: Vec<SidebarRowModel> = binding
-                .sidebar_rows()
-                .into_iter()
-                .map(|r| SidebarRowModel {
-                    session_id: r.session_id,
-                    title: r.title,
-                    folder: r.folder,
-                    activity: r.activity,
-                    running: r.running,
-                    pinned: r.pinned,
-                    archived: r.archived,
-                })
-                .collect();
-            let selected = binding.current_scope().map(|s| s.session_id);
-            surface.sync(
-                host,
-                &rows,
-                selected.as_deref(),
-                SidebarFilterSelection::All,
-                ResponsiveWidthMode::Expanded,
-            );
-            host.render(
-                &mut Scene::new(),
-                text,
-                rect,
-                rect,
-                Palette::from(Theme::LIGHT),
-            )
-            .unwrap();
-        };
-
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     SidebarSurface::bind_context_menu(&mut host);
+    let list_id = surface.group_list_ids()[0];
 
     // 1. Open list menu #1 on selected A (no focused row).
     assert!(
-        host.accessibility_action(SIDEBAR_LIST_ID, None, AccessibilityAction::ShowMenu)
+        host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
             .consumed
     );
     host.render(
@@ -2320,7 +2283,7 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
     let sender = workbench.publish_background_note_sender();
     sender.publish("Unrelated background note");
     assert!(workbench.sync_background_revision() > prev_rev);
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert_eq!(
         surface.open_context_menu_id(&host),
         Some(SIDEBAR_CONTEXT_MENU_ID)
@@ -2342,36 +2305,24 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
     let esc_records = host.drain_action_records();
     assert!(
         surface
-            .handle_actions(&mut host, Some("a"), &esc_records)
+            .handle_actions(&mut host, Some(&a_addr), &esc_records)
             .is_empty()
     );
 
     // 4. Move AX focus ONLY to C while binding selection remains A (no sync in between).
-    let c_item_idx = host
-        .get(SIDEBAR_LIST_ID)
-        .and_then(|c| c.component::<KeyedSelectableListContent>())
-        .unwrap()
-        .semantic_parts()
-        .into_iter()
-        .find(|p| p.semantics.name == "Acceptance C")
-        .unwrap()
-        .index;
-    let _ = host.accessibility_action(
-        SIDEBAR_LIST_ID,
-        Some(c_item_idx),
-        AccessibilityAction::Focus,
-    );
+    let (_, _, c_item_idx) = find_row_list_and_frame(&host, &surface, "Acceptance C");
+    let _ = host.accessibility_action(list_id, Some(c_item_idx), AccessibilityAction::Focus);
     let focus_records = host.drain_action_records();
     assert!(
         surface
-            .handle_actions(&mut host, Some("a"), &focus_records)
+            .handle_actions(&mut host, Some(&a_addr), &focus_records)
             .is_empty()
     );
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
 
     // 5. Reopen list menu #2, verify fresh Archive token != first_archive_idx, also test sync while menu #2 is open!
     assert!(
-        host.accessibility_action(SIDEBAR_LIST_ID, None, AccessibilityAction::ShowMenu)
+        host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
             .consumed
     );
     host.render(
@@ -2397,9 +2348,8 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
         .index;
     assert_ne!(first_archive_idx, next_archive_idx);
 
-    // Even if another background sync lands while menu #2 is open on focused C, menu #2 stays open and keeps C.
     sender.publish("Second background note");
-    sync_sidebar(&mut host, &mut surface, &mut text);
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert_eq!(
         surface.open_context_menu_id(&host),
         Some(SIDEBAR_CONTEXT_MENU_ID)
@@ -2415,7 +2365,7 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
     let stale_records = host.drain_action_records();
     assert!(
         surface
-            .handle_actions(&mut host, Some("a"), &stale_records)
+            .handle_actions(&mut host, Some(&a_addr), &stale_records)
             .is_empty()
     );
 
@@ -2427,12 +2377,12 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
     );
     assert!(press.activated);
     let press_records = host.drain_action_records();
-    let intents = surface.handle_actions(&mut host, Some("a"), &press_records);
-    assert_eq!(intents, vec![SidebarIntent::ArchiveSession("c".to_owned())]);
+    let intents = surface.handle_actions(&mut host, Some(&a_addr), &press_records);
+    assert_eq!(intents, vec![SidebarIntent::ArchiveSession(addr("c"))]);
 
-    // 6. Verify removing focused/selected target under filter retires open menu.
+    // 6. Verify removing focused/selected target under search filter retires open menu without changing A selection.
     assert!(
-        host.accessibility_action(SIDEBAR_LIST_ID, None, AccessibilityAction::ShowMenu)
+        host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
             .consumed
     );
     host.render(
@@ -2447,23 +2397,10 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
         surface.open_context_menu_id(&host),
         Some(SIDEBAR_CONTEXT_MENU_ID)
     );
-    let only_a = vec![SidebarRowModel {
-        session_id: "a".to_owned(),
-        title: "Acceptance A".to_owned(),
-        folder: "默认".to_owned(),
-        activity: "idle".to_owned(),
-        running: false,
-        pinned: false,
-        archived: false,
-    }];
-    surface.sync(
-        &mut host,
-        &only_a,
-        Some("a"),
-        SidebarFilterSelection::Pinned,
-        ResponsiveWidthMode::Expanded,
-    );
+    binding.set_search_query("Acceptance A".to_owned());
+    sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
     assert_eq!(surface.open_context_menu_id(&host), None);
+    assert_eq!(binding.current_scope().unwrap().session_id, "a");
 
     rt.block_on(runtime.stop()).unwrap();
 }
@@ -2512,6 +2449,13 @@ fn list_context_menu_same_open_refocus_preserves_original_target_and_bridge_sync
     )
     .unwrap();
 
+    let prefs = SidebarPreferences::default();
+    let addr = |sid: &str| SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: sid.to_owned(),
+    };
+    let a_addr = addr("a");
+
     for with_background_sync in [false, true] {
         let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
         host.set_window_active(true);
@@ -2520,51 +2464,18 @@ fn list_context_menu_same_open_refocus_preserves_original_target_and_bridge_sync
         let mut text = TestTextBackend::new();
         let rect = Rect::new(0.0, 0.0, 320.0, 640.0);
 
-        let sync_sidebar =
-            |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
-                let rows: Vec<SidebarRowModel> = binding
-                    .sidebar_rows()
-                    .into_iter()
-                    .map(|r| SidebarRowModel {
-                        session_id: r.session_id,
-                        title: r.title,
-                        folder: r.folder,
-                        activity: r.activity,
-                        running: r.running,
-                        pinned: r.pinned,
-                        archived: r.archived,
-                    })
-                    .collect();
-                let selected = binding.current_scope().map(|s| s.session_id);
-                surface.sync(
-                    host,
-                    &rows,
-                    selected.as_deref(),
-                    SidebarFilterSelection::All,
-                    ResponsiveWidthMode::Expanded,
-                );
-                host.render(
-                    &mut Scene::new(),
-                    text,
-                    rect,
-                    rect,
-                    Palette::from(Theme::LIGHT),
-                )
-                .unwrap();
-            };
-
-        sync_sidebar(&mut host, &mut surface, &mut text);
+        sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
         SidebarSurface::bind_context_menu(&mut host);
+        let list_id = surface.group_list_ids()[0];
 
-        // Open menu for selected A, dispatch initial actions before first render too.
         assert!(
-            host.accessibility_action(SIDEBAR_LIST_ID, None, AccessibilityAction::ShowMenu)
+            host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
                 .consumed
         );
         let open_records = host.drain_action_records();
         assert!(
             surface
-                .handle_actions(&mut host, Some("a"), &open_records)
+                .handle_actions(&mut host, Some(&a_addr), &open_records)
                 .is_empty()
         );
         host.render(
@@ -2593,33 +2504,21 @@ fn list_context_menu_same_open_refocus_preserves_original_target_and_bridge_sync
             workbench
                 .publish_background_note_sender()
                 .publish("Background note during open A menu");
-            sync_sidebar(&mut host, &mut surface, &mut text);
+            sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
             assert_eq!(
                 surface.open_context_menu_id(&host),
                 Some(SIDEBAR_CONTEXT_MENU_ID)
             );
         }
 
-        // Move AX focus ONLY to C while the same menu remains open (no sync afterwards).
-        let c_item_idx = host
-            .get(SIDEBAR_LIST_ID)
-            .and_then(|c| c.component::<KeyedSelectableListContent>())
-            .unwrap()
-            .semantic_parts()
-            .into_iter()
-            .find(|p| p.semantics.name == "Acceptance C")
-            .unwrap()
-            .index;
-        let focus_resp = host.accessibility_action(
-            SIDEBAR_LIST_ID,
-            Some(c_item_idx),
-            AccessibilityAction::Focus,
-        );
+        let (_, _, c_item_idx) = find_row_list_and_frame(&host, &surface, "Acceptance C");
+        let focus_resp =
+            host.accessibility_action(list_id, Some(c_item_idx), AccessibilityAction::Focus);
         assert!(focus_resp.consumed && focus_resp.changed);
         let focus_records = host.drain_action_records();
         assert!(
             surface
-                .handle_actions(&mut host, Some("a"), &focus_records)
+                .handle_actions(&mut host, Some(&a_addr), &focus_records)
                 .is_empty()
         );
         host.render(
@@ -2635,7 +2534,6 @@ fn list_context_menu_same_open_refocus_preserves_original_target_and_bridge_sync
             Some(SIDEBAR_CONTEXT_MENU_ID)
         );
 
-        // Activating the still-open menu's original Archive item MUST target A, NEVER C!
         let press = host.accessibility_action(
             SIDEBAR_CONTEXT_MENU_ID,
             Some(first_archive_idx),
@@ -2643,37 +2541,408 @@ fn list_context_menu_same_open_refocus_preserves_original_target_and_bridge_sync
         );
         assert!(press.activated);
         let press_records = host.drain_action_records();
-        let intents = surface.handle_actions(&mut host, Some("a"), &press_records);
-        assert_eq!(intents, vec![SidebarIntent::ArchiveSession("a".to_owned())]);
+        let intents = surface.handle_actions(&mut host, Some(&a_addr), &press_records);
+        assert_eq!(intents, vec![SidebarIntent::ArchiveSession(a_addr.clone())]);
 
-        // If sync runs after AX refocus to C while A's menu is open, the stale menu must retire.
         assert!(
-            host.accessibility_action(SIDEBAR_LIST_ID, None, AccessibilityAction::ShowMenu)
+            host.accessibility_action(list_id, None, AccessibilityAction::ShowMenu)
                 .consumed
         );
         let reopen_records = host.drain_action_records();
         assert!(
             surface
-                .handle_actions(&mut host, Some("a"), &reopen_records)
+                .handle_actions(&mut host, Some(&a_addr), &reopen_records)
                 .is_empty()
         );
-        let b_item_idx = host
-            .get(SIDEBAR_LIST_ID)
-            .and_then(|c| c.component::<KeyedSelectableListContent>())
-            .unwrap()
-            .semantic_parts()
-            .into_iter()
-            .find(|p| p.semantics.name == "Acceptance B")
-            .unwrap()
-            .index;
-        let _ = host.accessibility_action(
-            SIDEBAR_LIST_ID,
-            Some(b_item_idx),
-            AccessibilityAction::Focus,
-        );
-        sync_sidebar(&mut host, &mut surface, &mut text);
+        let (_, _, b_item_idx) = find_row_list_and_frame(&host, &surface, "Acceptance B");
+        let _ = host.accessibility_action(list_id, Some(b_item_idx), AccessibilityAction::Focus);
+        sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
         assert_eq!(surface.open_context_menu_id(&host), None);
     }
 
     rt.block_on(runtime.stop()).unwrap();
+}
+
+#[test]
+fn dual_endpoint_same_session_id_context_menu_routes_strictly_by_endpoint_and_keeps_selection() {
+    use tekes_agent_components_ui::SIDEBAR_GROUP_DISC_BASE;
+    use tekes_ui_controls::composition::DisclosureContent;
+
+    let alpha_ep = ErrorScopeEndpoint::with_identity("ep-alpha");
+    {
+        let mut guard = alpha_ep.inner.lock().unwrap();
+        guard.custom_items = Some(vec![
+            json!({
+                "sessionId": "shared-id",
+                "cwd": "/work/alpha",
+                "running": false,
+                "blank": false,
+                "updatedAt": 40,
+                "projections": {"asOfSeq": 1, "values": {"title": "Alpha Shared"}}
+            }),
+            json!({
+                "sessionId": "session-b",
+                "cwd": "/work/alpha",
+                "running": false,
+                "blank": false,
+                "updatedAt": 30,
+                "projections": {"asOfSeq": 1, "values": {"title": "Alpha Row B"}}
+            }),
+        ]);
+    }
+    let beta_ep = ErrorScopeEndpoint::with_identity("ep-beta");
+    {
+        let mut guard = beta_ep.inner.lock().unwrap();
+        guard.custom_items = Some(vec![json!({
+            "sessionId": "shared-id",
+            "cwd": "/work/beta",
+            "running": false,
+            "blank": false,
+            "updatedAt": 20,
+            "projections": {"asOfSeq": 1, "values": {"title": "Beta Colliding Shared"}}
+        })]);
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (alpha_runtime, beta_runtime) = rt.block_on(async {
+        let a = Arc::new(SessionRuntime::spawn(
+            "ep-alpha",
+            Arc::new(alpha_ep.clone()),
+        ));
+        let b = Arc::new(SessionRuntime::spawn("ep-beta", Arc::new(beta_ep.clone())));
+        a.wait_ready(Duration::from_secs(2)).await.unwrap();
+        b.wait_ready(Duration::from_secs(2)).await.unwrap();
+        (a, b)
+    });
+    let alpha_ctrl =
+        rt.block_on(async { Arc::new(RunController::new(Arc::clone(&alpha_runtime)).unwrap()) });
+    let beta_ctrl =
+        rt.block_on(async { Arc::new(RunController::new(Arc::clone(&beta_runtime)).unwrap()) });
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "agentkit-dual-ep-accept-{}-{unique}",
+        std::process::id()
+    ));
+    let prefs_path = temp_dir.join("thread-preferences.json");
+    let store = Arc::new(ThreadPreferences::open(&prefs_path, "dual-accept").unwrap());
+
+    let workbench = SharedAgentWorkbench::new();
+    let wake: Arc<dyn UiWakeNotifier> = workbench.wake_hub();
+    let alpha_binding = {
+        let _guard = rt.enter();
+        RunWorkbenchBinding::new(
+            "ep-alpha",
+            Arc::clone(&alpha_runtime),
+            alpha_ctrl,
+            rt.handle().clone(),
+            Arc::clone(&wake),
+        )
+    };
+    let beta_binding = {
+        let _guard = rt.enter();
+        RunWorkbenchBinding::new(
+            "ep-beta",
+            Arc::clone(&beta_runtime),
+            beta_ctrl,
+            rt.handle().clone(),
+            Arc::clone(&wake),
+        )
+    };
+    alpha_binding.open_initial_session("shared-id").unwrap();
+    beta_binding.open_initial_session("shared-id").unwrap();
+
+    let sidebar_binding = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(rt.handle().clone(), Arc::clone(&wake), Some(store))
+    };
+    workbench.attach_run_binding(Arc::clone(&alpha_binding));
+    workbench.attach_run_binding(Arc::clone(&beta_binding));
+    workbench.attach_sidebar_binding(Arc::clone(&sidebar_binding));
+
+    // Confirm public SessionSidebarContainer wires inside AppWindow.
+    let main = AgentRunContainer::build("run", workbench.clone()).unwrap();
+    let sidebar = SessionSidebarContainer::build("sidebar", workbench.clone()).unwrap();
+    let _app = AppWindow::from_containers(
+        vec![sidebar.into(), main.into()],
+        PresentationOptions::new("run").nav_bar("sidebar"),
+    )
+    .unwrap();
+
+    let alpha_shared = SessionAddress {
+        endpoint_id: "ep-alpha".to_owned(),
+        session_id: "shared-id".to_owned(),
+    };
+    let alpha_b = SessionAddress {
+        endpoint_id: "ep-alpha".to_owned(),
+        session_id: "session-b".to_owned(),
+    };
+    let beta_shared = SessionAddress {
+        endpoint_id: "ep-beta".to_owned(),
+        session_id: "shared-id".to_owned(),
+    };
+    assert_eq!(workbench.active_session(), Some(alpha_shared.clone()));
+
+    let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
+    host.set_window_active(true);
+    host.set_action_events(true);
+    let mut surface = SidebarSurface::new();
+    let mut text = TestTextBackend::new();
+    let rect = Rect::new(0.0, 0.0, 320.0, 640.0);
+
+    let sync_sidebar =
+        |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
+            let vm = SidebarViewModel {
+                projection: sidebar_binding.projection(),
+                selected_session: workbench.active_session(),
+                show_endpoint_badges: sidebar_binding.endpoint_count() > 1,
+            };
+            surface.sync(host, &vm, ResponsiveWidthMode::Expanded);
+            host.render(
+                &mut Scene::new(),
+                text,
+                rect,
+                rect,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+        };
+
+    let apply_intents = |intents: Vec<SidebarIntent>| {
+        for intent in intents {
+            match intent {
+                SidebarIntent::SelectSession(a) => workbench.select_session(a),
+                SidebarIntent::SearchChanged(q) => sidebar_binding.set_search_query(q),
+                SidebarIntent::SetGroupCollapsed { group, collapsed } => {
+                    sidebar_binding.set_group_collapsed(group, collapsed)
+                }
+                SidebarIntent::TogglePin(a) => sidebar_binding.toggle_pin(&a),
+                SidebarIntent::RenameSession { address, title } => {
+                    sidebar_binding.rename_session(&address, title)
+                }
+                SidebarIntent::ArchiveSession(a) => sidebar_binding.archive_session(&a),
+                SidebarIntent::UnarchiveSession(a) => sidebar_binding.unarchive_session(&a),
+                _ => {}
+            }
+        }
+    };
+
+    let trigger_row_action = |host: &mut ContentHost,
+                              surface: &mut SidebarSurface,
+                              text: &mut TestTextBackend,
+                              row_label: &str,
+                              expected_addr: &SessionAddress,
+                              menu_item: &str| {
+        let point = row_center_in_groups(host, surface, row_label);
+        let resp = host
+            .event_with_text(
+                &ContentEvent::Pointer(PointerEvent {
+                    position: point,
+                    phase: PointerPhase::Down,
+                    button: Some(PointerButton::Secondary),
+                    modifiers: PointerModifiers::default(),
+                    click_count: 1,
+                }),
+                text,
+            )
+            .unwrap();
+        assert!(resp.consumed);
+        host.render(
+            &mut Scene::new(),
+            text,
+            rect,
+            rect,
+            Palette::from(Theme::LIGHT),
+        )
+        .unwrap();
+        let menu_id = surface.open_context_menu_id(host).expect("menu opened");
+        assert_eq!(Some(menu_id), surface.row_context_menu_id(expected_addr));
+        let part_id = host
+            .get(menu_id)
+            .and_then(|c| c.component::<MenuContent>())
+            .unwrap()
+            .semantic_parts()
+            .into_iter()
+            .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == menu_item)
+            .unwrap_or_else(|| panic!("missing menu item `{menu_item}`"))
+            .index;
+        assert!(
+            host.accessibility_action(menu_id, Some(part_id), AccessibilityAction::Press)
+                .activated
+        );
+        let selected = workbench.active_session();
+        let records = host.drain_action_records();
+        let intents = surface.handle_actions(host, selected.as_ref(), &records);
+        apply_intents(intents);
+    };
+
+    sync_sidebar(&mut host, &mut surface, &mut text);
+
+    // 1. Archive non-selected Alpha Row B while (ep-alpha, shared-id) stays selected.
+    let alpha_rpc_0 = alpha_ep.inner.lock().unwrap().rpcs.len();
+    let beta_rpc_0 = beta_ep.inner.lock().unwrap().rpcs.len();
+    trigger_row_action(
+        &mut host,
+        &mut surface,
+        &mut text,
+        "Alpha Row B",
+        &alpha_b,
+        "Archive",
+    );
+    for _ in 0..80 {
+        if alpha_ep.inner.lock().unwrap().rpcs[alpha_rpc_0..]
+            .iter()
+            .any(|(m, p)| m == "session.archive" && p["sessionId"] == "session-b")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let alpha_rpcs_1 = alpha_ep.inner.lock().unwrap().rpcs[alpha_rpc_0..].to_vec();
+    assert_eq!(
+        alpha_rpcs_1,
+        vec![(
+            "session.archive".to_owned(),
+            json!({"sessionId": "session-b"})
+        )]
+    );
+    assert!(beta_ep.inner.lock().unwrap().rpcs[beta_rpc_0..].is_empty());
+    assert_eq!(workbench.active_session(), Some(alpha_shared.clone()));
+
+    // 2. Rename colliding Beta ("ep-beta", "shared-id") while ("ep-alpha", "shared-id") stays selected.
+    let alpha_rpc_1 = alpha_ep.inner.lock().unwrap().rpcs.len();
+    let beta_rpc_1 = beta_ep.inner.lock().unwrap().rpcs.len();
+    trigger_row_action(
+        &mut host,
+        &mut surface,
+        &mut text,
+        "Beta Colliding Shared",
+        &beta_shared,
+        "Rename",
+    );
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        rect,
+        rect,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let rename_field = host
+        .get_mut(SIDEBAR_RENAME_INPUT_ID)
+        .and_then(|n| n.component_mut::<tekes_ui_controls::composition::TextFieldContent>())
+        .unwrap();
+    rename_field.select_all();
+    rename_field.insert_text("Beta Colliding Renamed", None);
+    assert!(
+        host.accessibility_action(SIDEBAR_RENAME_BTN_ID, None, AccessibilityAction::Press)
+            .activated
+    );
+    let rename_records = host.drain_action_records();
+    let rename_intents = surface.handle_actions(&mut host, Some(&alpha_shared), &rename_records);
+    apply_intents(rename_intents);
+    for _ in 0..80 {
+        if beta_ep.inner.lock().unwrap().rpcs[beta_rpc_1..]
+            .iter()
+            .any(|(m, p)| m == "session.rename" && p["sessionId"] == "shared-id")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(alpha_ep.inner.lock().unwrap().rpcs[alpha_rpc_1..].is_empty());
+    assert_eq!(
+        beta_ep.inner.lock().unwrap().rpcs[beta_rpc_1..],
+        [(
+            "session.rename".to_owned(),
+            json!({"sessionId": "shared-id", "title": "Beta Colliding Renamed"})
+        )]
+    );
+    assert_eq!(workbench.active_session(), Some(alpha_shared.clone()));
+    for _ in 0..80 {
+        if sidebar_binding
+            .projection()
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .any(|item| item.address == beta_shared && item.title == "Beta Colliding Renamed")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    sync_sidebar(&mut host, &mut surface, &mut text);
+    let names_after_rename = visible_sidebar_names(&host, &surface);
+    assert!(names_after_rename.iter().any(|n| n == "Alpha Shared"));
+    assert!(
+        names_after_rename
+            .iter()
+            .any(|n| n == "Beta Colliding Renamed"),
+        "expected Beta Colliding Renamed in {names_after_rename:?}; proj={:#?}",
+        sidebar_binding.projection()
+    );
+
+    // 3. Archive colliding Beta ("ep-beta", "shared-id"): ONLY ep-beta receives Archive; ep-alpha untouched & selected!
+    let alpha_rpc_2 = alpha_ep.inner.lock().unwrap().rpcs.len();
+    let beta_rpc_2 = beta_ep.inner.lock().unwrap().rpcs.len();
+    trigger_row_action(
+        &mut host,
+        &mut surface,
+        &mut text,
+        "Beta Colliding Renamed",
+        &beta_shared,
+        "Archive",
+    );
+    for _ in 0..80 {
+        if beta_ep.inner.lock().unwrap().rpcs[beta_rpc_2..]
+            .iter()
+            .any(|(m, p)| m == "session.archive" && p["sessionId"] == "shared-id")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(alpha_ep.inner.lock().unwrap().rpcs[alpha_rpc_2..].is_empty());
+    assert_eq!(
+        beta_ep.inner.lock().unwrap().rpcs[beta_rpc_2..],
+        [(
+            "session.archive".to_owned(),
+            json!({"sessionId": "shared-id"})
+        )]
+    );
+    assert_eq!(workbench.active_session(), Some(alpha_shared.clone()));
+
+    // 4. Search & group collapse NEVER alter active session identity ("ep-alpha", "shared-id").
+    sidebar_binding.set_search_query("NoMatchXYZ".to_owned());
+    sync_sidebar(&mut host, &mut surface, &mut text);
+    assert_eq!(workbench.active_session(), Some(alpha_shared.clone()));
+    sidebar_binding.set_search_query(String::new());
+    sync_sidebar(&mut host, &mut surface, &mut text);
+    let trigger0 = ComponentId(SIDEBAR_GROUP_DISC_BASE + 1);
+    let _ = host.accessibility_action(trigger0, None, AccessibilityAction::Press);
+    let collapse_records = host.drain_action_records();
+    let active_after_collapse = workbench.active_session();
+    let collapse_intents =
+        surface.handle_actions(&mut host, active_after_collapse.as_ref(), &collapse_records);
+    apply_intents(collapse_intents);
+    sync_sidebar(&mut host, &mut surface, &mut text);
+    assert!(
+        !host
+            .get(ComponentId(SIDEBAR_GROUP_DISC_BASE))
+            .and_then(|c| c.component::<DisclosureContent>())
+            .unwrap()
+            .expanded()
+    );
+    assert_eq!(workbench.active_session(), Some(alpha_shared));
+    assert_eq!(
+        alpha_binding.current_scope().unwrap().session_id,
+        "shared-id"
+    );
+
+    rt.block_on(alpha_runtime.stop()).unwrap();
+    rt.block_on(beta_runtime.stop()).unwrap();
+    let _ = std::fs::remove_dir_all(temp_dir);
 }

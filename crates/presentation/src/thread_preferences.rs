@@ -545,19 +545,21 @@ mod tests {
             );
             assert_eq!(store.pins().len(), 1);
             let expected = store.sidebar_preferences();
-            let value = crate::SidebarPreferences {
+            let folder_key = crate::SidebarFolderKey {
+                endpoint_id: "pi".into(),
+                identity: crate::SidebarFolderIdentity::Id("original-folder".into()),
+            };
+            let mut value = crate::SidebarPreferences {
                 sort: SidebarSort::TitleDescending,
                 pin_order: vec![SessionAddress {
                     endpoint_id: "pi".into(),
                     session_id: "a".into(),
                 }],
                 pinned_expanded: false,
-                group_by_folder: true,
-                collapsed_folders: vec![crate::SidebarFolderKey {
-                    endpoint_id: "pi".into(),
-                    identity: crate::SidebarFolderIdentity::Id("original-folder".into()),
-                }],
+                ..Default::default()
             };
+            value.set_group_by(crate::SidebarGroupBy::Folder);
+            value.set_group_collapsed(crate::SidebarGroupKey::Folder(folder_key), true);
             store
                 .set_sidebar_preferences(&SidebarPreferenceChange { expected, value })
                 .unwrap();
@@ -588,12 +590,118 @@ mod tests {
         assert_eq!(value.revision, 7);
         assert_eq!(value.preferences.sort, crate::SidebarSort::TitleAscending);
         assert!(!value.preferences.pinned_expanded);
+        assert_eq!(value.preferences.group_by, crate::SidebarGroupBy::None);
         assert!(!value.preferences.group_by_folder);
         assert!(value.preferences.collapsed_folders.is_empty());
+        assert!(value.preferences.collapsed_groups.is_empty());
         let document: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(document["version"], 5);
         drop(store);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn format_five_additive_fields_preserve_existing_v5_and_reopen_in_legacy_v5() {
+        use crate::{SidebarGroupBy, SidebarGroupKey, SidebarTimeBucket};
+        let path = path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original_v5 = br#"{"version":5,"scopes":{"s":{"pins":[{"endpoint":"kernel","sessionId":"keep-pin"}],"applicationArchived":[{"endpoint":"pi","sessionId":"keep-arch"}],"applicationArchiveRevision":2,"receipts":{},"sidebar":{"revision":3,"preferences":{"groupByFolder":true,"collapsedFolders":[{"endpointId":"pi","identity":{"kind":"path","value":"/work"}}],"sort":"recentActivity","pinOrder":[{"endpoint_id":"kernel","session_id":"keep-pin"}],"pinnedExpanded":true}}}}}"#;
+        fs::write(&path, original_v5).unwrap();
+        {
+            let store = ThreadPreferences::open(&path, "s").unwrap();
+            let snap = store.sidebar_preferences();
+            assert_eq!(snap.preferences.group_by, SidebarGroupBy::Folder);
+            assert!(snap.preferences.group_by_folder);
+            assert!(store.pin_state("kernel", "keep-pin").unwrap().pinned);
+            assert!(
+                store
+                    .application_archive_state("pi", "keep-arch")
+                    .unwrap()
+                    .archived
+            );
+            let folder_key = crate::SidebarFolderKey {
+                endpoint_id: "pi".into(),
+                identity: crate::SidebarFolderIdentity::Path("/work".into()),
+            };
+            assert!(
+                snap.preferences
+                    .is_group_collapsed(&SidebarGroupKey::Folder(folder_key.clone()))
+            );
+            // Unchanged v5 stays untouched on open.
+            assert_eq!(fs::read(&path).unwrap(), original_v5);
+
+            // Contradictory group_by vs group_by_folder is rejected.
+            let mut conflicting = snap.preferences.clone();
+            conflicting.group_by = SidebarGroupBy::Time;
+            conflicting.group_by_folder = true;
+            assert!(
+                store
+                    .set_sidebar_preferences(&SidebarPreferenceChange {
+                        expected: snap.clone(),
+                        value: conflicting,
+                    })
+                    .is_err()
+            );
+
+            // Persist additive v5 groupBy / collapsedGroups / showArchived without bumping version.
+            let mut next = snap.preferences.clone();
+            next.set_group_by(SidebarGroupBy::Time);
+            next.set_group_collapsed(SidebarGroupKey::Time(SidebarTimeBucket::Yesterday), true);
+            next.show_archived = true;
+            store
+                .set_sidebar_preferences(&SidebarPreferenceChange {
+                    expected: snap,
+                    value: next,
+                })
+                .unwrap();
+        }
+        {
+            let document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(document["version"], 5);
+            let reopened = ThreadPreferences::open(&path, "s").unwrap();
+            let snap = reopened.sidebar_preferences();
+            assert_eq!(snap.preferences.group_by, SidebarGroupBy::Time);
+            assert!(!snap.preferences.group_by_folder);
+            assert!(snap.preferences.show_archived);
+            assert!(
+                snap.preferences
+                    .is_group_collapsed(&SidebarGroupKey::Time(SidebarTimeBucket::Yesterday))
+            );
+            assert_eq!(snap.preferences.collapsed_folders.len(), 1);
+            assert!(reopened.pin_state("kernel", "keep-pin").unwrap().pinned);
+            assert!(
+                reopened
+                    .application_archive_state("pi", "keep-arch")
+                    .unwrap()
+                    .archived
+            );
+        }
+        // Simulate legacy v5 consumer stripping unknown SidebarPreferences fields.
+        let mut legacy_doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let prefs_obj = legacy_doc["scopes"]["s"]["sidebar"]["preferences"]
+            .as_object_mut()
+            .unwrap();
+        prefs_obj.remove("groupBy");
+        prefs_obj.remove("collapsedGroups");
+        prefs_obj.remove("showArchived");
+        fs::write(&path, serde_json::to_vec(&legacy_doc).unwrap()).unwrap();
+        {
+            let store = ThreadPreferences::open(&path, "s").unwrap();
+            let snap = store.sidebar_preferences();
+            // Graceful fallback when non-folder groupBy was stripped: flat None, legacy fields kept.
+            assert_eq!(snap.preferences.group_by, SidebarGroupBy::None);
+            assert!(!snap.preferences.group_by_folder);
+            assert_eq!(snap.preferences.collapsed_folders.len(), 1);
+            assert!(store.pin_state("kernel", "keep-pin").unwrap().pinned);
+            assert!(
+                store
+                    .application_archive_state("pi", "keep-arch")
+                    .unwrap()
+                    .archived
+            );
+        }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
     #[test]

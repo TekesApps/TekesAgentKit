@@ -21,7 +21,7 @@
 | 容器单元 | 对齐 ClientKit 能力 | 推荐 `AppHost` 槽位 | `Others` 呈现模式 (`ContainerPresentation`) | 实例策略 (`ContainerFactory`) | 关键 `AppHost` 能力对接 |
 |---|---|---|---|---|---|
 | `AgentRunContainer`（亦可拆分为 `TranscriptContainer` + `ComposerContainer`） | `TranscriptRendering` + `Composer` + 内联审批/提问卡 | `focus` 或 `others`（可原位互换） | `Tab` | `Single` | `focus_switch`、`search_entry`（窗口 `Cmd+F`）、`prepare_resources`（内联图片纹理）、`WindowWake` |
-| `SessionSidebarContainer` | 会话列表、搜索过滤、文件夹分组、Pin/Rename/Archive | `nav_bar`（或 `others`） | `Tab` | `Single` | `take_navigation_request()` 接入窗口 `NavigationOptions` 历史前进/后退 |
+| `SessionSidebarContainer` | 会话列表、多端分组组织（项目文件夹/时间/活动状态/端点/平铺）、独立置顶区、可选归档区、搜索排序、折叠偏好、Pin/Rename/Archive | `nav_bar`（或 `others`） | `Tab` | `Single` | `take_navigation_request()` 接入窗口 `NavigationOptions` 历史前进/后退 |
 | `SummaryContainer` | 会话摘要、Goal/Context、Usage 统计、产出/子代理索引 | `others`（亦可换入 `focus`） | **同时支持 `Tab` 与 `List { height }`** | `Single` | 在 `OthersTab::List` 中与 `TasksQueueContainer` 纵向堆叠 |
 | `TasksQueueContainer` | 排队消息（Edit/Remove）+ 后台 `AgentTask` 状态列表 | `others` | **`List { height }` 优先**，亦支持 `Tab` | `Single` | epoch/connection 防护；点击子代理投递 `OpenChildRun` |
 | `WorkspaceFilesContainer` | 项目文件树、路径模糊搜索、Git 状态标记 | `others`（可换入 `focus`） | `Tab` | `Single` | 激活文件投递 `OpenArtifact` 或附加入 `Composer` |
@@ -53,3 +53,12 @@
   - `focus`: 宿主领域画布（`domain-canvas`）
   - `others`: `AgentRunContainer` + `SummaryContainer(List)` + `TasksQueueContainer(List)` + `WorkspaceFilesContainer` + `WorkspaceChangesContainer` + 注入自定义 `.cadspec` 查看器的 `ArtifactViewerContainer` 工厂
   - **必测项**：通过 `workspace_switch(true)` / `focus_switch` 将 `AgentRunContainer` 从 `others` 换入 `focus` 再换回，断言 `ContentHost` 挂载身份不变、滚动锚点不变、中文 IME `preedit` 组字不中断。
+
+## 5. `nav_bar` Threads 组织与跨端点路由契约
+
+`SessionSidebarContainer`（通过公开的 `SharedAgentWorkbench` 与可选 `SidebarWorkbenchBinding` / `ThreadPreferences` 接入宿主）负责 NavBar 内的会话组织与多端点展示：
+
+1. **五种分组视图与分区结构**：支持 `Folder`（项目文件夹，默认）、`Time`（Today / Yesterday / Previous 7 Days / Previous 30 Days / Older）、`Activity`（Waiting for Input / Running / Queued / Failed / Idle / Not Started）、`Endpoint`（按端点聚合）及 `None`（平铺 `Threads`）；`Pinned` 作为独立分区置顶，`Archived` 由 `Show Archived` 偏好开关按需显示；自动过滤 `Subagent` 与 `Ephemeral` 临时子会话，保留 `DurableFork`。
+2. **完整地址身份与单源动作状态**：选择、高亮、右键菜单、改名、置顶与归档/恢复全部携带完整的 `SessionAddress { endpoint_id, session_id }`；`SidebarWorkbenchBinding` 仅管理视图组织偏好、搜索词、置顶与应用层归档，所有 `rename` / `archive` / `unarchive` RPC、乐观投影覆盖、确认回执与会话错误隔离统一委托给 `endpoint_id` 对应的唯一 `RunWorkbenchBinding`，不存在第二套动作状态或跨端点误回退。
+3. **非当前行与同 ID 跨端菜单契约**：逐行右键菜单 1-对-1 绑定在对应行的 `ComponentId` 与 `mount_identity()` 上，列表级菜单 1-对-1 绑定在各自 `Disclosure` 分组的 `KeyedSelectableListContent` 上；在当前会话保持选中且切换分组/搜索/折叠时，对非当前行或其他端点同名会话打开菜单只作用于原目标且不切换当前选中会话；目标消失或重新聚焦时自动撤销陈旧菜单。
+4. **v5 偏好存储兼容与回退策略**：`ThreadPreferences` 保持磁盘格式版本 `version: 5`（不升 v6），通过向后兼容的可选字段保存 `groupBy`、`collapsedGroups` 与 `showArchived`，并始终双向同步旧字段 `groupByFolder` 与 `collapsedFolders`；新增字段开启后旧版 v5 消费方仍可直接重开，非 `Folder` 分组在旧版中安全回退为平铺列表并保留原有置顶、归档、排序与文件夹折叠状态。

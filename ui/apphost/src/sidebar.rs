@@ -1,25 +1,90 @@
-//! Session Sidebar `AppHost` container emitting navigation entries on selection.
+//! Session Sidebar `AppHost` container emitting navigation entries on selection
+//! and routing organization, search, and session actions by full `SessionAddress`.
 
 use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tekes_agent_components_ui::{
-    ResponsiveWidthMode, SIDEBAR_SHELL_ID, SidebarFilterSelection, SidebarIntent, SidebarRowModel,
-    SidebarSurface,
+    ResponsiveWidthMode, SIDEBAR_SHELL_ID, SidebarIntent, SidebarSurface, SidebarViewModel,
 };
 use tekes_agent_contract::SessionAddress;
-use tekes_agent_ui_bindings::SidebarFilterMode;
+use tekes_agent_presentation::{
+    SidebarEndpointSource, SidebarPreferences, SidebarProjection, project_sidebar,
+};
 use tekes_ui_app_host::LocalContainer;
 use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
 
 struct SidebarAdapter {
     surface: SidebarSurface,
+    fallback_prefs: SidebarPreferences,
+    fallback_search_query: String,
 }
 
 impl SidebarAdapter {
     fn new() -> Self {
         Self {
             surface: SidebarSurface::new(),
+            fallback_prefs: SidebarPreferences::default(),
+            fallback_search_query: String::new(),
         }
+    }
+
+    fn project_from_runs(
+        &self,
+        workbench: &SharedAgentWorkbench,
+    ) -> Option<(SidebarProjection, bool)> {
+        let runs = workbench.run_bindings();
+        if runs.is_empty() {
+            return None;
+        }
+        let multi = runs.len() > 1;
+        let query = if !self.fallback_search_query.is_empty() {
+            self.fallback_search_query.clone()
+        } else {
+            runs.iter()
+                .map(|r| r.search_query())
+                .find(|q| !q.is_empty())
+                .unwrap_or_default()
+        };
+        let empty_archived = BTreeSet::new();
+        let mut pinned = BTreeSet::new();
+        let snapshots: Vec<_> = runs
+            .iter()
+            .map(|run| {
+                let store = run.effective_sidebar_snapshot();
+                for sid in run.local_pins() {
+                    pinned.insert(SessionAddress {
+                        endpoint_id: store.endpoint_id.clone(),
+                        session_id: sid,
+                    });
+                }
+                (run, store)
+            })
+            .collect();
+        let labels_kinds: Vec<(String, String)> = snapshots
+            .iter()
+            .map(|(run, _)| (run.endpoint_label(), run.harness_kind()))
+            .collect();
+        let sources: Vec<SidebarEndpointSource<'_>> = snapshots
+            .iter()
+            .zip(labels_kinds.iter())
+            .map(|((_, store), (label, kind))| SidebarEndpointSource {
+                endpoint_id: &store.endpoint_id,
+                endpoint_label: label,
+                harness_kind: kind,
+                store,
+                application_archived: &empty_archived,
+            })
+            .collect();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Some((
+            project_sidebar(&sources, &pinned, &self.fallback_prefs, &query, now_ms),
+            multi,
+        ))
     }
 }
 
@@ -30,29 +95,27 @@ impl AgentContainerAdapter for SidebarAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
-        let Some(run) = workbench.run_binding() else {
+        let selected_session = workbench.active_session().or_else(|| {
+            workbench
+                .run_binding()
+                .and_then(|r| r.active_session_address())
+        });
+        let view_model = if let Some(sidebar_binding) = workbench.sidebar_binding() {
+            SidebarViewModel {
+                projection: sidebar_binding.projection(),
+                selected_session,
+                show_endpoint_badges: sidebar_binding.endpoint_count() > 1,
+            }
+        } else if let Some((projection, show_endpoint_badges)) = self.project_from_runs(workbench) {
+            SidebarViewModel {
+                projection,
+                selected_session,
+                show_endpoint_badges,
+            }
+        } else {
             return;
         };
-        let rows: Vec<SidebarRowModel> = run
-            .sidebar_rows()
-            .into_iter()
-            .map(|r| SidebarRowModel {
-                session_id: r.session_id,
-                title: r.title,
-                folder: r.folder,
-                activity: r.activity,
-                running: r.running,
-                pinned: r.pinned,
-                archived: r.archived,
-            })
-            .collect();
-        let selected_sid = run.current_scope().map(|s| s.session_id);
-        let filter = match run.sidebar_filter() {
-            SidebarFilterMode::All => SidebarFilterSelection::All,
-            SidebarFilterMode::Pinned => SidebarFilterSelection::Pinned,
-        };
-        self.surface
-            .sync(host, &rows, selected_sid.as_deref(), filter, width_mode);
+        self.surface.sync(host, &view_model, width_mode);
     }
 
     fn handle_actions(
@@ -61,46 +124,95 @@ impl AgentContainerAdapter for SidebarAdapter {
         workbench: &SharedAgentWorkbench,
         records: Vec<ContentActionRecord>,
     ) {
-        let Some(run) = workbench.run_binding() else {
-            return;
-        };
-        let selected_sid = run.current_scope().map(|s| s.session_id);
+        let selected_session = workbench.active_session().or_else(|| {
+            workbench
+                .run_binding()
+                .and_then(|r| r.active_session_address())
+        });
+        let sidebar_binding = workbench.sidebar_binding();
         for intent in self
             .surface
-            .handle_actions(host, selected_sid.as_deref(), &records)
+            .handle_actions(host, selected_session.as_ref(), &records)
         {
             match intent {
-                SidebarIntent::SelectSession(session_id) => {
-                    let endpoint_id = run.endpoint_id();
-                    run.select_session(&session_id);
-                    workbench.set_active_session(SessionAddress {
-                        endpoint_id,
-                        session_id,
-                    });
+                SidebarIntent::SelectSession(address) => {
+                    workbench.select_session(address);
                 }
                 SidebarIntent::CreateSession => {
-                    run.create_session(&run.default_cwd());
+                    if let Some(run) = workbench.run_binding() {
+                        run.create_session(&run.default_cwd());
+                    }
                 }
                 SidebarIntent::SearchChanged(q) => {
-                    run.set_search_query(q);
+                    if let Some(sb) = &sidebar_binding {
+                        sb.set_search_query(q);
+                    } else {
+                        self.fallback_search_query = q.clone();
+                        for run in workbench.run_bindings() {
+                            run.set_search_query(q.clone());
+                        }
+                        workbench.bump_revision();
+                    }
                 }
-                SidebarIntent::FilterChanged(mode) => {
-                    run.set_sidebar_filter(match mode {
-                        SidebarFilterSelection::All => SidebarFilterMode::All,
-                        SidebarFilterSelection::Pinned => SidebarFilterMode::Pinned,
-                    });
+                SidebarIntent::SetGroupBy(group_by) => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.set_group_by(group_by);
+                    } else {
+                        self.fallback_prefs.set_group_by(group_by);
+                        workbench.bump_revision();
+                    }
                 }
-                SidebarIntent::TogglePin(session_id) => {
-                    run.toggle_pin(&session_id);
+                SidebarIntent::SetSort(sort) => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.set_sort(sort);
+                    } else {
+                        self.fallback_prefs.sort = sort;
+                        workbench.bump_revision();
+                    }
                 }
-                SidebarIntent::RenameSession { session_id, title } => {
-                    run.rename_session(&session_id, title);
+                SidebarIntent::SetGroupCollapsed { group, collapsed } => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.set_group_collapsed(group, collapsed);
+                    } else {
+                        self.fallback_prefs.set_group_collapsed(group, collapsed);
+                        workbench.bump_revision();
+                    }
                 }
-                SidebarIntent::ArchiveSession(session_id) => {
-                    run.archive_session(&session_id);
+                SidebarIntent::ToggleShowArchived => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.toggle_show_archived();
+                    } else {
+                        self.fallback_prefs.show_archived = !self.fallback_prefs.show_archived;
+                        workbench.bump_revision();
+                    }
                 }
-                SidebarIntent::UnarchiveSession(session_id) => {
-                    run.unarchive_session(&session_id);
+                SidebarIntent::TogglePin(address) => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.toggle_pin(&address);
+                    } else if let Some(run) = workbench.run_binding_for(&address.endpoint_id) {
+                        run.toggle_pin(&address.session_id);
+                    }
+                }
+                SidebarIntent::RenameSession { address, title } => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.rename_session(&address, title);
+                    } else if let Some(run) = workbench.run_binding_for(&address.endpoint_id) {
+                        run.rename_session(&address.session_id, title);
+                    }
+                }
+                SidebarIntent::ArchiveSession(address) => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.archive_session(&address);
+                    } else if let Some(run) = workbench.run_binding_for(&address.endpoint_id) {
+                        run.archive_session(&address.session_id);
+                    }
+                }
+                SidebarIntent::UnarchiveSession(address) => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.unarchive_session(&address);
+                    } else if let Some(run) = workbench.run_binding_for(&address.endpoint_id) {
+                        run.unarchive_session(&address.session_id);
+                    }
                 }
                 SidebarIntent::OpenSettings => {
                     workbench.bump_revision();

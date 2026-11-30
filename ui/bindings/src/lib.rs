@@ -6,12 +6,13 @@ pub mod fixture_sep;
 pub mod fixture_wse;
 pub mod run;
 pub mod settings;
+pub mod sidebar;
 pub mod tasks_sidechat;
 pub mod workspace;
 
 pub use fixture_sep::{
     CHILD_SUBAGENT_SESSION_ID, DEFAULT_MAIN_SESSION_ID, FixtureSessionEndpoint,
-    SECONDARY_SESSION_ID,
+    SECONDARY_SESSION_ID, TERTIARY_SESSION_ID,
 };
 pub use fixture_wse::{DeterministicWorkspaceEndpoint, ReadOnlyFsWorkspaceEndpoint};
 pub use run::{
@@ -23,6 +24,7 @@ pub use settings::{
     HarnessSettingField, HarnessSettingKind, HarnessSettingsBinding, HarnessSettingsState,
     MASKED_SECRET_DISPLAY,
 };
+pub use sidebar::SidebarWorkbenchBinding;
 pub use tasks_sidechat::{
     ChildRunBinding, ChildRunStatus, ChildRunViewSnapshot, QueuedPromptItem, SideChatAccess,
     SideChatBinding, SideChatViewSnapshot, TaskRowEntry, project_queued_prompts, project_tasks,

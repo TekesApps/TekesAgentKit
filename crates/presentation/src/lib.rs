@@ -94,6 +94,9 @@ pub use sidebar_preferences::*;
 mod sidebar_folders;
 pub use sidebar_folders::*;
 
+mod sidebar_projection;
+pub use sidebar_projection::*;
+
 mod goal;
 pub use goal::*;
 

@@ -14,14 +14,14 @@ use tekes_agent_apphost::{
     SharedAgentWorkbench, SideChatContainer, SummaryContainer, WorkspaceChangesContainer,
     WorkspaceFilesContainer, build_agent_settings_owner,
 };
-use tekes_agent_contract::{EndpointConnector, WorkspaceServiceEndpoint};
+use tekes_agent_contract::{EndpointConnector, SessionAddress, WorkspaceServiceEndpoint};
 use tekes_agent_endpoint_kernel::KernelConnector;
-use tekes_agent_presentation::{RunController, RunScope};
+use tekes_agent_presentation::{RunController, RunScope, ThreadPreferences};
 use tekes_agent_session::SessionRuntime;
 use tekes_agent_ui_bindings::{
     DEFAULT_MAIN_SESSION_ID, DeterministicWorkspaceEndpoint, FixtureSessionEndpoint,
-    HarnessSettingsBinding, ReadOnlyFsWorkspaceEndpoint, RunWorkbenchBinding, UiWakeNotifier,
-    WorkspaceBinding,
+    HarnessSettingsBinding, ReadOnlyFsWorkspaceEndpoint, RunWorkbenchBinding,
+    SidebarWorkbenchBinding, UiWakeNotifier, WorkspaceBinding,
 };
 use tekes_ui_app_host::{
     AppWindow, Container, ContainerToolbarHost, NavigationOptions, OthersOptions, OthersTab,
@@ -216,6 +216,9 @@ pub struct TopologyARuntime {
     pub executor: Arc<tokio::runtime::Runtime>,
     pub runtime: Arc<SessionRuntime>,
     pub run_binding: Arc<RunWorkbenchBinding>,
+    pub sidebar_binding: Arc<SidebarWorkbenchBinding>,
+    pub extra_runtimes: Vec<Arc<SessionRuntime>>,
+    pub extra_run_bindings: Vec<Arc<RunWorkbenchBinding>>,
     pub workspace_binding: Arc<WorkspaceBinding>,
     pub workbench: SharedAgentWorkbench,
     pub data_root: PathBuf,
@@ -389,10 +392,62 @@ pub fn initialize_topology_a_runtime(options: &TopologyALaunchOptions) -> Result
 
     let hs_binding = {
         let _guard = executor.enter();
-        HarnessSettingsBinding::new(Arc::clone(&runtime), executor.handle().clone(), wake)
+        HarnessSettingsBinding::new(
+            Arc::clone(&runtime),
+            executor.handle().clone(),
+            Arc::clone(&wake),
+        )
     };
     let _ = hs_binding.refresh_blocking();
     workbench.attach_harness_settings_binding(hs_binding);
+
+    let prefs_path = data_root.join("thread-preferences.json");
+    let fresh_prefs = !prefs_path.exists();
+    let thread_prefs = ThreadPreferences::open(&prefs_path, "tekes-agent-ui-demo")
+        .ok()
+        .map(Arc::new);
+    let sidebar_binding = {
+        let _guard = executor.enter();
+        SidebarWorkbenchBinding::new(executor.handle().clone(), Arc::clone(&wake), thread_prefs)
+    };
+    sidebar_binding.register_run_binding(Arc::clone(&run_binding));
+
+    let mut extra_runtimes = Vec::new();
+    let mut extra_run_bindings = Vec::new();
+    if !options.live_kernel && options.endpoint_config.is_none() {
+        let pi_connector = Arc::new(FixtureSessionEndpoint::secondary_pi_fixture(
+            Duration::ZERO,
+            Duration::from_millis(8),
+        ));
+        let (pi_runtime, pi_controller) = executor.block_on(async {
+            let pi_rt = Arc::new(SessionRuntime::spawn("pi-local", pi_connector));
+            pi_rt.wait_ready(Duration::from_secs(10)).await?;
+            let pi_ctrl = Arc::new(RunController::new(Arc::clone(&pi_rt))?);
+            Ok::<_, anyhow::Error>((pi_rt, pi_ctrl))
+        })?;
+        let pi_run_binding = {
+            let _guard = executor.enter();
+            RunWorkbenchBinding::new(
+                "pi-local",
+                Arc::clone(&pi_runtime),
+                pi_controller,
+                executor.handle().clone(),
+                Arc::clone(&wake),
+            )
+        };
+        workbench.attach_run_binding(Arc::clone(&pi_run_binding));
+        sidebar_binding.register_run_binding(Arc::clone(&pi_run_binding));
+        if fresh_prefs {
+            let seed_pin = SessionAddress {
+                endpoint_id: "fixture".to_owned(),
+                session_id: DEFAULT_MAIN_SESSION_ID.to_owned(),
+            };
+            sidebar_binding.toggle_pin(&seed_pin);
+        }
+        extra_runtimes.push(pi_runtime);
+        extra_run_bindings.push(pi_run_binding);
+    }
+    workbench.attach_sidebar_binding(Arc::clone(&sidebar_binding));
 
     if options.endpoint_config.is_some() || options.live_kernel {
         executor.block_on(async {
@@ -404,6 +459,9 @@ pub fn initialize_topology_a_runtime(options: &TopologyALaunchOptions) -> Result
         executor,
         runtime,
         run_binding,
+        sidebar_binding,
+        extra_runtimes,
+        extra_run_bindings,
         workspace_binding: ws_binding,
         workbench,
         data_root,

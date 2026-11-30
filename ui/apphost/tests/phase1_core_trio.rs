@@ -12,10 +12,10 @@ use tekes_agent_components_ui::{
     COMPOSER_ATTACH_BTN_ID, COMPOSER_CARD_ID, COMPOSER_CONTROLS_STACK_ID, COMPOSER_EDITOR_ID,
     COMPOSER_EFFORT_SELECT_ID, COMPOSER_HARNESS_SELECT_ID, COMPOSER_INPUT_ROW_ID,
     COMPOSER_MODEL_SELECT_ID, COMPOSER_PRESET_SELECT_ID, COMPOSER_SEND_BTN_ID,
-    RUN_SETUP_TOOLBAR_ROOT_ID, ResponsiveWidthMode, SIDEBAR_FILTER_ID, SIDEBAR_LIST_ID,
-    SIDEBAR_PIN_BTN_ID, SUMMARY_HEADER_ID, TRANSCRIPT_EARLIER_BTN_ID, TRANSCRIPT_LATEST_BTN_ID,
-    TRANSCRIPT_READER_ID, TRANSCRIPT_RICH_BODY_ID, TRANSCRIPT_ROOT_ID, TRANSCRIPT_SCROLL_ID,
-    TRANSCRIPT_THINKING_DISC_ID, TRANSCRIPT_TURNS_STACK_ID, TranscriptReader, TranscriptSurface,
+    RUN_SETUP_TOOLBAR_ROOT_ID, ResponsiveWidthMode, SIDEBAR_GROUPS_STACK_ID, SUMMARY_HEADER_ID,
+    TRANSCRIPT_EARLIER_BTN_ID, TRANSCRIPT_LATEST_BTN_ID, TRANSCRIPT_READER_ID,
+    TRANSCRIPT_RICH_BODY_ID, TRANSCRIPT_ROOT_ID, TRANSCRIPT_SCROLL_ID, TRANSCRIPT_THINKING_DISC_ID,
+    TRANSCRIPT_TURNS_STACK_ID, TranscriptReader, TranscriptSurface,
 };
 use tekes_agent_contract::{EndpointConnector, SessionAddress};
 use tekes_agent_presentation::{ComposerDestination, RunController, RunScope};
@@ -254,7 +254,7 @@ fn phase1_sidebar_navigation_summary_and_actionable_respond_work() {
     assert!(pinned_rows.iter().all(|r| r.pinned));
     binding.set_sidebar_filter(SidebarFilterMode::All);
 
-    sidebar.with_host(&mut |h| assert!(h.get(SIDEBAR_LIST_ID).is_some()));
+    sidebar.with_host(&mut |h| assert!(h.get(SIDEBAR_GROUPS_STACK_ID).is_some()));
     run.with_host(&mut |h| {
         assert!(h.get(COMPOSER_EDITOR_ID).is_some());
         assert!(h.get(TRANSCRIPT_SCROLL_ID).is_some());
@@ -682,8 +682,9 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
 
     // Keep compiler clean on imported constants used to verify public API exports.
     let _ = (
-        SIDEBAR_FILTER_ID,
-        SIDEBAR_PIN_BTN_ID,
+        SIDEBAR_GROUPS_STACK_ID,
+        tekes_agent_components_ui::SIDEBAR_VIEW_MENU_ID,
+        tekes_agent_components_ui::SIDEBAR_SEARCH_TOGGLE_BTN_ID,
         COMPOSER_SEND_BTN_ID,
         TRANSCRIPT_EARLIER_BTN_ID,
         TRANSCRIPT_LATEST_BTN_ID,
@@ -872,4 +873,318 @@ fn transcript_structural_reading_anchor_and_activity_toggle_work() {
     assert!(!surface.is_turn_activity_expanded(&latest_key));
     host.render(&mut scene, &mut text, area, area, palette)
         .unwrap();
+}
+
+#[test]
+fn phase1_grouped_sidebar_switches_modes_collapses_and_selects_across_endpoints() {
+    use tekes_agent_components_ui::{
+        SIDEBAR_GROUP_DISC_BASE, SIDEBAR_SEARCH_ID, SIDEBAR_SEARCH_TOGGLE_BTN_ID,
+        SIDEBAR_VIEW_MENU_ID, SidebarIntent, SidebarSurface, SidebarViewModel,
+    };
+    use tekes_agent_presentation::{SidebarGroupBy, SidebarGroupKey};
+    use tekes_agent_ui_bindings::SidebarWorkbenchBinding;
+    use tekes_ui_controls::composition::{
+        ContentRole, DisclosureContent, KeyedSelectableListContent, PointerButton, PointerEvent,
+        PointerModifiers, PointerPhase,
+    };
+
+    let (rt, _fixture_ep, binding, workbench) = setup_workbench();
+    let wake: Arc<dyn UiWakeNotifier> = workbench.wake_hub();
+
+    let pi_connector = Arc::new(FixtureSessionEndpoint::secondary_pi_fixture(
+        Duration::ZERO,
+        Duration::ZERO,
+    ));
+    let (pi_runtime, pi_controller) = rt.block_on(async {
+        let runtime = Arc::new(SessionRuntime::spawn("pi-local", pi_connector));
+        runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
+        let ctrl = Arc::new(RunController::new(Arc::clone(&runtime)).unwrap());
+        (runtime, ctrl)
+    });
+    let pi_binding = {
+        let _guard = rt.enter();
+        RunWorkbenchBinding::new(
+            "pi-local",
+            Arc::clone(&pi_runtime),
+            pi_controller,
+            rt.handle().clone(),
+            Arc::clone(&wake),
+        )
+    };
+    workbench.attach_run_binding(Arc::clone(&pi_binding));
+
+    let sidebar_binding = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(rt.handle().clone(), Arc::clone(&wake), None)
+    };
+    sidebar_binding.register_run_binding(Arc::clone(&binding));
+    sidebar_binding.register_run_binding(Arc::clone(&pi_binding));
+    workbench.attach_sidebar_binding(Arc::clone(&sidebar_binding));
+
+    // Confirm public SessionSidebarContainer mounts multi-endpoint groups inside nav_bar.
+    let mut sidebar = SessionSidebarContainer::build("sidebar", workbench.clone()).unwrap();
+    sidebar.with_host(&mut |h| {
+        assert!(h.get(SIDEBAR_GROUPS_STACK_ID).is_some());
+        let child_count = h
+            .get(SIDEBAR_GROUPS_STACK_ID)
+            .and_then(|c| c.component::<StackContent>())
+            .map_or(0, |s| s.children().len());
+        assert!(
+            child_count >= 2,
+            "expected grouped Disclosure sections across fixture + pi-local, got {child_count}"
+        );
+    });
+
+    // Drive SidebarSurface on ContentHost: real View Options menu, Search, Disclosure collapse,
+    // real pointer clicks on rows, and cross-endpoint switching while keeping active session stable.
+    let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
+    host.set_window_active(true);
+    host.set_action_events(true);
+    SidebarSurface::bind_context_menu(&mut host);
+    let mut surface = SidebarSurface::new();
+    let mut text = TestTextBackend::new();
+    let mut scene = Scene::new();
+    let palette = Palette::from(Theme::LIGHT);
+    let area = Rect::new(0.0, 0.0, 260.0, 720.0);
+
+    let sync_and_render = |surface: &mut SidebarSurface,
+                           host: &mut ContentHost,
+                           scene: &mut Scene,
+                           text: &mut TestTextBackend| {
+        let vm = SidebarViewModel {
+            projection: sidebar_binding.projection(),
+            selected_session: workbench.active_session(),
+            show_endpoint_badges: sidebar_binding.endpoint_count() > 1,
+        };
+        surface.sync(host, &vm, ResponsiveWidthMode::Expanded);
+        host.render(scene, text, area, area, palette).unwrap();
+    };
+
+    sync_and_render(&mut surface, &mut host, &mut scene, &mut text);
+    assert!(surface.group_count() >= 2);
+    assert!(surface.row_count(&host) >= 5);
+
+    let initial_selected = SessionAddress {
+        endpoint_id: "fixture".to_owned(),
+        session_id: DEFAULT_MAIN_SESSION_ID.to_owned(),
+    };
+    assert_eq!(workbench.active_session(), Some(initial_selected.clone()));
+
+    // Pin default session -> standalone Pinned section appears first while Folder grouping stays intact.
+    sidebar_binding.toggle_pin(&initial_selected);
+    let proj_with_pin = sidebar_binding.projection();
+    assert!(proj_with_pin.pinned.is_some());
+    assert_eq!(proj_with_pin.group_by, SidebarGroupBy::Folder);
+    sync_and_render(&mut surface, &mut host, &mut scene, &mut text);
+
+    // Toggle collapse of Pinned Disclosure section via trigger Press; active session must stay intact.
+    let first_trigger = ComponentId(SIDEBAR_GROUP_DISC_BASE + 1);
+    let first_disc = ComponentId(SIDEBAR_GROUP_DISC_BASE);
+    assert!(
+        host.get(first_disc)
+            .and_then(|c| c.component::<DisclosureContent>())
+            .is_some_and(DisclosureContent::expanded)
+    );
+    let _ = host.accessibility_action(first_trigger, None, AccessibilityAction::Press);
+    let records = host.drain_action_records();
+    let active = workbench.active_session();
+    let intents = surface.handle_actions(&mut host, active.as_ref(), &records);
+    assert!(
+        intents.contains(&SidebarIntent::SetGroupCollapsed {
+            group: SidebarGroupKey::Pinned,
+            collapsed: true,
+        }),
+        "expected collapse intent for Pinned section, got {intents:?}"
+    );
+    for intent in intents {
+        if let SidebarIntent::SetGroupCollapsed { group, collapsed } = intent {
+            sidebar_binding.set_group_collapsed(group, collapsed);
+        }
+    }
+    sync_and_render(&mut surface, &mut host, &mut scene, &mut text);
+    assert!(
+        !host
+            .get(first_disc)
+            .and_then(|c| c.component::<DisclosureContent>())
+            .unwrap()
+            .expanded()
+    );
+    assert_eq!(workbench.active_session(), Some(initial_selected.clone()));
+    assert_eq!(
+        binding.current_scope().unwrap().session_id,
+        DEFAULT_MAIN_SESSION_ID
+    );
+
+    // Expand back.
+    let _ = host.accessibility_action(first_trigger, None, AccessibilityAction::Press);
+    let records = host.drain_action_records();
+    for intent in surface.handle_actions(&mut host, active.as_ref(), &records) {
+        if let SidebarIntent::SetGroupCollapsed { group, collapsed } = intent {
+            sidebar_binding.set_group_collapsed(group, collapsed);
+        }
+    }
+    sync_and_render(&mut surface, &mut host, &mut scene, &mut text);
+    assert!(
+        host.get(first_disc)
+            .and_then(|c| c.component::<DisclosureContent>())
+            .unwrap()
+            .expanded()
+    );
+
+    // Drive View Options menu directly to switch across all 5 Group By modes + Show Archived + Sort.
+    let activate_view_menu = |host: &mut ContentHost,
+                              surface: &mut SidebarSurface,
+                              scene: &mut Scene,
+                              text: &mut TestTextBackend,
+                              item_label: &str| {
+        let resp =
+            host.accessibility_action(SIDEBAR_VIEW_MENU_ID, None, AccessibilityAction::Press);
+        assert!(resp.consumed, "View Options menu must open");
+        host.render(scene, text, area, area, palette).unwrap();
+        let part_id = host
+            .get(SIDEBAR_VIEW_MENU_ID)
+            .and_then(|c| c.component::<MenuContent>())
+            .unwrap()
+            .semantic_parts()
+            .into_iter()
+            .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == item_label)
+            .unwrap_or_else(|| panic!("missing View Options item `{item_label}`"))
+            .index;
+        let pick = host.accessibility_action(
+            SIDEBAR_VIEW_MENU_ID,
+            Some(part_id),
+            AccessibilityAction::Press,
+        );
+        assert!(pick.activated);
+        let records = host.drain_action_records();
+        let active = workbench.active_session();
+        for intent in surface.handle_actions(host, active.as_ref(), &records) {
+            match intent {
+                SidebarIntent::SetGroupBy(mode) => sidebar_binding.set_group_by(mode),
+                SidebarIntent::SetSort(sort) => sidebar_binding.set_sort(sort),
+                SidebarIntent::ToggleShowArchived => sidebar_binding.toggle_show_archived(),
+                _ => {}
+            }
+        }
+        sync_and_render(surface, host, scene, text);
+        // Active session NEVER changes during grouping, sorting, or archive-visibility toggles.
+        assert_eq!(workbench.active_session(), Some(initial_selected.clone()));
+    };
+
+    for (label, expected_mode) in [
+        ("Time", SidebarGroupBy::Time),
+        ("Status", SidebarGroupBy::Activity),
+        ("Endpoint", SidebarGroupBy::Endpoint),
+        ("None (All threads)", SidebarGroupBy::None),
+        ("Projects", SidebarGroupBy::Folder),
+    ] {
+        activate_view_menu(&mut host, &mut surface, &mut scene, &mut text, label);
+        assert_eq!(sidebar_binding.preferences().group_by, expected_mode);
+        assert!(surface.group_count() >= 1);
+    }
+
+    // Show Archived via View Options menu surfaces archived pi-session-archived without switching selection.
+    activate_view_menu(
+        &mut host,
+        &mut surface,
+        &mut scene,
+        &mut text,
+        "Show Archived",
+    );
+    assert!(sidebar_binding.preferences().show_archived);
+    assert!(sidebar_binding.projection().archived.is_some());
+    assert_eq!(workbench.active_session(), Some(initial_selected.clone()));
+
+    // Open Search field & filter out all other rows via Search -> active selection remains intact!
+    let search_toggle_resp = host.accessibility_action(
+        SIDEBAR_SEARCH_TOGGLE_BTN_ID,
+        None,
+        AccessibilityAction::Press,
+    );
+    assert!(search_toggle_resp.activated);
+    let toggle_records = host.drain_action_records();
+    let _ = surface.handle_actions(&mut host, Some(&initial_selected), &toggle_records);
+    host.render(&mut scene, &mut text, area, area, palette)
+        .unwrap();
+    let _ = host.focus(Some(SIDEBAR_SEARCH_ID), true);
+    let _ = host.event(&ContentEvent::Commit {
+        text: "pi-session-2".to_owned(),
+        replacement: None,
+    });
+    let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+        phase: PointerPhase::Move,
+        position: Point::new(10.0, 10.0),
+        button: None,
+        modifiers: PointerModifiers::default(),
+        click_count: 0,
+    }));
+    let search_records = host.drain_action_records();
+    for intent in surface.handle_actions(&mut host, Some(&initial_selected), &search_records) {
+        if let SidebarIntent::SearchChanged(q) = intent {
+            sidebar_binding.set_search_query(q);
+        }
+    }
+    sync_and_render(&mut surface, &mut host, &mut scene, &mut text);
+    assert_eq!(workbench.active_session(), Some(initial_selected.clone()));
+    assert_eq!(
+        binding.current_scope().unwrap().session_id,
+        DEFAULT_MAIN_SESSION_ID
+    );
+
+    // Clear search and verify real pointer click on secondary pi-local row selects ("pi-local", "pi-session-2").
+    sidebar_binding.set_search_query(String::new());
+    sync_and_render(&mut surface, &mut host, &mut scene, &mut text);
+
+    let pi2_frame = surface
+        .group_list_ids()
+        .into_iter()
+        .find_map(|list_id| {
+            host.get(list_id)
+                .and_then(|n| n.component::<KeyedSelectableListContent>())
+                .and_then(|list| {
+                    list.semantic_parts()
+                        .into_iter()
+                        .find(|p| p.semantics.name == "文档站点架构评审与部署")
+                        .map(|p| p.frame)
+                })
+        })
+        .expect("expected pi-session-2 row frame");
+    let pi2_point = Point::new(
+        pi2_frame.origin.x + pi2_frame.size.width * 0.5,
+        pi2_frame.origin.y + pi2_frame.size.height * 0.5,
+    );
+    for (phase, button) in [
+        (PointerPhase::Move, None),
+        (PointerPhase::Down, Some(PointerButton::Primary)),
+        (PointerPhase::Up, Some(PointerButton::Primary)),
+    ] {
+        let _ = host.event_with_text(
+            &ContentEvent::Pointer(PointerEvent {
+                phase,
+                position: pi2_point,
+                button,
+                modifiers: PointerModifiers::default(),
+                click_count: u32::from(!matches!(phase, PointerPhase::Move)),
+            }),
+            &mut text,
+        );
+    }
+    let click_records = host.drain_action_records();
+    let active = workbench.active_session();
+    let click_intents = surface.handle_actions(&mut host, active.as_ref(), &click_records);
+    let pi_addr = SessionAddress {
+        endpoint_id: "pi-local".to_owned(),
+        session_id: "pi-session-2".to_owned(),
+    };
+    assert!(
+        click_intents.contains(&SidebarIntent::SelectSession(pi_addr.clone())),
+        "real primary click on pi-session-2 must emit SelectSession with full endpoint_id: {click_intents:?}"
+    );
+    workbench.select_session(pi_addr.clone());
+    assert_eq!(workbench.active_session(), Some(pi_addr));
+    assert_eq!(workbench.run_binding().unwrap().endpoint_id(), "pi-local");
+    sync_and_render(&mut surface, &mut host, &mut scene, &mut text);
+
+    let _ = host.accessibility_action(first_trigger, None, AccessibilityAction::Press);
+    rt.block_on(pi_runtime.stop()).unwrap();
 }

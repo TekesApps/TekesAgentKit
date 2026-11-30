@@ -1,7 +1,8 @@
 //! Agent-owned Sidebar display preferences, separate from pin membership.
 use serde::{Deserialize, Serialize};
 use tekes_agent_contract::{Result, SessionAddress, require};
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SidebarSort {
     #[default]
@@ -9,34 +10,231 @@ pub enum SidebarSort {
     TitleAscending,
     TitleDescending,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum SidebarGroupBy {
+    None,
+    #[default]
+    Folder,
+    Time,
+    Activity,
+    Endpoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SidebarTimeBucket {
+    Today,
+    Yesterday,
+    Last7Days,
+    Last30Days,
+    Older,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SidebarActivityBucket {
+    WaitingForInput,
+    Running,
+    Queued,
+    Failed,
+    Idle,
+    NotStarted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum SidebarGroupKey {
+    Pinned,
+    All,
+    Folder(crate::SidebarFolderKey),
+    Time(SidebarTimeBucket),
+    Activity(SidebarActivityBucket),
+    Endpoint(String),
+    Archived,
+}
+
+impl SidebarGroupKey {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Folder(folder) => folder.validate(),
+            Self::Endpoint(id) => require(
+                !id.trim().is_empty(),
+                "Sidebar endpoint group key is required",
+            ),
+            Self::Pinned | Self::All | Self::Time(_) | Self::Activity(_) | Self::Archived => Ok(()),
+        }
+    }
+}
+
+fn default_pinned_expanded() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSidebarPreferences {
+    #[serde(default)]
+    group_by: Option<SidebarGroupBy>,
+    #[serde(default)]
+    group_by_folder: Option<bool>,
+    #[serde(default)]
+    collapsed_folders: Vec<crate::SidebarFolderKey>,
+    #[serde(default)]
+    collapsed_groups: Vec<SidebarGroupKey>,
+    #[serde(default)]
+    sort: SidebarSort,
+    #[serde(default)]
+    pin_order: Vec<SessionAddress>,
+    #[serde(default = "default_pinned_expanded")]
+    pinned_expanded: bool,
+    #[serde(default)]
+    show_archived: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RawSidebarPreferences")]
 pub struct SidebarPreferences {
+    #[serde(default)]
+    pub group_by: SidebarGroupBy,
     #[serde(default)]
     pub group_by_folder: bool,
     #[serde(default)]
     pub collapsed_folders: Vec<crate::SidebarFolderKey>,
+    #[serde(default)]
+    pub collapsed_groups: Vec<SidebarGroupKey>,
     pub sort: SidebarSort,
     pub pin_order: Vec<SessionAddress>,
     pub pinned_expanded: bool,
+    #[serde(default)]
+    pub show_archived: bool,
 }
-impl Default for SidebarPreferences {
-    fn default() -> Self {
+
+impl From<RawSidebarPreferences> for SidebarPreferences {
+    fn from(raw: RawSidebarPreferences) -> Self {
+        let group_by = match (raw.group_by, raw.group_by_folder) {
+            (Some(mode), _) => mode,
+            (None, Some(true)) => SidebarGroupBy::Folder,
+            (None, Some(false) | None) => SidebarGroupBy::None,
+        };
+        let group_by_folder = group_by == SidebarGroupBy::Folder;
+
+        let mut collapsed_folders = raw.collapsed_folders;
+        let mut collapsed_groups = raw.collapsed_groups;
+        for group in &collapsed_groups {
+            if let SidebarGroupKey::Folder(folder) = group
+                && !collapsed_folders.iter().any(|f| f == folder)
+            {
+                collapsed_folders.push(folder.clone());
+            }
+        }
+        for folder in &collapsed_folders {
+            let key = SidebarGroupKey::Folder(folder.clone());
+            if !collapsed_groups.iter().any(|g| g == &key) {
+                collapsed_groups.push(key);
+            }
+        }
+
         Self {
-            group_by_folder: false,
-            collapsed_folders: vec![],
-            sort: SidebarSort::default(),
-            pin_order: vec![],
-            pinned_expanded: true,
+            group_by,
+            group_by_folder,
+            collapsed_folders,
+            collapsed_groups,
+            sort: raw.sort,
+            pin_order: raw.pin_order,
+            pinned_expanded: raw.pinned_expanded,
+            show_archived: raw.show_archived,
         }
     }
 }
+
+impl Default for SidebarPreferences {
+    fn default() -> Self {
+        Self {
+            group_by: SidebarGroupBy::Folder,
+            group_by_folder: true,
+            collapsed_folders: vec![],
+            collapsed_groups: vec![],
+            sort: SidebarSort::default(),
+            pin_order: vec![],
+            pinned_expanded: true,
+            show_archived: false,
+        }
+    }
+}
+
 impl SidebarPreferences {
+    pub fn set_group_by(&mut self, mode: SidebarGroupBy) {
+        self.group_by = mode;
+        self.group_by_folder = mode == SidebarGroupBy::Folder;
+    }
+
+    pub fn set_group_by_folder(&mut self, enabled: bool) {
+        self.set_group_by(if enabled {
+            SidebarGroupBy::Folder
+        } else {
+            SidebarGroupBy::None
+        });
+    }
+
+    pub fn is_group_collapsed(&self, key: &SidebarGroupKey) -> bool {
+        match key {
+            SidebarGroupKey::Pinned => !self.pinned_expanded,
+            SidebarGroupKey::Folder(folder) => {
+                self.collapsed_groups.iter().any(|g| g == key)
+                    || self.collapsed_folders.iter().any(|f| f == folder)
+            }
+            _ => self.collapsed_groups.iter().any(|g| g == key),
+        }
+    }
+
+    pub fn set_group_collapsed(&mut self, key: SidebarGroupKey, collapsed: bool) {
+        match &key {
+            SidebarGroupKey::Pinned => {
+                self.pinned_expanded = !collapsed;
+            }
+            SidebarGroupKey::Folder(folder) => {
+                if collapsed {
+                    if !self.collapsed_folders.iter().any(|f| f == folder) {
+                        self.collapsed_folders.push(folder.clone());
+                    }
+                    if !self.collapsed_groups.iter().any(|g| g == &key) {
+                        self.collapsed_groups.push(key);
+                    }
+                } else {
+                    self.collapsed_folders.retain(|f| f != folder);
+                    self.collapsed_groups.retain(|g| g != &key);
+                }
+            }
+            _ => {
+                if collapsed {
+                    if !self.collapsed_groups.iter().any(|g| g == &key) {
+                        self.collapsed_groups.push(key);
+                    }
+                } else {
+                    self.collapsed_groups.retain(|g| g != &key);
+                }
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        require(
+            self.group_by_folder == (self.group_by == SidebarGroupBy::Folder),
+            "conflicting Sidebar group_by and group_by_folder",
+        )?;
         let mut folders = std::collections::BTreeSet::new();
         for key in &self.collapsed_folders {
             key.validate()?;
             require(folders.insert(key), "duplicate collapsed Sidebar folder")?;
+        }
+        let mut groups = std::collections::BTreeSet::new();
+        for key in &self.collapsed_groups {
+            key.validate()?;
+            require(groups.insert(key), "duplicate collapsed Sidebar group")?;
         }
         let mut seen = std::collections::BTreeSet::new();
         for address in &self.pin_order {
@@ -50,12 +248,14 @@ impl SidebarPreferences {
         Ok(())
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarPreferencesSnapshot {
     pub revision: u64,
     pub preferences: SidebarPreferences,
 }
+
 impl Default for SidebarPreferencesSnapshot {
     fn default() -> Self {
         Self {
@@ -64,6 +264,7 @@ impl Default for SidebarPreferencesSnapshot {
         }
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarPreferenceChange {
     pub expected: SidebarPreferencesSnapshot,
