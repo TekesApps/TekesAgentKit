@@ -74,6 +74,11 @@ struct ArchivedHintsDocument {
     #[serde(default)]
     scopes: BTreeMap<String, Vec<HarnessArchivedHint>>,
 }
+#[derive(Clone, Default)]
+struct ArchivedHintsState {
+    doc: ArchivedHintsDocument,
+    load_error: Option<String>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Document {
     version: u32,
@@ -84,9 +89,30 @@ pub struct ThreadPreferences {
     archived_hints_path: PathBuf,
     scope: String,
     state: Mutex<Document>,
-    archived_hints: Mutex<ArchivedHintsDocument>,
+    archived_hints: Mutex<ArchivedHintsState>,
     changes: watch::Sender<u64>,
     _lock: File,
+}
+fn parse_archived_hints(bytes: &[u8]) -> std::result::Result<ArchivedHintsDocument, String> {
+    let mut doc: ArchivedHintsDocument = serde_json::from_slice(bytes)
+        .map_err(|err| format!("failed to parse archived hints sidecar: {err}"))?;
+    if doc.version != 1 {
+        return Err(format!(
+            "unsupported archived hints version: {}",
+            doc.version
+        ));
+    }
+    for entries in doc.scopes.values_mut() {
+        for entry in entries {
+            if entry.endpoint_id.is_empty() || entry.session_id.is_empty() {
+                return Err("invalid archived hint identity".to_string());
+            }
+            entry.title = non_empty_opt(entry.title.take());
+            entry.cwd = non_empty_opt(entry.cwd.take());
+            entry.folder = non_empty_opt(entry.folder.take());
+        }
+    }
+    Ok(doc)
 }
 fn archived_hints_path_for(path: &Path) -> PathBuf {
     path.with_extension("archived-hints.json")
@@ -186,25 +212,37 @@ impl ThreadPreferences {
             });
         }
         let hints_path = archived_hints_path_for(&path);
-        let archived_hints: ArchivedHintsDocument = match fs::read(&hints_path) {
-            Ok(bytes) => {
-                let doc: ArchivedHintsDocument = serde_json::from_slice(&bytes)?;
-                require(doc.version == 1, "unsupported archived hints version")?;
-                for entries in doc.scopes.values() {
-                    for entry in entries {
-                        require(
-                            !entry.endpoint_id.is_empty() && !entry.session_id.is_empty(),
-                            "invalid archived hint identity",
-                        )?;
-                    }
-                }
-                doc
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ArchivedHintsDocument {
-                version: 1,
-                scopes: BTreeMap::new(),
+        let archived_hints = match fs::read(&hints_path) {
+            Ok(bytes) => match parse_archived_hints(&bytes) {
+                Ok(doc) => ArchivedHintsState {
+                    doc,
+                    load_error: None,
+                },
+                Err(reason) => ArchivedHintsState {
+                    doc: ArchivedHintsDocument {
+                        version: 1,
+                        scopes: BTreeMap::new(),
+                    },
+                    load_error: Some(format!("{}: {reason}", hints_path.display())),
+                },
             },
-            Err(e) => return Err(io_error(e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ArchivedHintsState {
+                doc: ArchivedHintsDocument {
+                    version: 1,
+                    scopes: BTreeMap::new(),
+                },
+                load_error: None,
+            },
+            Err(e) => ArchivedHintsState {
+                doc: ArchivedHintsDocument {
+                    version: 1,
+                    scopes: BTreeMap::new(),
+                },
+                load_error: Some(format!(
+                    "{}: failed to read archived hints sidecar: {e}",
+                    hints_path.display()
+                )),
+            },
         };
         let store = Self {
             path,
@@ -232,7 +270,6 @@ impl ThreadPreferences {
     /// Compare the original durable revision under the same store lock. A stale
     /// callback (including ABA) never overwrites newer layout preferences.
     pub fn set_sidebar_preferences(&self, change: &SidebarPreferenceChange) -> Result<()> {
-        change.value.validate()?;
         let mut state = self.state.lock().expect("preferences lock");
         let current = state
             .scopes
@@ -243,9 +280,7 @@ impl ThreadPreferences {
             change.expected == current,
             "stale Sidebar preference callback",
         )?;
-        let normalized = change
-            .value
-            .reconcile_folder_collapse(&current.preferences)?;
+        let normalized = change.value.reconcile_with_expected(&current.preferences)?;
         if normalized == current.preferences {
             return Ok(());
         }
@@ -338,12 +373,24 @@ impl ThreadPreferences {
     }
     /// Lightweight lookup hints for Harness-archived sessions whose inventories
     /// omit archived items across restarts. Never trusted without endpoint verification
+    /// Non-empty when opening the sibling `thread-preferences.archived-hints.json` failed
+    /// (truncated JSON, unknown schema version, etc.). The valid v5 store stays usable and
+    /// the original sidecar file is preserved untouched until repaired.
+    pub fn archived_hints_diagnostic(&self) -> Option<String> {
+        self.archived_hints
+            .lock()
+            .expect("archived hints lock")
+            .load_error
+            .clone()
+    }
+    /// Local identity hints (used solely to re-query authoritative Harness search on startup)
     /// when the endpoint supports `thread.search`. Stored in a sibling file so v5
     /// `thread-preferences.json` stays free of Harness metadata.
     pub fn harness_archived_hints(&self, endpoint_id: &str) -> Vec<HarnessArchivedHint> {
         self.archived_hints
             .lock()
             .expect("archived hints lock")
+            .doc
             .scopes
             .get(&self.scope)
             .map(|entries| {
@@ -355,7 +402,7 @@ impl ThreadPreferences {
             })
             .unwrap_or_default()
     }
-    pub fn record_harness_archived_hint(&self, mut hint: HarnessArchivedHint) -> Result<()> {
+    fn normalize_archived_hint(mut hint: HarnessArchivedHint) -> Result<HarnessArchivedHint> {
         require(
             !hint.endpoint_id.is_empty() && !hint.session_id.is_empty(),
             "archived hint identity is required",
@@ -363,27 +410,57 @@ impl ThreadPreferences {
         hint.title = non_empty_opt(hint.title);
         hint.cwd = non_empty_opt(hint.cwd);
         hint.folder = non_empty_opt(hint.folder);
-        let mut guard = self.archived_hints.lock().expect("archived hints lock");
-        if guard.scopes.get(&self.scope).and_then(|entries| {
-            entries
-                .iter()
-                .find(|e| e.endpoint_id == hint.endpoint_id && e.session_id == hint.session_id)
-        }) == Some(&hint)
-        {
+        Ok(hint)
+    }
+    pub fn record_harness_archived_hint(&self, hint: HarnessArchivedHint) -> Result<()> {
+        self.record_harness_archived_hints(vec![hint])
+    }
+    pub fn record_harness_archived_hints(&self, hints: Vec<HarnessArchivedHint>) -> Result<()> {
+        if hints.is_empty() {
             return Ok(());
         }
-        let mut next = guard.clone();
+        let normalized: Vec<HarnessArchivedHint> = hints
+            .into_iter()
+            .map(Self::normalize_archived_hint)
+            .collect::<Result<_>>()?;
+        let mut guard = self.archived_hints.lock().expect("archived hints lock");
+        if let Some(reason) = &guard.load_error {
+            return Err(Error::Protocol(format!(
+                "archived hints sidecar preserved unmodified after load error: {reason}"
+            )));
+        }
+        let all_unchanged = guard.doc.scopes.get(&self.scope).is_some_and(|entries| {
+            normalized.iter().all(|hint| {
+                entries
+                    .iter()
+                    .find(|e| e.endpoint_id == hint.endpoint_id && e.session_id == hint.session_id)
+                    == Some(hint)
+            })
+        });
+        if all_unchanged {
+            return Ok(());
+        }
+        let mut next = guard.doc.clone();
         next.version = 1;
         let entries = next.scopes.entry(self.scope.clone()).or_default();
-        entries.retain(|e| !(e.endpoint_id == hint.endpoint_id && e.session_id == hint.session_id));
-        entries.push(hint);
+        for hint in normalized {
+            entries.retain(|e| {
+                !(e.endpoint_id == hint.endpoint_id && e.session_id == hint.session_id)
+            });
+            entries.push(hint);
+        }
         write_private_bytes_atomic(&self.archived_hints_path, &serde_json::to_vec(&next)?)?;
-        *guard = next;
+        guard.doc = next;
         Ok(())
     }
     pub fn remove_harness_archived_hint(&self, endpoint_id: &str, session_id: &str) -> Result<()> {
         let mut guard = self.archived_hints.lock().expect("archived hints lock");
-        let has_entry = guard.scopes.get(&self.scope).is_some_and(|entries| {
+        if let Some(reason) = &guard.load_error {
+            return Err(Error::Protocol(format!(
+                "archived hints sidecar preserved unmodified after load error: {reason}"
+            )));
+        }
+        let has_entry = guard.doc.scopes.get(&self.scope).is_some_and(|entries| {
             entries
                 .iter()
                 .any(|e| e.endpoint_id == endpoint_id && e.session_id == session_id)
@@ -391,7 +468,7 @@ impl ThreadPreferences {
         if !has_entry {
             return Ok(());
         }
-        let mut next = guard.clone();
+        let mut next = guard.doc.clone();
         next.version = 1;
         if let Some(entries) = next.scopes.get_mut(&self.scope) {
             entries.retain(|e| !(e.endpoint_id == endpoint_id && e.session_id == session_id));
@@ -400,7 +477,7 @@ impl ThreadPreferences {
             }
         }
         write_private_bytes_atomic(&self.archived_hints_path, &serde_json::to_vec(&next)?)?;
-        *guard = next;
+        guard.doc = next;
         Ok(())
     }
     fn commit(&self, document: &Document) -> Result<()> {
@@ -480,6 +557,7 @@ impl ThreadActionHost for ThreadPreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SidebarGroupBy;
     fn path() -> PathBuf {
         std::env::temp_dir()
             .join(format!("agentkit-pin-test-{}", uuid::Uuid::new_v4()))
@@ -752,19 +830,6 @@ mod tests {
             // Unchanged v5 stays untouched on open.
             assert_eq!(fs::read(&path).unwrap(), original_v5);
 
-            // Contradictory group_by vs group_by_folder is rejected.
-            let mut conflicting = snap.preferences.clone();
-            conflicting.group_by = SidebarGroupBy::Time;
-            conflicting.group_by_folder = true;
-            assert!(
-                store
-                    .set_sidebar_preferences(&SidebarPreferenceChange {
-                        expected: snap.clone(),
-                        value: conflicting,
-                    })
-                    .is_err()
-            );
-
             // Persist additive v5 groupBy / collapsedGroups / showArchived without bumping version.
             let mut next = snap.preferences.clone();
             next.set_group_by(SidebarGroupBy::Time);
@@ -776,6 +841,20 @@ mod tests {
                     value: next,
                 })
                 .unwrap();
+            // Simultaneous contradictory group_by vs group_by_folder mutation is rejected.
+            let snap_time = store.sidebar_preferences();
+            let mut conflicting = snap_time.preferences.clone();
+            conflicting.group_by = SidebarGroupBy::Activity;
+            conflicting.group_by_folder = true;
+            assert!(
+                store
+                    .set_sidebar_preferences(&SidebarPreferenceChange {
+                        expected: snap_time.clone(),
+                        value: conflicting,
+                    })
+                    .is_err()
+            );
+            assert_eq!(store.sidebar_preferences(), snap_time);
         }
         {
             let document: serde_json::Value =
@@ -1125,6 +1204,143 @@ mod tests {
         {
             let other = ThreadPreferences::open(&path, "scope-b").unwrap();
             assert!(other.harness_archived_hints("ep-2").is_empty());
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[tokio::test]
+    async fn corrupt_or_unknown_version_archived_hints_sidecar_is_isolated_from_v5_store() {
+        for (label, raw_bytes) in [
+            ("truncated", br#"{"version":1,"scopes":{"s":"#.as_slice()),
+            (
+                "unknown-version",
+                br#"{"version":99,"future":{"enabled":true},"scopes":{}}"#.as_slice(),
+            ),
+        ] {
+            let path = path();
+            let sidecar_path = path.with_extension("archived-hints.json");
+            {
+                let store = ThreadPreferences::open(&path, "scope-a").unwrap();
+                store
+                    .perform(
+                        "kernel",
+                        &request("session-1", "pin"),
+                        "rpc-pin-before-corrupt",
+                    )
+                    .await
+                    .unwrap();
+                let snap = store.sidebar_preferences();
+                let mut prefs = snap.preferences.clone();
+                prefs.group_by_folder = false;
+                store
+                    .set_sidebar_preferences(&SidebarPreferenceChange {
+                        expected: snap,
+                        value: prefs,
+                    })
+                    .unwrap();
+            }
+            fs::write(&sidecar_path, raw_bytes).unwrap();
+            {
+                let store = ThreadPreferences::open(&path, "scope-a").unwrap();
+                assert!(
+                    store.archived_hints_diagnostic().is_some(),
+                    "{label}: expected archived hints diagnostic"
+                );
+                assert!(store.harness_archived_hints("kernel").is_empty());
+                assert_eq!(store.pins().len(), 1);
+                assert_eq!(
+                    store.sidebar_preferences().preferences.group_by,
+                    SidebarGroupBy::None
+                );
+                // Valid v5 mutations continue to work cleanly.
+                store
+                    .perform(
+                        "kernel",
+                        &request("session-2", "pin"),
+                        "rpc-pin-while-sidecar-corrupt",
+                    )
+                    .await
+                    .unwrap();
+                // Sidecar writes refuse to overwrite the unrecognized/corrupt bytes on disk.
+                assert!(
+                    store
+                        .record_harness_archived_hint(HarnessArchivedHint {
+                            endpoint_id: "kernel".into(),
+                            session_id: "s-3".into(),
+                            title: Some("Do Not Overwrite".into()),
+                            cwd: None,
+                            folder: None,
+                            updated_at_ms: 1,
+                        })
+                        .is_err()
+                );
+                assert_eq!(fs::read(&sidecar_path).unwrap(), raw_bytes);
+            }
+            let reopened = ThreadPreferences::open(&path, "scope-a").unwrap();
+            assert_eq!(reopened.pins().len(), 2);
+            assert_eq!(fs::read(&sidecar_path).unwrap(), raw_bytes);
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+    #[test]
+    fn sidebar_preferences_normalize_single_sided_group_by_and_group_by_folder_mutations() {
+        let path = path();
+        {
+            let store = ThreadPreferences::open(&path, "scope").unwrap();
+            // 1. Mutate only legacy group_by_folder = false -> normalizes group_by = None.
+            let snap0 = store.sidebar_preferences();
+            assert_eq!(snap0.preferences.group_by, SidebarGroupBy::Folder);
+            assert!(snap0.preferences.group_by_folder);
+            let mut prefs1 = snap0.preferences.clone();
+            prefs1.group_by_folder = false;
+            store
+                .set_sidebar_preferences(&SidebarPreferenceChange {
+                    expected: snap0,
+                    value: prefs1,
+                })
+                .unwrap();
+            let snap1 = store.sidebar_preferences();
+            assert_eq!(snap1.preferences.group_by, SidebarGroupBy::None);
+            assert!(!snap1.preferences.group_by_folder);
+
+            // 2. Mutate only legacy group_by_folder = true -> normalizes group_by = Folder.
+            let mut prefs2 = snap1.preferences.clone();
+            prefs2.group_by_folder = true;
+            store
+                .set_sidebar_preferences(&SidebarPreferenceChange {
+                    expected: snap1,
+                    value: prefs2,
+                })
+                .unwrap();
+            let snap2 = store.sidebar_preferences();
+            assert_eq!(snap2.preferences.group_by, SidebarGroupBy::Folder);
+            assert!(snap2.preferences.group_by_folder);
+
+            // 3. Mutate only group_by = Activity -> normalizes group_by_folder = false.
+            let mut prefs3 = snap2.preferences.clone();
+            prefs3.group_by = SidebarGroupBy::Activity;
+            store
+                .set_sidebar_preferences(&SidebarPreferenceChange {
+                    expected: snap2,
+                    value: prefs3,
+                })
+                .unwrap();
+            let snap3 = store.sidebar_preferences();
+            assert_eq!(snap3.preferences.group_by, SidebarGroupBy::Activity);
+            assert!(!snap3.preferences.group_by_folder);
+
+            // 4. Conflicting simultaneous mutations to both fields are rejected without altering disk.
+            let mut conflicting = snap3.preferences.clone();
+            conflicting.group_by = SidebarGroupBy::Time;
+            conflicting.group_by_folder = true;
+            assert!(
+                store
+                    .set_sidebar_preferences(&SidebarPreferenceChange {
+                        expected: snap3.clone(),
+                        value: conflicting,
+                    })
+                    .is_err()
+            );
+            assert_eq!(store.sidebar_preferences(), snap3);
         }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

@@ -10,8 +10,9 @@ use tekes_agent_apphost::{
 };
 use tekes_agent_components_ui::{
     COMPOSER_SEND_BTN_ID, ComposerIntent, ComposerSurface, RUN_CONTAINER_STACK_ID,
-    ResponsiveWidthMode, SIDEBAR_CONTEXT_MENU_ID, SIDEBAR_RENAME_BTN_ID, SIDEBAR_RENAME_INPUT_ID,
-    SidebarIntent, SidebarSurface, SidebarViewModel, TASKS_ERROR_ID, TRANSCRIPT_ERROR_PANEL_ID,
+    ResponsiveWidthMode, SIDEBAR_ARCHIVED_NOTICE_LABEL_ID, SIDEBAR_ARCHIVED_RESTORE_BTN_ID,
+    SIDEBAR_CONTEXT_MENU_ID, SIDEBAR_RENAME_BTN_ID, SIDEBAR_RENAME_INPUT_ID, SidebarIntent,
+    SidebarSurface, SidebarViewModel, TASKS_ERROR_ID, TRANSCRIPT_ERROR_PANEL_ID,
     TRANSCRIPT_ROOT_ID, TRANSCRIPT_STATUS_ID, TasksQueueSurface, TasksQueueViewModel,
     TranscriptSurface,
 };
@@ -291,6 +292,7 @@ struct ErrorScopeEndpoint {
 
 struct ErrorScopeState {
     rpcs: Vec<(String, Value)>,
+    journal_opens: Vec<String>,
     journal_txs: BTreeMap<String, mpsc::UnboundedSender<tekes_agent_contract::Result<Value>>>,
     journal_entries_a: Vec<Value>,
     inventory_tx: Option<mpsc::UnboundedSender<tekes_agent_contract::Result<Value>>>,
@@ -302,6 +304,7 @@ struct ErrorScopeState {
     reject_cancel_b: bool,
     reject_archive: bool,
     reject_unarchive: bool,
+    emit_inventory_archive_deltas: bool,
     gate_cancel_a: bool,
     gate_ok_a: bool,
     fail_create: bool,
@@ -317,6 +320,7 @@ impl ErrorScopeEndpoint {
             identity: identity.into(),
             inner: Arc::new(Mutex::new(ErrorScopeState {
                 rpcs: Vec::new(),
+                journal_opens: Vec::new(),
                 journal_txs: BTreeMap::new(),
                 journal_entries_a: vec![
                     json!({"event": {"type": "user/message", "seq": 0, "time": 1, "data": {"text": "init"}}}),
@@ -330,6 +334,7 @@ impl ErrorScopeEndpoint {
                 reject_cancel_b: false,
                 reject_archive: false,
                 reject_unarchive: false,
+                emit_inventory_archive_deltas: false,
                 gate_cancel_a: false,
                 gate_ok_a: false,
                 fail_create: false,
@@ -443,6 +448,7 @@ impl SessionEndpoint for ErrorScopeSessionEndpoint {
                 let (tx, rx) = mpsc::unbounded_channel();
                 let entries = {
                     let mut guard = self.source.inner.lock().unwrap();
+                    guard.journal_opens.push(sid.clone());
                     guard.journal_txs.insert(sid.clone(), tx);
                     if sid == "a" {
                         guard.journal_entries_a.clone()
@@ -543,7 +549,16 @@ impl SessionEndpoint for ErrorScopeSessionEndpoint {
                     items.retain(|item| item["sessionId"] != sid);
                 }
                 if !guard.archived_ids.iter().any(|id| id == &sid) {
-                    guard.archived_ids.push(sid);
+                    guard.archived_ids.push(sid.clone());
+                }
+                if guard.emit_inventory_archive_deltas
+                    && let Some(tx) = guard.inventory_tx.clone()
+                {
+                    let _ = tx.send(Ok(json!({
+                        "type": "remove",
+                        "generation": "g",
+                        "sessionId": sid
+                    })));
                 }
                 Ok(json!({ "archivedSessionIds": guard.archived_ids.clone() }))
             }
@@ -554,16 +569,26 @@ impl SessionEndpoint for ErrorScopeSessionEndpoint {
                     return Err(Error::Remote("session-not-found".into()));
                 }
                 guard.archived_ids.retain(|id| id != &sid);
+                let restored_item = json!({
+                    "sessionId": sid,
+                    "running": false,
+                    "blank": false,
+                    "updatedAt": 25,
+                    "projections": {"asOfSeq": 10, "values": {"title": "Acceptance B"}}
+                });
                 if let Some(items) = guard.custom_items.as_mut()
                     && !items.iter().any(|item| item["sessionId"] == sid)
                 {
-                    items.push(json!({
-                        "sessionId": sid,
-                        "running": false,
-                        "blank": false,
-                        "updatedAt": 25,
-                        "projections": {"asOfSeq": 10, "values": {"title": "Acceptance B"}}
-                    }));
+                    items.push(restored_item.clone());
+                }
+                if guard.emit_inventory_archive_deltas
+                    && let Some(tx) = guard.inventory_tx.clone()
+                {
+                    let _ = tx.send(Ok(json!({
+                        "type": "upsert",
+                        "generation": "g",
+                        "session": restored_item
+                    })));
                 }
                 Ok(json!({ "sessionId": sid }))
             }
@@ -2945,4 +2970,413 @@ fn dual_endpoint_same_session_id_context_menu_routes_strictly_by_endpoint_and_ke
     rt.block_on(alpha_runtime.stop()).unwrap();
     rt.block_on(beta_runtime.stop()).unwrap();
     let _ = std::fs::remove_dir_all(temp_dir);
+}
+
+#[test]
+fn archived_row_primary_click_keeps_active_session_avoids_journal_open_and_offers_restore() {
+    let endpoint = ErrorScopeEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "a", "running": false, "blank": false, "updatedAt": 30, "projections": {"asOfSeq": 1, "values": {"title": "Acceptance A"}}}),
+            json!({"sessionId": "b", "running": false, "blank": false, "updatedAt": 20, "status": "archived", "projections": {"asOfSeq": 2, "values": {"title": "Archived B"}}}),
+        ]);
+        guard.archived_ids = vec!["b".to_owned()];
+        guard.journal_entries_a = vec![json!({
+            "event": {"type": "user/message", "seq": 0, "time": 1, "data": {"text": "active-a-body"}}
+        })];
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let runtime = rt.block_on(async {
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "error-scope",
+            Arc::new(endpoint.clone()),
+        ));
+        runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
+        runtime
+    });
+    let controller =
+        rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
+    let workbench = SharedAgentWorkbench::new();
+    let wake: Arc<dyn UiWakeNotifier> = workbench.wake_hub();
+    let binding = {
+        let _guard = rt.enter();
+        RunWorkbenchBinding::new(
+            "error-scope",
+            Arc::clone(&runtime),
+            controller,
+            rt.handle().clone(),
+            Arc::clone(&wake),
+        )
+    };
+    let sidebar_binding = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(rt.handle().clone(), Arc::clone(&wake), None)
+    };
+    workbench.attach_run_binding(Arc::clone(&binding));
+    workbench.attach_sidebar_binding(Arc::clone(&sidebar_binding));
+    binding.open_initial_session("a").unwrap();
+    rt.block_on(wait_store(&runtime, |s| {
+        s.sessions.get("a").is_some_and(|sess| sess.journal_ready) && s.sessions.contains_key("b")
+    }));
+    workbench.set_active_session(SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "a".to_owned(),
+    });
+    sidebar_binding.set_show_archived(true);
+
+    let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
+    host.set_window_active(true);
+    host.set_action_events(true);
+    SidebarSurface::bind_context_menu(&mut host);
+    let mut surface = SidebarSurface::new();
+    let mut text = TestTextBackend::new();
+    let rect = Rect::new(0.0, 0.0, 320.0, 720.0);
+    let sync_ui =
+        |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
+            let vm = SidebarViewModel {
+                projection: sidebar_binding.projection(),
+                selected_session: workbench.active_session(),
+                show_endpoint_badges: false,
+            };
+            surface.sync(host, &vm, ResponsiveWidthMode::Expanded);
+            host.render(
+                &mut Scene::new(),
+                text,
+                rect,
+                rect,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+        };
+    sync_ui(&mut host, &mut surface, &mut text);
+    let _ = host.drain_action_records();
+
+    let (archived_list_id, row_frame, _) =
+        find_row_list_and_frame(&host, &surface, "Archived B (Archived)");
+    let click_pt = Point::new(
+        row_frame.origin.x + row_frame.size.width * 0.5,
+        row_frame.origin.y + row_frame.size.height * 0.5,
+    );
+    for phase in [PointerPhase::Down, PointerPhase::Up] {
+        let _ = host.event_with_text(
+            &ContentEvent::Pointer(PointerEvent {
+                position: click_pt,
+                phase,
+                button: Some(PointerButton::Primary),
+                modifiers: PointerModifiers::default(),
+                click_count: 1,
+            }),
+            &mut text,
+        );
+    }
+    let records = host.drain_action_records();
+    let active_addr = workbench.active_session();
+    let intents = surface.handle_actions(&mut host, active_addr.as_ref(), &records);
+    assert!(
+        !intents
+            .iter()
+            .any(|i| matches!(i, SidebarIntent::SelectSession(_))),
+        "left-clicking archived row must not emit SelectSession: {intents:?}"
+    );
+    assert_eq!(
+        workbench.active_session().map(|a| a.session_id).as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        binding.current_scope().map(|s| s.session_id).as_deref(),
+        Some("a")
+    );
+    assert!(
+        host.get(archived_list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .is_some_and(|l| l.selected_key().is_none()),
+        "Archived list must remain unselected after primary click"
+    );
+    assert!(
+        format!("{:?}", binding.run_snapshot().transcript.items).contains("active-a-body"),
+        "active session A transcript must stay visible"
+    );
+    assert!(
+        endpoint
+            .inner
+            .lock()
+            .unwrap()
+            .journal_opens
+            .iter()
+            .all(|sid| sid != "b"),
+        "primary click on archived row must not open session-journal for B"
+    );
+    assert!(host.get(SIDEBAR_ARCHIVED_RESTORE_BTN_ID).is_some());
+    let notice_text = host
+        .get(SIDEBAR_ARCHIVED_NOTICE_LABEL_ID)
+        .and_then(|c| c.component::<TextContent>())
+        .map(|t| t.text().to_owned());
+    assert_eq!(
+        notice_text.as_deref(),
+        Some("Archived: Archived B (Archived)")
+    );
+
+    // Direct workbench.select_session(archived_b) also guards against selecting archived rows.
+    workbench.select_session(SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "b".to_owned(),
+    });
+    assert_eq!(
+        workbench.active_session().map(|a| a.session_id).as_deref(),
+        Some("a")
+    );
+    assert!(
+        endpoint
+            .inner
+            .lock()
+            .unwrap()
+            .journal_opens
+            .iter()
+            .all(|sid| sid != "b")
+    );
+
+    // Clicking Restore in the inline notice sends single session.unarchive for B.
+    let rpc_start = endpoint.inner.lock().unwrap().rpcs.len();
+    assert!(
+        host.accessibility_action(
+            SIDEBAR_ARCHIVED_RESTORE_BTN_ID,
+            None,
+            AccessibilityAction::Press
+        )
+        .activated
+    );
+    let restore_records = host.drain_action_records();
+    let active_addr = workbench.active_session();
+    let restore_intents = surface.handle_actions(&mut host, active_addr.as_ref(), &restore_records);
+    assert_eq!(
+        restore_intents,
+        vec![SidebarIntent::UnarchiveSession(SessionAddress {
+            endpoint_id: "error-scope".to_owned(),
+            session_id: "b".to_owned(),
+        })]
+    );
+    sidebar_binding.unarchive_session(&SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "b".to_owned(),
+    });
+    for _ in 0..80 {
+        if endpoint.inner.lock().unwrap().rpcs[rpc_start..]
+            .iter()
+            .any(|(m, p)| m == "session.unarchive" && p["sessionId"] == "b")
+            && !binding.has_pending_archive_op("b")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        endpoint.inner.lock().unwrap().rpcs[rpc_start..]
+            .iter()
+            .filter(|(m, p)| m == "session.unarchive" && p["sessionId"] == "b")
+            .count(),
+        1
+    );
+    sync_ui(&mut host, &mut surface, &mut text);
+    assert!(host.get(SIDEBAR_ARCHIVED_RESTORE_BTN_ID).is_none());
+
+    rt.block_on(runtime.stop()).unwrap();
+}
+
+#[test]
+fn duplicate_untitled_archived_rows_render_disambiguated_tails_and_restore_targeted_row() {
+    let endpoint = ErrorScopeEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.emit_inventory_archive_deltas = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "b", "running": false, "blank": false, "updatedAt": 50, "projections": {"asOfSeq": 1, "values": {"title": "Active B"}}}),
+            json!({"sessionId": "untitled-111111", "running": false, "blank": true, "updatedAt": 30}),
+            json!({"sessionId": "untitled-222222", "running": false, "blank": true, "updatedAt": 20}),
+        ]);
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let runtime = rt.block_on(async {
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "error-scope",
+            Arc::new(endpoint.clone()),
+        ));
+        runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
+        runtime
+    });
+    let controller =
+        rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
+    let workbench = SharedAgentWorkbench::new();
+    let wake: Arc<dyn UiWakeNotifier> = workbench.wake_hub();
+    let binding = {
+        let _guard = rt.enter();
+        RunWorkbenchBinding::new(
+            "error-scope",
+            Arc::clone(&runtime),
+            controller,
+            rt.handle().clone(),
+            Arc::clone(&wake),
+        )
+    };
+    let sidebar_binding = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(rt.handle().clone(), Arc::clone(&wake), None)
+    };
+    workbench.attach_run_binding(Arc::clone(&binding));
+    workbench.attach_sidebar_binding(Arc::clone(&sidebar_binding));
+    binding.open_initial_session("b").unwrap();
+    rt.block_on(wait_store(&runtime, |s| {
+        s.sessions.get("b").is_some_and(|sess| sess.journal_ready)
+            && s.sessions.contains_key("untitled-111111")
+            && s.sessions.contains_key("untitled-222222")
+    }));
+    workbench.set_active_session(SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "b".to_owned(),
+    });
+    sidebar_binding.set_show_archived(true);
+
+    let addr_1 = SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "untitled-111111".to_owned(),
+    };
+    let addr_2 = SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "untitled-222222".to_owned(),
+    };
+    sidebar_binding.archive_session(&addr_1);
+    sidebar_binding.archive_session(&addr_2);
+    for _ in 0..80 {
+        let proj = sidebar_binding.projection();
+        let archived_count = proj.archived.as_ref().map_or(0, |g| g.items.len());
+        if archived_count == 2
+            && !binding.has_pending_archive_op("untitled-111111")
+            && !binding.has_pending_archive_op("untitled-222222")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
+    host.set_window_active(true);
+    host.set_action_events(true);
+    SidebarSurface::bind_context_menu(&mut host);
+    let mut surface = SidebarSurface::new();
+    let mut text = TestTextBackend::new();
+    let rect = Rect::new(0.0, 0.0, 320.0, 720.0);
+    let sync_ui =
+        |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
+            let vm = SidebarViewModel {
+                projection: sidebar_binding.projection(),
+                selected_session: workbench.active_session(),
+                show_endpoint_badges: false,
+            };
+            surface.sync(host, &vm, ResponsiveWidthMode::Expanded);
+            host.render(
+                &mut Scene::new(),
+                text,
+                rect,
+                rect,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+        };
+    sync_ui(&mut host, &mut surface, &mut text);
+    let _ = host.drain_action_records();
+
+    let names = visible_sidebar_names(&host, &surface);
+    assert!(
+        names
+            .iter()
+            .any(|n| n == "New conversation \u{00b7} 111111 (Archived)"),
+        "expected disambiguated tail 111111 in {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n == "New conversation \u{00b7} 222222 (Archived)"),
+        "expected disambiguated tail 222222 in {names:?}"
+    );
+
+    // Trigger row context menu "Unarchive" on untitled-111111 only.
+    let point = row_center_in_groups(
+        &host,
+        &surface,
+        "New conversation \u{00b7} 111111 (Archived)",
+    );
+    let resp = host
+        .event_with_text(
+            &ContentEvent::Pointer(PointerEvent {
+                position: point,
+                phase: PointerPhase::Down,
+                button: Some(PointerButton::Secondary),
+                modifiers: PointerModifiers::default(),
+                click_count: 1,
+            }),
+            &mut text,
+        )
+        .unwrap();
+    assert!(resp.consumed);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        rect,
+        rect,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let menu_id = surface
+        .open_context_menu_id(&host)
+        .expect("row menu opened");
+    assert_eq!(Some(menu_id), surface.row_context_menu_id(&addr_1));
+    let part_id = host
+        .get(menu_id)
+        .and_then(|c| c.component::<MenuContent>())
+        .unwrap()
+        .semantic_parts()
+        .into_iter()
+        .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Unarchive")
+        .expect("Unarchive menu item")
+        .index;
+    assert!(
+        host.accessibility_action(menu_id, Some(part_id), AccessibilityAction::Press)
+            .activated
+    );
+    let rpc_start = endpoint.inner.lock().unwrap().rpcs.len();
+    let records = host.drain_action_records();
+    let active_addr = workbench.active_session();
+    let intents = surface.handle_actions(&mut host, active_addr.as_ref(), &records);
+    assert_eq!(
+        intents,
+        vec![SidebarIntent::UnarchiveSession(addr_1.clone())]
+    );
+    sidebar_binding.unarchive_session(&addr_1);
+    for _ in 0..80 {
+        if endpoint.inner.lock().unwrap().rpcs[rpc_start..]
+            .iter()
+            .any(|(m, p)| m == "session.unarchive" && p["sessionId"] == "untitled-111111")
+            && !binding.has_pending_archive_op("untitled-111111")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let unarchive_rpcs: Vec<_> = endpoint.inner.lock().unwrap().rpcs[rpc_start..]
+        .iter()
+        .filter(|(m, _)| m == "session.unarchive")
+        .cloned()
+        .collect();
+    assert_eq!(
+        unarchive_rpcs,
+        vec![(
+            "session.unarchive".to_owned(),
+            json!({"sessionId": "untitled-111111"})
+        )]
+    );
+    assert!(binding.is_harness_archived("untitled-222222"));
+
+    rt.block_on(runtime.stop()).unwrap();
 }

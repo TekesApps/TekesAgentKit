@@ -96,6 +96,9 @@ struct EndpointState {
     archived_ids: Vec<String>,
     archived_titles: BTreeMap<String, String>,
     supports_thread_search: bool,
+    thread_search_max_limit: usize,
+    thread_search_stale_once: bool,
+    thread_search_page2_gate: Option<Arc<RenameGate>>,
     use_workspace_stream: bool,
     rename_seq: i64,
     reject_rename: bool,
@@ -147,6 +150,9 @@ impl BlockerTestEndpoint {
                 archived_ids: Vec::new(),
                 archived_titles: BTreeMap::new(),
                 supports_thread_search: false,
+                thread_search_max_limit: 50,
+                thread_search_stale_once: false,
+                thread_search_page2_gate: None,
                 use_workspace_stream: false,
                 rename_seq: 10,
                 reject_rename: false,
@@ -675,29 +681,73 @@ impl SessionEndpoint for TestSessionEndpoint {
                 Ok(json!({ "sessionId": sid }))
             }
             "thread.search" => {
-                let guard = self.source.inner.lock().unwrap();
-                if !guard.supports_thread_search {
-                    return Err(unsupported("thread.search"));
-                }
-                let query = payload["query"].as_str().unwrap_or("").trim();
+                let query = payload["query"].as_str().unwrap_or("").trim().to_owned();
                 if query.is_empty() {
                     return Err(Error::Remote("invalid-query".into()));
                 }
-                let visibility = payload["visibility"].as_str().unwrap_or("active");
-                let session_filter = payload.get("sessionId").and_then(Value::as_str);
+                let visibility = payload["visibility"]
+                    .as_str()
+                    .unwrap_or("active")
+                    .to_owned();
+                let session_filter = payload
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let after = payload
+                    .get("after")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<usize>().ok());
+                let page2_gate = if after.is_some() {
+                    let guard = self.source.inner.lock().unwrap();
+                    if !guard.supports_thread_search {
+                        return Err(unsupported("thread.search"));
+                    }
+                    guard.thread_search_page2_gate.clone()
+                } else {
+                    None
+                };
+                if let Some(gate) = page2_gate {
+                    gate.commit_done.notify_one();
+                    if gate.hold_receipt {
+                        gate.receipt_release.notified().await;
+                    }
+                    gate.receipt_returned.notify_one();
+                }
+
+                let mut guard = self.source.inner.lock().unwrap();
+                if !guard.supports_thread_search {
+                    return Err(unsupported("thread.search"));
+                }
+                if after.is_some() && guard.thread_search_stale_once {
+                    guard.thread_search_stale_once = false;
+                    return Err(Error::Remote(
+                        "search cursor catalog snapshot is stale".into(),
+                    ));
+                }
                 let query_lower = query.to_lowercase();
-                let mut results = Vec::new();
-                if matches!(visibility, "archived" | "all") {
+                let requested_limit = payload
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50)
+                    .clamp(1, 50) as usize;
+                let page_limit = requested_limit.min(guard.thread_search_max_limit.max(1));
+                let mut scoped_archived_count = 0usize;
+                let mut all_results = Vec::new();
+                if matches!(visibility.as_str(), "archived" | "all") {
                     for sid in &guard.archived_ids {
-                        if session_filter.is_some_and(|filter| filter != sid) {
+                        if session_filter
+                            .as_deref()
+                            .is_some_and(|filter| filter != sid)
+                        {
                             continue;
                         }
+                        scoped_archived_count += 1;
                         let Some(title) = guard.archived_titles.get(sid) else {
                             continue;
                         };
                         if title.to_lowercase().contains(&query_lower) {
-                            let exact = title.eq_ignore_ascii_case(query);
-                            results.push(json!({
+                            let exact = title.eq_ignore_ascii_case(&query);
+                            all_results.push(json!({
                                 "session_id": sid,
                                 "title": title,
                                 "updated_at": "2026-12-01T01:00:00.000Z",
@@ -709,12 +759,26 @@ impl SessionEndpoint for TestSessionEndpoint {
                         }
                     }
                 }
-                Ok(json!({
+                let start = after.unwrap_or(0).min(all_results.len());
+                let end = (start + page_limit).min(all_results.len());
+                let reached_end = end >= all_results.len();
+                let page_results = all_results[start..end].to_vec();
+                let catalog_digest = if scoped_archived_count == 0 {
+                    "sha256-4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+                        .to_owned()
+                } else {
+                    format!("sha256-nonempty-{scoped_archived_count}")
+                };
+                let mut response = json!({
                     "format": 1,
-                    "catalogDigest": "sha256-0000000000000000000000000000000000000000000000000000000000000000",
-                    "reachedEnd": true,
-                    "results": results
-                }))
+                    "catalogDigest": catalog_digest,
+                    "reachedEnd": reached_end,
+                    "results": page_results
+                });
+                if !reached_end {
+                    response["nextCursor"] = Value::String(end.to_string());
+                }
+                Ok(response)
             }
             "session.selectModel" | "approvals.select" => Ok(json!({ "ok": true })),
             "session.prompt" => Ok(json!({ "accepted": true })),
@@ -4417,6 +4481,7 @@ fn pending_rename_matches_across_grouped_and_flat_sidebar_views_with_nested_auth
     }
     let reject_gate = RenameGate::held(Err("title-invalid".to_owned()));
     let stale_gate = RenameGate::held(Ok(()));
+    let newer_valid_gate = RenameGate::pass_through();
     {
         let mut guard = endpoint.inner.lock().unwrap();
         guard.rename_gates.insert(
@@ -4426,35 +4491,29 @@ fn pending_rename_matches_across_grouped_and_flat_sidebar_views_with_nested_auth
         guard
             .rename_gates
             .insert("Stale pending title".to_owned(), Arc::clone(&stale_gate));
+        guard.rename_gates.insert(
+            "Final nested title".to_owned(),
+            Arc::clone(&newer_valid_gate),
+        );
     }
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let runtime = rt.block_on(async {
-        let runtime = Arc::new(SessionRuntime::spawn(
-            "blocker-test",
-            Arc::new(endpoint.clone()),
-        ));
-        runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
-        runtime
-    });
-    let controller =
-        rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
-    let wake: Arc<dyn UiWakeNotifier> = Arc::new(NoopWakeNotifier);
-    let binding = {
-        let _guard = rt.enter();
-        RunWorkbenchBinding::new(
-            "blocker-test",
-            Arc::clone(&runtime),
-            controller,
-            rt.handle().clone(),
-            Arc::clone(&wake),
-        )
-    };
+    let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+    let with_timeout =
+        |label: &str, fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>| {
+            rt.block_on(async move {
+                tokio::time::timeout(Duration::from_secs(5), fut)
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+            });
+        };
     let sidebar = {
         let _guard = rt.enter();
-        SidebarWorkbenchBinding::new(rt.handle().clone(), wake, None)
+        SidebarWorkbenchBinding::new(rt.handle().clone(), Arc::new(NoopWakeNotifier), None)
     };
     sidebar.register_run_binding(Arc::clone(&binding));
+
+    let watcher_task_id = rt.block_on(wake.wait_first_task_id_async("binding watcher wake"));
+    let mut known_wake_tasks = vec![watcher_task_id];
 
     let grouped_title = |group_by: SidebarGroupBy| -> Option<String> {
         sidebar.set_group_by(group_by);
@@ -4485,8 +4544,9 @@ fn pending_rename_matches_across_grouped_and_flat_sidebar_views_with_nested_auth
     );
 
     // 1. In-flight rename held behind barrier appears immediately in flat AND grouped views.
+    let c1 = Box::pin(reject_gate.commit_done.notified());
     binding.rename_session("a", "Rejected pending title".to_owned());
-    rt.block_on(reject_gate.commit_done.notified());
+    with_timeout("reject gate entry", c1);
     assert_eq!(flat_row_title().as_deref(), Some("Rejected pending title"));
     assert_eq!(
         grouped_title(SidebarGroupBy::Folder).as_deref(),
@@ -4498,30 +4558,51 @@ fn pending_rename_matches_across_grouped_and_flat_sidebar_views_with_nested_auth
     );
 
     // 2. Rejection reverts both flat and grouped views to authoritative nested title.
+    let r1 = Box::pin(reject_gate.receipt_returned.notified());
     reject_gate.receipt_release.notify_one();
-    wait_until("rejected rename reverts in flat & grouped", || {
-        binding.session_error("a").is_some()
-            && flat_row_title().as_deref() == Some("Baseline nested title")
-            && grouped_title(SidebarGroupBy::Folder).as_deref() == Some("Baseline nested title")
-            && grouped_title(SidebarGroupBy::None).as_deref() == Some("Baseline nested title")
-    });
+    with_timeout("reject gate receipt return", r1);
+    rt.block_on(
+        wake.wait_for_new_task_wake_async("rejected rename completion", &mut known_wake_tasks),
+    );
+    rt.block_on(
+        wake.wait_condition_async("rejected rename reverts in flat & grouped", || {
+            binding.session_error("a").is_some()
+                && flat_row_title().as_deref() == Some("Baseline nested title")
+                && grouped_title(SidebarGroupBy::Folder).as_deref() == Some("Baseline nested title")
+                && grouped_title(SidebarGroupBy::None).as_deref() == Some("Baseline nested title")
+        }),
+    );
 
     // 3. Held older rename vs newer confirmed rename: both views show newer title and ignore late stale receipt.
+    let c2 = Box::pin(stale_gate.commit_done.notified());
     binding.rename_session("a", "Stale pending title".to_owned());
-    rt.block_on(stale_gate.commit_done.notified());
+    with_timeout("stale rename commit", c2);
     assert_eq!(
         grouped_title(SidebarGroupBy::Folder).as_deref(),
         Some("Stale pending title")
     );
+
+    let r2_new = Box::pin(newer_valid_gate.receipt_returned.notified());
     binding.rename_session("a", "Final nested title".to_owned());
-    wait_until("newer rename commits in flat & grouped", || {
-        flat_row_title().as_deref() == Some("Final nested title")
-            && grouped_title(SidebarGroupBy::Folder).as_deref() == Some("Final nested title")
-            && grouped_title(SidebarGroupBy::None).as_deref() == Some("Final nested title")
-    });
+    with_timeout("newer valid rename receipt return", r2_new);
+    rt.block_on(
+        wake.wait_for_new_task_wake_async("newer rename completion", &mut known_wake_tasks),
+    );
+    rt.block_on(
+        wake.wait_condition_async("newer rename settles in flat & grouped", || {
+            flat_row_title().as_deref() == Some("Final nested title")
+                && grouped_title(SidebarGroupBy::Folder).as_deref() == Some("Final nested title")
+                && grouped_title(SidebarGroupBy::None).as_deref() == Some("Final nested title")
+                && binding.session_error("a").is_none()
+        }),
+    );
     let commits_before_stale = endpoint.inner.lock().unwrap().rename_commits.len();
+    let r2_stale = Box::pin(stale_gate.receipt_returned.notified());
     stale_gate.receipt_release.notify_one();
-    rt.block_on(stale_gate.receipt_returned.notified());
+    with_timeout("stale Ok receipt return", r2_stale);
+    rt.block_on(
+        wake.wait_for_new_task_wake_async("stale Ok rename completion", &mut known_wake_tasks),
+    );
     assert_eq!(flat_row_title().as_deref(), Some("Final nested title"));
     assert_eq!(
         grouped_title(SidebarGroupBy::Folder).as_deref(),
@@ -4531,6 +4612,7 @@ fn pending_rename_matches_across_grouped_and_flat_sidebar_views_with_nested_auth
         grouped_title(SidebarGroupBy::None).as_deref(),
         Some("Final nested title")
     );
+    assert_eq!(binding.session_error("a"), None);
     assert!(endpoint.inner.lock().unwrap().rename_commits.len() >= commits_before_stale);
     let _ = SidebarPreferences::default();
     rt.block_on(runtime.stop()).unwrap();
@@ -4887,5 +4969,417 @@ fn dual_endpoint_same_session_id_archive_and_unarchive_are_isolated_by_full_addr
 
     rt.block_on(rt_a.stop()).unwrap();
     rt.block_on(rt_b.stop()).unwrap();
+    std::fs::remove_dir_all(&temp_dir).unwrap();
+}
+
+#[test]
+fn archived_search_paginates_all_55_cursor_pages_handles_stale_cursor_and_fences_query_switch() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("agentkit-paging-search-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let prefs_path = temp_dir.join("thread-preferences.json");
+
+    let endpoint = BlockerTestEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.supports_thread_search = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "active-b", "running": false, "blank": false, "updatedAt": 100, "projections": {"asOfSeq": 1, "values": {"title": "Active Workspace"}}}),
+        ]);
+        for i in 1..=55 {
+            let sid = format!("arch-{i:02}");
+            guard.archived_ids.push(sid.clone());
+            guard
+                .archived_titles
+                .insert(sid, format!("PageProbe Session {i:02}"));
+        }
+        guard.archived_ids.push("other-01".to_owned());
+        guard
+            .archived_titles
+            .insert("other-01".to_owned(), "SeparateQuery Entry".to_owned());
+        guard.thread_search_stale_once = true;
+    }
+
+    let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+    let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "paging-scope").unwrap());
+    let sidebar = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(
+            rt.handle().clone(),
+            Arc::new(NoopWakeNotifier),
+            Some(Arc::clone(&prefs)),
+        )
+    };
+    sidebar.register_run_binding(Arc::clone(&binding));
+    binding.open_initial_session("active-b").unwrap();
+
+    sidebar.set_show_archived(true);
+    sidebar.set_search_query("PageProbe".to_owned());
+    rt.block_on(wake.wait_condition_async(
+        "all 55 paginated archived hits + stale cursor retry",
+        || {
+            let proj = sidebar.projection();
+            let archived_count = proj.archived.as_ref().map_or(0, |g| {
+                g.items
+                    .iter()
+                    .filter(|item| item.address.session_id.starts_with("arch-"))
+                    .count()
+            });
+            let hints_count = prefs
+                .harness_archived_hints("blocker-test")
+                .into_iter()
+                .filter(|h| h.session_id.starts_with("arch-"))
+                .count();
+            archived_count == 55 && hints_count == 55
+        },
+    ));
+
+    let search_rpcs: Vec<Value> = endpoint
+        .rpcs()
+        .into_iter()
+        .filter_map(|(m, p)| (m == "thread.search").then_some(p))
+        .collect();
+    assert!(
+        search_rpcs
+            .iter()
+            .any(|p| p.get("after").and_then(Value::as_str) == Some("50")),
+        "expected cursor follow-up page RPC: {search_rpcs:?}"
+    );
+
+    // Query switch during in-flight page 2 must fence and discard stale page 1 & page 2 results.
+    let temp_dir_2 =
+        std::env::temp_dir().join(format!("agentkit-paging-fence-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir_2).unwrap();
+    let prefs_path_2 = temp_dir_2.join("thread-preferences.json");
+    let endpoint_2 = BlockerTestEndpoint::new();
+    let page2_gate = RenameGate::held(Ok(()));
+    {
+        let mut guard = endpoint_2.inner.lock().unwrap();
+        guard.supports_thread_search = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "active-b", "running": false, "blank": false, "updatedAt": 100, "projections": {"asOfSeq": 1, "values": {"title": "Active Workspace"}}}),
+        ]);
+        for i in 1..=55 {
+            let sid = format!("arch-{i:02}");
+            guard.archived_ids.push(sid.clone());
+            guard
+                .archived_titles
+                .insert(sid, format!("PageProbe Session {i:02}"));
+        }
+        guard.archived_ids.push("other-01".to_owned());
+        guard
+            .archived_titles
+            .insert("other-01".to_owned(), "SeparateQuery Entry".to_owned());
+        guard.thread_search_page2_gate = Some(Arc::clone(&page2_gate));
+    }
+    let (rt_2, runtime_2, binding_2, wake_2) = setup_binding_with_wake(&endpoint_2);
+    let prefs_2 = Arc::new(ThreadPreferences::open(&prefs_path_2, "fence-scope").unwrap());
+    let sidebar_2 = {
+        let _guard = rt_2.enter();
+        SidebarWorkbenchBinding::new(
+            rt_2.handle().clone(),
+            Arc::new(NoopWakeNotifier),
+            Some(Arc::clone(&prefs_2)),
+        )
+    };
+    sidebar_2.register_run_binding(Arc::clone(&binding_2));
+    binding_2.open_initial_session("active-b").unwrap();
+
+    sidebar_2.set_show_archived(true);
+    let c_p2 = Box::pin(page2_gate.commit_done.notified());
+    sidebar_2.set_search_query("PageProbe".to_owned());
+    rt_2.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(5), c_p2)
+            .await
+            .expect("timed out waiting for PageProbe page 2 barrier");
+    });
+
+    // Switch query to SeparateQuery while PageProbe page 2 is still blocked.
+    sidebar_2.set_search_query("SeparateQuery".to_owned());
+    rt_2.block_on(
+        wake_2.wait_condition_async("SeparateQuery settles independently", || {
+            let proj = sidebar_2.projection();
+            proj.archived
+                .as_ref()
+                .is_some_and(|g| g.items.iter().any(|i| i.address.session_id == "other-01"))
+        }),
+    );
+
+    // Release delayed PageProbe page 2 and ensure NONE of its 55 stale items leak into records or hints.
+    let r_p2 = Box::pin(page2_gate.receipt_returned.notified());
+    page2_gate.receipt_release.notify_one();
+    rt_2.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(5), r_p2)
+            .await
+            .expect("timed out releasing PageProbe page 2");
+    });
+    // Trigger a distinct new search so the stale task has completed its epoch/gen check and settled.
+    sidebar_2.set_search_query("SeparateQuery Entry".to_owned());
+    rt_2.block_on(wake_2.wait_condition_async(
+        "no stale PageProbe items after release and follow-up search",
+        || {
+            let followup_ran = endpoint_2
+                .rpcs()
+                .iter()
+                .any(|(m, p)| m == "thread.search" && p["query"] == "SeparateQuery Entry");
+            let hints = prefs_2.harness_archived_hints("blocker-test");
+            followup_ran
+                && hints.iter().any(|h| h.session_id == "other-01")
+                && hints.iter().all(|h| !h.session_id.starts_with("arch-"))
+        },
+    ));
+    assert!(
+        prefs_2
+            .harness_archived_hints("blocker-test")
+            .iter()
+            .all(|h| !h.session_id.starts_with("arch-"))
+    );
+
+    rt.block_on(runtime.stop()).unwrap();
+    rt_2.block_on(runtime_2.stop()).unwrap();
+    std::fs::remove_dir_all(&temp_dir).unwrap();
+    std::fs::remove_dir_all(&temp_dir_2).unwrap();
+}
+
+#[test]
+fn untitled_archived_session_survives_cold_reopen_and_external_restore_prunes_it() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("agentkit-untitled-reopen-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let prefs_path = temp_dir.join("thread-preferences.json");
+
+    let endpoint = BlockerTestEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.supports_thread_search = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "empty-a", "running": false, "blank": true, "updatedAt": 10}),
+            json!({"sessionId": "active-b", "running": false, "blank": false, "updatedAt": 20, "projections": {"asOfSeq": 1, "values": {"title": "Active B"}}}),
+        ]);
+    }
+    let addr_empty = SessionAddress {
+        endpoint_id: "blocker-test".to_owned(),
+        session_id: "empty-a".to_owned(),
+    };
+
+    // Lifetime 1: archive untitled empty-a while staying on active-b -> persisted hint has title: None.
+    {
+        let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "scope").unwrap());
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(
+                rt.handle().clone(),
+                Arc::new(NoopWakeNotifier),
+                Some(Arc::clone(&prefs)),
+            )
+        };
+        sidebar.register_run_binding(Arc::clone(&binding));
+        binding.open_initial_session("active-b").unwrap();
+        sidebar.set_show_archived(true);
+        sidebar.archive_session(&addr_empty);
+
+        rt.block_on(
+            wake.wait_condition_async("untitled empty-a archived & hint saved", || {
+                let hints = prefs.harness_archived_hints("blocker-test");
+                let proj = sidebar.projection();
+                hints
+                    .iter()
+                    .any(|h| h.session_id == "empty-a" && h.title.is_none())
+                    && proj.archived.as_ref().is_some_and(|g| {
+                        g.items
+                            .iter()
+                            .any(|i| i.address == addr_empty && i.title == "New conversation")
+                    })
+            }),
+        );
+        rt.block_on(runtime.stop()).unwrap();
+    }
+
+    // Lifetime 2: cold reopen verifies untitled hint via non-empty catalogDigest & keeps it visible in Archived.
+    {
+        let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "scope").unwrap());
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(
+                rt.handle().clone(),
+                Arc::new(NoopWakeNotifier),
+                Some(Arc::clone(&prefs)),
+            )
+        };
+        sidebar.register_run_binding(Arc::clone(&binding));
+        binding.open_initial_session("active-b").unwrap();
+
+        rt.block_on(wake.wait_condition_async(
+            "untitled empty-a visible after cold reopen",
+            || {
+                let proj = sidebar.projection();
+                proj.archived.as_ref().is_some_and(|g| {
+                    g.items
+                        .iter()
+                        .any(|i| i.address == addr_empty && i.title == "New conversation")
+                })
+            },
+        ));
+        assert!(endpoint.journal_opens().iter().all(|(_, s)| s != "empty-a"));
+        rt.block_on(runtime.stop()).unwrap();
+    }
+
+    // Lifetime 3: another client deleted/restored empty-a (removed from archived_ids -> empty catalogDigest) -> pruned on reopen!
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.archived_ids.retain(|id| id != "empty-a");
+    }
+    {
+        let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "scope").unwrap());
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(
+                rt.handle().clone(),
+                Arc::new(NoopWakeNotifier),
+                Some(Arc::clone(&prefs)),
+            )
+        };
+        sidebar.register_run_binding(Arc::clone(&binding));
+        binding.open_initial_session("active-b").unwrap();
+
+        rt.block_on(wake.wait_condition_async(
+            "authoritatively absent empty-a hint pruned on reopen",
+            || {
+                prefs.harness_archived_hints("blocker-test").is_empty()
+                    && sidebar
+                        .projection()
+                        .archived
+                        .as_ref()
+                        .is_none_or(|g| g.items.is_empty())
+            },
+        ));
+        rt.block_on(runtime.stop()).unwrap();
+    }
+
+    std::fs::remove_dir_all(&temp_dir).unwrap();
+}
+
+#[test]
+fn externally_renamed_and_rearchived_session_preserves_hint_via_catalog_digest_on_reopen() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("agentkit-title-drift-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let prefs_path = temp_dir.join("thread-preferences.json");
+
+    let endpoint = BlockerTestEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.supports_thread_search = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "a", "running": false, "blank": false, "updatedAt": 10, "projections": {"asOfSeq": 1, "values": {"title": "Original Glacier"}}}),
+            json!({"sessionId": "b", "running": false, "blank": false, "updatedAt": 20, "projections": {"asOfSeq": 1, "values": {"title": "Active B"}}}),
+        ]);
+    }
+    let addr_a = SessionAddress {
+        endpoint_id: "blocker-test".to_owned(),
+        session_id: "a".to_owned(),
+    };
+
+    // Lifetime 1: App1 archives A ("Original Glacier").
+    {
+        let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "scope").unwrap());
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(
+                rt.handle().clone(),
+                Arc::new(NoopWakeNotifier),
+                Some(Arc::clone(&prefs)),
+            )
+        };
+        sidebar.register_run_binding(Arc::clone(&binding));
+        binding.open_initial_session("b").unwrap();
+        sidebar.set_show_archived(true);
+        sidebar.archive_session(&addr_a);
+        rt.block_on(wake.wait_condition_async(
+            "Original Glacier archived + hint persisted",
+            || {
+                prefs
+                    .harness_archived_hints("blocker-test")
+                    .iter()
+                    .any(|h| h.session_id == "a" && h.title.as_deref() == Some("Original Glacier"))
+            },
+        ));
+        rt.block_on(runtime.stop()).unwrap();
+    }
+
+    // External client restores A, renames it to "Replacement Juniper", and re-archives A on Kernel.
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        assert!(guard.archived_ids.iter().any(|id| id == "a"));
+        guard
+            .archived_titles
+            .insert("a".to_owned(), "Replacement Juniper".to_owned());
+    }
+
+    // Lifetime 2: App1 reopens. Reconciling "Original Glacier" gets 0 results + non-empty catalogDigest ->
+    // MUST preserve hint & Archived row under same SessionAddress!
+    {
+        let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "scope").unwrap());
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(
+                rt.handle().clone(),
+                Arc::new(NoopWakeNotifier),
+                Some(Arc::clone(&prefs)),
+            )
+        };
+        sidebar.register_run_binding(Arc::clone(&binding));
+        binding.open_initial_session("b").unwrap();
+
+        rt.block_on(wake.wait_condition_async(
+            "drifted archived A preserved in Archived via catalogDigest",
+            || {
+                let search_ran = endpoint
+                    .rpcs()
+                    .iter()
+                    .any(|(m, p)| m == "thread.search" && p["sessionId"] == "a");
+                let proj = sidebar.projection();
+                search_ran
+                    && proj
+                        .archived
+                        .as_ref()
+                        .is_some_and(|g| g.items.iter().any(|i| i.address == addr_a))
+                    && prefs
+                        .harness_archived_hints("blocker-test")
+                        .iter()
+                        .any(|h| h.session_id == "a")
+            },
+        ));
+
+        // Searching by new title refreshes A's title and unarchive restores A cleanly.
+        sidebar.set_search_query("Replacement Juniper".to_owned());
+        rt.block_on(
+            wake.wait_condition_async("search refreshes A to Replacement Juniper", || {
+                sidebar.projection().archived.as_ref().is_some_and(|g| {
+                    g.items
+                        .iter()
+                        .any(|i| i.address == addr_a && i.title == "Replacement Juniper")
+                })
+            }),
+        );
+        sidebar.unarchive_session(&addr_a);
+        rt.block_on(
+            wake.wait_condition_async("drifted A unarchived to active inventory", || {
+                sidebar
+                    .projection()
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.items)
+                    .any(|i| i.address == addr_a && i.title == "Replacement Juniper")
+            }),
+        );
+        rt.block_on(runtime.stop()).unwrap();
+    }
+
     std::fs::remove_dir_all(&temp_dir).unwrap();
 }

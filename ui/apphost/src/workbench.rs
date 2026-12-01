@@ -514,6 +514,9 @@ impl SharedAgentWorkbench {
         let Some(target_run) = self.run_binding_for(&address.endpoint_id) else {
             return;
         };
+        if target_run.is_harness_archived(&address.session_id) {
+            return;
+        }
         {
             let mut inner = self.inner.borrow_mut();
             inner.active_endpoint_id = Some(address.endpoint_id.clone());

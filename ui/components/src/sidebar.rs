@@ -94,6 +94,7 @@ struct OpenListMenu {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ItemMeta {
     title: String,
+    display_title: String,
     archived: bool,
 }
 
@@ -120,6 +121,7 @@ pub struct SidebarSurface {
     search_query: String,
     search_open: bool,
     renaming_session: Option<SessionAddress>,
+    archived_notice_target: Option<(SessionAddress, String)>,
 }
 
 impl Default for SidebarSurface {
@@ -152,6 +154,7 @@ impl SidebarSurface {
             search_query: String::new(),
             search_open: false,
             renaming_session: None,
+            archived_notice_target: None,
         }
     }
 
@@ -308,6 +311,11 @@ impl SidebarSurface {
 
         let list_scroll = ScrollContent::new(ScrollArea::default(), groups_stack).scrollbar(true);
 
+        let archived_notice_slot = Content::new(
+            SIDEBAR_ARCHIVED_NOTICE_ROW_ID,
+            StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
+        );
+
         let rename_slot = Content::new(
             SIDEBAR_RENAME_ROW_ID,
             StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
@@ -337,6 +345,7 @@ impl SidebarSurface {
                 top_bar,
                 search_slot,
                 Content::new(SIDEBAR_LIST_SCROLL_ID, list_scroll),
+                archived_notice_slot,
                 rename_slot,
                 Content::new(SIDEBAR_SETTINGS_BTN_ID, settings_btn),
                 context_menu,
@@ -413,11 +422,65 @@ impl SidebarSurface {
         }
     }
 
-    fn display_title_for(item: &SidebarSessionItem) -> String {
-        if item.archived {
-            format!("{} (Archived)", item.title)
+    fn short_session_disambiguator(session_id: &str) -> String {
+        let chars: Vec<char> = session_id.chars().collect();
+        if chars.len() <= 6 {
+            session_id.to_owned()
         } else {
+            chars[chars.len() - 6..].iter().collect()
+        }
+    }
+
+    fn build_group_display_titles(items: &[SidebarSessionItem]) -> Vec<String> {
+        let mut title_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut suffix_counts: BTreeMap<(&str, String), usize> = BTreeMap::new();
+        for item in items {
+            *title_counts.entry(item.title.as_str()).or_insert(0) += 1;
+            *suffix_counts
+                .entry((
+                    item.title.as_str(),
+                    Self::short_session_disambiguator(&item.address.session_id),
+                ))
+                .or_insert(0) += 1;
+        }
+        items
+            .iter()
+            .map(|item| {
+                let tail = Self::short_session_disambiguator(&item.address.session_id);
+                let duplicate_title =
+                    title_counts.get(item.title.as_str()).copied().unwrap_or(0) > 1;
+                let duplicate_tail = suffix_counts
+                    .get(&(item.title.as_str(), tail))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+                Self::display_title_for(item, duplicate_title, duplicate_tail)
+            })
+            .collect()
+    }
+
+    fn display_title_for(
+        item: &SidebarSessionItem,
+        duplicate_title: bool,
+        duplicate_tail: bool,
+    ) -> String {
+        let base = if !duplicate_title {
             item.title.clone()
+        } else {
+            let tail = Self::short_session_disambiguator(&item.address.session_id);
+            if duplicate_tail {
+                format!(
+                    "{} \u{00b7} {}:{}",
+                    item.title, item.address.endpoint_id, tail
+                )
+            } else {
+                format!("{} \u{00b7} {}", item.title, tail)
+            }
+        };
+        if item.archived {
+            format!("{base} (Archived)")
+        } else {
+            base
         }
     }
 
@@ -514,6 +577,49 @@ impl SidebarSurface {
                 slot.set_flexible_child(None);
             }
             replace_stack_children(host, SIDEBAR_RENAME_ROW_ID, Vec::new());
+        }
+    }
+
+    fn set_archived_notice_visible(
+        &self,
+        host: &mut ContentHost,
+        target: Option<&(SessionAddress, String)>,
+    ) {
+        if let Some((_, label)) = target {
+            let mut restore_btn = Button::new("Restore")
+                .with_accessible_name(format!("Restore archived thread {label}"));
+            restore_btn.set_variant(ButtonVariant::Primary);
+            let mut dismiss_btn =
+                Button::new("\u{00d7}").with_accessible_name("Dismiss archived notice");
+            dismiss_btn.set_variant(ButtonVariant::Quiet);
+            if let Some(slot) = host
+                .get_mut(SIDEBAR_ARCHIVED_NOTICE_ROW_ID)
+                .and_then(|c| c.component_mut::<StackContent>())
+            {
+                slot.set_flexible_child(Some(SIDEBAR_ARCHIVED_NOTICE_LABEL_ID));
+            }
+            replace_stack_children(
+                host,
+                SIDEBAR_ARCHIVED_NOTICE_ROW_ID,
+                vec![
+                    Content::new(
+                        SIDEBAR_ARCHIVED_NOTICE_LABEL_ID,
+                        caption_text(format!("Archived: {label}")),
+                    ),
+                    Content::new(SIDEBAR_ARCHIVED_RESTORE_BTN_ID, restore_btn),
+                    Content::new(SIDEBAR_ARCHIVED_DISMISS_BTN_ID, dismiss_btn),
+                ],
+            );
+        } else if host.get(SIDEBAR_ARCHIVED_RESTORE_BTN_ID).is_some()
+            || host.get(SIDEBAR_ARCHIVED_NOTICE_LABEL_ID).is_some()
+        {
+            if let Some(slot) = host
+                .get_mut(SIDEBAR_ARCHIVED_NOTICE_ROW_ID)
+                .and_then(|c| c.component_mut::<StackContent>())
+            {
+                slot.set_flexible_child(None);
+            }
+            replace_stack_children(host, SIDEBAR_ARCHIVED_NOTICE_ROW_ID, Vec::new());
         }
     }
 
@@ -669,12 +775,15 @@ impl SidebarSurface {
 
         self.item_meta.clear();
         self.visible_expanded_items.clear();
+        let mut group_display_titles: Vec<Vec<String>> = Vec::with_capacity(groups.len());
         for group in &groups {
-            for item in &group.items {
+            let titles = Self::build_group_display_titles(&group.items);
+            for (item, display_title) in group.items.iter().zip(titles.iter()) {
                 self.item_meta.insert(
                     item.address.clone(),
                     ItemMeta {
                         title: item.title.clone(),
+                        display_title: display_title.clone(),
                         archived: item.archived,
                     },
                 );
@@ -682,6 +791,7 @@ impl SidebarSurface {
                     self.visible_expanded_items.insert(item.address.clone());
                 }
             }
+            group_display_titles.push(titles);
         }
 
         let group_keys: Vec<SidebarGroupKey> = groups.iter().map(|g| g.key.clone()).collect();
@@ -729,7 +839,9 @@ impl SidebarSurface {
             } else {
                 let mut children = Vec::with_capacity(groups.len());
                 let mut mounted = Vec::with_capacity(groups.len());
-                for (idx, group) in groups.iter().enumerate() {
+                for (idx, (group, titles)) in
+                    groups.iter().zip(group_display_titles.iter()).enumerate()
+                {
                     let base = SIDEBAR_GROUP_DISC_BASE + (idx as u64) * 16;
                     let disc_id = ComponentId(base);
                     let trigger_id = ComponentId(base + 1);
@@ -780,10 +892,10 @@ impl SidebarSurface {
                     let mut item_keys = Vec::with_capacity(group.items.len());
                     let mut list_items = Vec::with_capacity(group.items.len());
                     let mut display_rows = Vec::with_capacity(group.items.len());
-                    for item in &group.items {
+                    for (item, title) in group.items.iter().zip(titles.iter()) {
                         let key = self.key_for(&item.address);
                         let icon_name = Self::icon_for(item);
-                        let title = Self::display_title_for(item);
+                        let title = title.clone();
                         let badge = Self::badge_for(item, view_model);
                         let row_sig = format!(
                             "{}:{icon_name}:{title}:{}",
@@ -858,7 +970,10 @@ impl SidebarSurface {
         } else if !groups.is_empty() {
             // Update headers and per-group keyed lists IN-PLACE so unchanged rows preserve their mounts!
             let mut mounted_groups = std::mem::take(&mut self.mounted_groups);
-            for (idx, (mounted, group)) in mounted_groups.iter_mut().zip(groups.iter()).enumerate()
+            for (idx, (mounted, (group, titles))) in mounted_groups
+                .iter_mut()
+                .zip(groups.iter().zip(group_display_titles.iter()))
+                .enumerate()
             {
                 if mounted.label != group.label
                     && let Some(text) = host
@@ -902,7 +1017,7 @@ impl SidebarSurface {
                 let mut list_items = Vec::with_capacity(group.items.len());
                 let mut display_rows = Vec::with_capacity(group.items.len());
                 let mut updated_row_sigs = Vec::with_capacity(group.items.len());
-                for item in &group.items {
+                for (item, title) in group.items.iter().zip(titles.iter()) {
                     let key = if let Some(existing) = self.id_to_key.get(&item.address) {
                         *existing
                     } else {
@@ -913,7 +1028,7 @@ impl SidebarSurface {
                         key
                     };
                     let icon_name = Self::icon_for(item);
-                    let title = Self::display_title_for(item);
+                    let title = title.clone();
                     let badge = Self::badge_for(item, view_model);
                     let row_sig = format!(
                         "{}:{icon_name}:{title}:{}",
@@ -1031,12 +1146,32 @@ impl SidebarSurface {
             let selected_key = view_model
                 .selected_session
                 .as_ref()
+                .filter(|addr| self.item_meta.get(*addr).is_none_or(|meta| !meta.archived))
                 .and_then(|addr| self.id_to_key.get(addr).copied());
             for mounted in &self.mounted_groups {
-                let target_key = selected_key.filter(|k| mounted.item_keys.contains(k));
+                let target_key = if mounted.key == SidebarGroupKey::Archived {
+                    None
+                } else {
+                    selected_key.filter(|k| mounted.item_keys.contains(k))
+                };
                 let _ = host.set_keyed_list_selection(mounted.list_id, target_key);
             }
             self.last_selected_session = view_model.selected_session.clone();
+        }
+
+        if let Some((addr, prev_label)) = self.archived_notice_target.clone() {
+            let valid_archived = view_model.projection.show_archived
+                && self.item_meta.get(&addr).is_some_and(|meta| meta.archived);
+            if !valid_archived {
+                self.archived_notice_target = None;
+                self.set_archived_notice_visible(host, None);
+            } else if let Some(meta) = self.item_meta.get(&addr)
+                && meta.display_title != prev_label
+            {
+                let next = (addr, meta.display_title.clone());
+                self.archived_notice_target = Some(next.clone());
+                self.set_archived_notice_visible(host, Some(&next));
+            }
         }
 
         if let Some(addr) = self.renaming_session.as_ref()
@@ -1312,8 +1447,29 @@ impl SidebarSurface {
                     ListIntentKind::SelectionChanged | ListIntentKind::Activated
                 )
             {
-                if let Some(addr) = self.key_to_id.get(&list.key) {
-                    out.push(SidebarIntent::SelectSession(addr.clone()));
+                if let Some(addr) = self.key_to_id.get(&list.key).cloned() {
+                    let is_archived_row = self
+                        .mounted_groups
+                        .iter()
+                        .find(|g| g.list_id == record.action.target)
+                        .is_some_and(|g| g.key == SidebarGroupKey::Archived)
+                        || self.item_meta.get(&addr).is_some_and(|meta| meta.archived);
+                    if is_archived_row {
+                        let _ = host.set_keyed_list_selection(record.action.target, None);
+                        let label = self
+                            .item_meta
+                            .get(&addr)
+                            .map(|meta| meta.display_title.clone())
+                            .unwrap_or_else(|| "Archived session".to_owned());
+                        let next = (addr, label);
+                        self.archived_notice_target = Some(next.clone());
+                        self.set_archived_notice_visible(host, Some(&next));
+                        continue;
+                    }
+                    if self.archived_notice_target.take().is_some() {
+                        self.set_archived_notice_visible(host, None);
+                    }
+                    out.push(SidebarIntent::SelectSession(addr));
                 }
                 continue;
             }
@@ -1421,6 +1577,18 @@ impl SidebarSurface {
                                                         == Some(*addr)
                                             })
                                             .cloned()
+                                            .or_else(|| {
+                                                (mounted.key == SidebarGroupKey::Archived)
+                                                    .then(|| {
+                                                        self.last_fallback_menu_targets
+                                                            .get(&mounted.list_id)
+                                                            .filter(|addr| {
+                                                                self.item_meta.contains_key(*addr)
+                                                            })
+                                                            .cloned()
+                                                    })
+                                                    .flatten()
+                                            })
                                     }
                                 })
                         };
@@ -1449,6 +1617,16 @@ impl SidebarSurface {
                         if self.search_open {
                             let _ = host.focus(Some(SIDEBAR_SEARCH_ID), true);
                         }
+                    }
+                    id if id == SIDEBAR_ARCHIVED_RESTORE_BTN_ID => {
+                        if let Some((addr, _)) = self.archived_notice_target.take() {
+                            self.set_archived_notice_visible(host, None);
+                            out.push(SidebarIntent::UnarchiveSession(addr));
+                        }
+                    }
+                    id if id == SIDEBAR_ARCHIVED_DISMISS_BTN_ID => {
+                        self.archived_notice_target = None;
+                        self.set_archived_notice_visible(host, None);
                     }
                     id if id == SIDEBAR_RENAME_BTN_ID => self.submit_rename(host, &mut out),
                     id if id == SIDEBAR_RENAME_CANCEL_BTN_ID => {
