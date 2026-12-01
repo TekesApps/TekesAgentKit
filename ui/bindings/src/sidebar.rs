@@ -158,13 +158,15 @@ impl SidebarWorkbenchBinding {
                             g.revision = g.revision.saturating_add(1);
                             (g.search_query.clone(), g.fallback_preferences.show_archived)
                         };
-                        if became_ready_epoch && !query.trim().is_empty() {
+                        if became_ready_epoch {
                             let show_archived =
                                 prefs_w.as_ref().map_or(fallback_show_archived, |p| {
                                     p.sidebar_preferences().preferences.show_archived
                                 });
-                            if show_archived {
+                            if show_archived && !query.trim().is_empty() {
                                 run_w.search_archived_threads(query.trim());
+                            } else {
+                                run_w.cancel_archived_search();
                             }
                         }
                         wake_w.wake();
@@ -285,9 +287,6 @@ impl SidebarWorkbenchBinding {
 
     fn trigger_archived_search_if_enabled(&self, query: &str) {
         let trimmed = query.trim();
-        if trimmed.is_empty() || !self.preferences().show_archived {
-            return;
-        }
         let runs: Vec<Arc<RunWorkbenchBinding>> = self
             .state
             .lock()
@@ -296,6 +295,12 @@ impl SidebarWorkbenchBinding {
             .iter()
             .map(|entry| Arc::clone(&entry.run_binding))
             .collect();
+        if trimmed.is_empty() || !self.preferences().show_archived {
+            for run in runs {
+                run.cancel_archived_search();
+            }
+            return;
+        }
         for run in runs {
             run.search_archived_threads(trimmed);
         }
@@ -353,10 +358,8 @@ impl SidebarWorkbenchBinding {
 
     pub fn set_show_archived(&self, show: bool) {
         self.update_preferences(|prefs| prefs.show_archived = show);
-        if show {
-            let query = self.search_query();
-            self.trigger_archived_search_if_enabled(&query);
-        }
+        let query = self.search_query();
+        self.trigger_archived_search_if_enabled(&query);
     }
 
     pub fn toggle_show_archived(&self) {

@@ -221,11 +221,7 @@ impl SidebarPreferences {
         }
     }
 
-    pub fn validate(&self) -> Result<()> {
-        require(
-            self.group_by_folder == (self.group_by == SidebarGroupBy::Folder),
-            "conflicting Sidebar group_by and group_by_folder",
-        )?;
+    fn validate_collections(&self) -> Result<()> {
         let mut folders = std::collections::BTreeSet::new();
         for key in &self.collapsed_folders {
             key.validate()?;
@@ -246,6 +242,48 @@ impl SidebarPreferences {
             )?;
         }
         Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        require(
+            self.group_by_folder == (self.group_by == SidebarGroupBy::Folder),
+            "conflicting Sidebar group_by and group_by_folder",
+        )?;
+        self.validate_collections()
+    }
+
+    /// Synchronizes legacy `group_by_folder` / `group_by` and `collapsed_folders` /
+    /// `collapsed_groups` when a public caller mutates only one representation relative to
+    /// `expected`, rejecting simultaneous conflicting mutations to both fields.
+    pub fn reconcile_with_expected(&self, expected: &Self) -> Result<Self> {
+        self.validate_collections()?;
+        let mut normalized = self.clone();
+        let group_by_changed = self.group_by != expected.group_by;
+        let group_by_folder_changed = self.group_by_folder != expected.group_by_folder;
+        match (group_by_changed, group_by_folder_changed) {
+            (false, false) => {}
+            (true, false) => {
+                normalized.group_by_folder = self.group_by == SidebarGroupBy::Folder;
+            }
+            (false, true) => {
+                if self.group_by_folder {
+                    normalized.group_by = SidebarGroupBy::Folder;
+                } else {
+                    normalized.group_by = if expected.group_by != SidebarGroupBy::Folder {
+                        expected.group_by
+                    } else {
+                        SidebarGroupBy::None
+                    };
+                }
+            }
+            (true, true) => {
+                require(
+                    self.group_by_folder == (self.group_by == SidebarGroupBy::Folder),
+                    "conflicting Sidebar group_by and group_by_folder",
+                )?;
+            }
+        }
+        normalized.reconcile_folder_collapse(expected)
     }
 
     /// Synchronizes `collapsed_folders` and `SidebarGroupKey::Folder` entries in `collapsed_groups`

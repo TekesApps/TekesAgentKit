@@ -187,6 +187,11 @@ struct PendingArchiveOp {
     start_epoch: u64,
 }
 
+const EMPTY_THREAD_SEARCH_CATALOG_DIGEST: &str =
+    "sha256-4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+const UNTITLED_ARCHIVE_VERIFY_QUERY: &str = "a";
+const MAX_ARCHIVED_SEARCH_PAGES: usize = 64;
+
 #[derive(Clone, Debug)]
 struct ArchivedSessionRecord {
     summary: Value,
@@ -195,6 +200,7 @@ struct ArchivedSessionRecord {
     verifying_epoch: Option<u64>,
     confirmed_in_process: bool,
     confirmed_absent_or_archived_in_runtime: bool,
+    persisted_hint: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -806,6 +812,7 @@ impl RunWorkbenchBinding {
                         verifying_epoch: None,
                         confirmed_in_process: false,
                         confirmed_absent_or_archived_in_runtime: true,
+                        persisted_hint: true,
                     },
                 );
             }
@@ -832,9 +839,15 @@ impl RunWorkbenchBinding {
             .is_some_and(|record| record.confirmed_in_process || record.verified_epoch.is_some())
     }
 
+    pub fn cancel_archived_search(&self) {
+        let mut guard = self.ui.lock().expect("run ui lock");
+        guard.archived_search_gen = guard.archived_search_gen.saturating_add(1);
+    }
+
     pub fn search_archived_threads(&self, query: &str) {
         let trimmed = truncated_search_query(query.trim());
         if trimmed.is_empty() {
+            self.cancel_archived_search();
             return;
         }
         let (is_ready, epoch, supported) = self.runtime.inspect(|s| {
@@ -857,21 +870,97 @@ impl RunWorkbenchBinding {
         let ui = Arc::clone(&self.ui);
         let wake = Arc::clone(&self.wake);
         self.handle.spawn(async move {
-            let rpc_id = format!("archived-search-{}", uuid::Uuid::new_v4());
-            let payload = json!({
-                "query": query_owned,
-                "visibility": "archived",
-                "limit": 50,
-            });
-            let Ok(value) = runtime
-                .call_at_epoch(epoch, "thread.search", payload, &rpc_id)
-                .await
-            else {
-                return;
-            };
-            let Some(results) = value.get("results").and_then(Value::as_array) else {
-                return;
-            };
+            let mut pages: Vec<Vec<Value>> = Vec::new();
+            let mut after_cursor: Option<String> = None;
+            let mut catalog_digest: Option<String> = None;
+            let mut retried_stale = false;
+            let mut page_count = 0usize;
+
+            loop {
+                let current_gen_ok = {
+                    let guard = ui.lock().expect("run ui lock");
+                    !guard.dropped && guard.archived_search_gen == search_gen
+                };
+                let same_epoch = runtime.inspect(|store| {
+                    store.connection == ConnectionState::Ready
+                        && store.ready()
+                        && store.connection_epoch == epoch
+                });
+                if !current_gen_ok || !same_epoch {
+                    return;
+                }
+                if page_count >= MAX_ARCHIVED_SEARCH_PAGES {
+                    break;
+                }
+                page_count += 1;
+                let rpc_id = format!("archived-search-{}", uuid::Uuid::new_v4());
+                let mut payload = json!({
+                    "query": query_owned,
+                    "visibility": "archived",
+                    "limit": 50,
+                });
+                if let Some(cursor) = &after_cursor {
+                    payload["after"] = Value::String(cursor.clone());
+                }
+                let value = match runtime
+                    .call_at_epoch(epoch, "thread.search", payload, &rpc_id)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if !retried_stale && is_cursor_stale_error(&err) {
+                            retried_stale = true;
+                            after_cursor = None;
+                            pages.clear();
+                            catalog_digest = None;
+                            page_count = 0;
+                            continue;
+                        }
+                        return;
+                    }
+                };
+                let page_digest = value
+                    .get("catalogDigest")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let (Some(prev), Some(curr)) = (&catalog_digest, &page_digest)
+                    && prev != curr
+                {
+                    if !retried_stale {
+                        retried_stale = true;
+                        after_cursor = None;
+                        pages.clear();
+                        catalog_digest = None;
+                        page_count = 0;
+                        continue;
+                    }
+                    return;
+                }
+                if catalog_digest.is_none() {
+                    catalog_digest = page_digest;
+                }
+                let Some(results) = value.get("results").and_then(Value::as_array) else {
+                    return;
+                };
+                pages.push(results.clone());
+
+                let reached_end = value.get("reachedEnd").and_then(Value::as_bool);
+                let next_cursor = value
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if reached_end == Some(true)
+                    || next_cursor.is_none()
+                    || after_cursor.as_ref() == next_cursor.as_ref()
+                {
+                    break;
+                }
+                after_cursor = next_cursor;
+            }
+
+            let results: Vec<Value> = pages.into_iter().flatten().collect();
             let (current_epoch, active_ids): (u64, BTreeSet<String>) = runtime.inspect(|store| {
                 let active = results
                     .iter()
@@ -889,13 +978,13 @@ impl RunWorkbenchBinding {
             }
             let (hint_store, hints_to_save, changed) = {
                 let mut guard = ui.lock().expect("run ui lock");
-                if guard.archived_search_gen != search_gen {
+                if guard.dropped || guard.archived_search_gen != search_gen {
                     return;
                 }
                 let endpoint_id = guard.endpoint_id.clone();
                 let mut hints_to_save = Vec::new();
                 let mut changed = false;
-                for item in results {
+                for item in &results {
                     if item.get("archived").and_then(Value::as_bool) != Some(true) {
                         continue;
                     }
@@ -917,6 +1006,10 @@ impl RunWorkbenchBinding {
                         .unwrap_or(0);
                     let existing_summary =
                         guard.archived_records.get(sid).map(|r| r.summary.clone());
+                    let existing_persisted = guard
+                        .archived_records
+                        .get(sid)
+                        .is_some_and(|r| r.persisted_hint);
                     let (summary, has_queryable_title) = build_archived_summary(
                         sid,
                         title,
@@ -936,6 +1029,7 @@ impl RunWorkbenchBinding {
                             verifying_epoch: None,
                             confirmed_in_process: true,
                             confirmed_absent_or_archived_in_runtime: true,
+                            persisted_hint: existing_persisted,
                         },
                     );
                     changed = true;
@@ -946,9 +1040,7 @@ impl RunWorkbenchBinding {
                 (guard.archived_hint_store.clone(), hints_to_save, changed)
             };
             if let Some(store) = hint_store {
-                for hint in hints_to_save {
-                    let _ = store.record_harness_archived_hint(hint);
-                }
+                let _ = store.record_harness_archived_hints(hints_to_save);
             }
             if changed {
                 wake.wake();
@@ -3977,10 +4069,16 @@ fn record_confirmed_archive_locked(
                 verifying_epoch: None,
                 confirmed_in_process: true,
                 confirmed_absent_or_archived_in_runtime: absent_or_archived,
+                persisted_hint: false,
             },
         );
     }
     hints
+}
+
+fn is_cursor_stale_error(err: &tekes_agent_contract::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("cursor-stale") || (msg.contains("cursor") && msg.contains("stale"))
 }
 
 fn persist_archive_hints(
@@ -3994,8 +4092,8 @@ fn persist_archive_hints(
     if let Some((endpoint_id, session_id)) = to_remove {
         let _ = store.remove_harness_archived_hint(&endpoint_id, &session_id);
     }
-    for hint in to_save {
-        let _ = store.record_harness_archived_hint(hint);
+    if !to_save.is_empty() {
+        let _ = store.record_harness_archived_hints(to_save);
     }
 }
 
@@ -4129,9 +4227,15 @@ fn reconcile_archived_records(
                         let query = truncated_search_query(title.trim());
                         if !query.is_empty() {
                             record.verifying_epoch = Some(epoch);
-                            to_verify.push((sid.clone(), query.to_owned()));
+                            to_verify.push((sid.clone(), query.to_owned(), true));
                         }
                     }
+                } else if record.persisted_hint
+                    || !record.confirmed_in_process
+                    || record.verified_epoch.is_some()
+                {
+                    record.verifying_epoch = Some(epoch);
+                    to_verify.push((sid.clone(), UNTITLED_ARCHIVE_VERIFY_QUERY.to_owned(), false));
                 } else if record.confirmed_in_process {
                     record.verified_epoch = Some(epoch);
                 }
@@ -4160,7 +4264,7 @@ fn reconcile_archived_records(
     let wake = Arc::clone(wake);
     handle.spawn(async move {
         let mut any_changed = false;
-        for (sid, query) in to_verify {
+        for (sid, query, had_title) in to_verify {
             let still_same_epoch = runtime.inspect(|store| {
                 store.connection == ConnectionState::Ready
                     && store.ready()
@@ -4179,10 +4283,16 @@ fn reconcile_archived_records(
             let result = runtime
                 .call_at_epoch(epoch, "thread.search", payload, &rpc_id)
                 .await;
-            let same_epoch = runtime.inspect(|store| store.connection_epoch == epoch);
+            let (same_epoch, (present, auth_archived)) = runtime.inspect(|store| {
+                (
+                    store.connection_epoch == epoch,
+                    authoritative_archived_info(store, &sid),
+                )
+            });
             if !same_epoch {
                 break;
             }
+            let became_active_in_runtime = present && !auth_archived;
             match result {
                 Ok(value) => {
                     let matched = value
@@ -4194,14 +4304,32 @@ fn reconcile_archived_records(
                                     && item.get("archived").and_then(Value::as_bool) == Some(true)
                             })
                         });
+                    let digest = value.get("catalogDigest").and_then(Value::as_str);
+                    let confirmed_archived_by_digest = digest
+                        .is_some_and(|d| d != EMPTY_THREAD_SEARCH_CATALOG_DIGEST)
+                        || (digest.is_none() && !had_title);
                     let mut hint_to_save = None;
                     let mut hint_to_remove = None;
                     let hint_store = {
                         let mut guard = ui.lock().expect("run ui lock");
                         let endpoint_id = guard.endpoint_id.clone();
-                        if let Some(item) = matched {
+                        if became_active_in_runtime {
+                            if !guard.pending_archive_ops.contains_key(&sid)
+                                && !guard.uncertain_archives.contains_key(&sid)
+                                && guard.archived_records.remove(&sid).is_some()
+                            {
+                                hint_to_remove = Some((endpoint_id, sid.clone()));
+                                guard.revision = guard.revision.saturating_add(1);
+                                any_changed = true;
+                            } else if let Some(record) = guard.archived_records.get_mut(&sid)
+                                && record.verifying_epoch == Some(epoch)
+                            {
+                                record.verifying_epoch = None;
+                            }
+                        } else if let Some(item) = matched {
                             if let Some(existing) = guard.archived_records.get(&sid) {
                                 let existing_summary = existing.summary.clone();
+                                let existing_persisted = existing.persisted_hint;
                                 let title = item.get("title").and_then(Value::as_str);
                                 let updated_ms = item
                                     .get("updated_at")
@@ -4229,8 +4357,18 @@ fn reconcile_archived_records(
                                         verifying_epoch: None,
                                         confirmed_in_process: true,
                                         confirmed_absent_or_archived_in_runtime: existing_absent,
+                                        persisted_hint: existing_persisted,
                                     },
                                 );
+                                guard.revision = guard.revision.saturating_add(1);
+                                any_changed = true;
+                            }
+                        } else if confirmed_archived_by_digest {
+                            if let Some(record) = guard.archived_records.get_mut(&sid) {
+                                record.verified_epoch = Some(epoch);
+                                record.verifying_epoch = None;
+                                record.confirmed_in_process = true;
+                                record.confirmed_absent_or_archived_in_runtime = true;
                                 guard.revision = guard.revision.saturating_add(1);
                                 any_changed = true;
                             }
