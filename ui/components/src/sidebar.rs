@@ -444,100 +444,106 @@ impl SidebarSurface {
         }
     }
 
-    fn build_group_display_titles(items: &[SidebarSessionItem]) -> Vec<String> {
-        let mut by_title: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (idx, item) in items.iter().enumerate() {
-            by_title.entry(item.title.as_str()).or_default().push(idx);
+    fn render_display_title(
+        item: &SidebarSessionItem,
+        show_disambiguator: bool,
+        suffix_len: usize,
+        include_endpoint: bool,
+    ) -> String {
+        let base = if show_disambiguator {
+            let disambig = Self::disambiguator_for(item, suffix_len, include_endpoint);
+            format!("{} \u{00b7} {disambig}", item.title)
+        } else {
+            item.title.clone()
+        };
+        if item.archived {
+            format!("{base} (Archived)")
+        } else {
+            base
         }
+    }
 
+    fn build_group_display_titles(items: &[SidebarSessionItem]) -> Vec<String> {
         let char_lens: Vec<usize> = items
             .iter()
             .map(|item| item.address.session_id.chars().count())
             .collect();
+        let mut show_disambiguator = vec![false; items.len()];
         let mut suffix_lens = vec![6usize; items.len()];
         let mut include_endpoint = vec![false; items.len()];
 
-        for indices in by_title.values() {
-            if indices.len() <= 1 {
-                continue;
-            }
-            loop {
-                let mut buckets: BTreeMap<(String, bool), Vec<usize>> = BTreeMap::new();
-                for &idx in indices {
-                    let disambig = Self::disambiguator_for(
-                        &items[idx],
+        loop {
+            let rendered: Vec<String> = items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    Self::render_display_title(
+                        item,
+                        show_disambiguator[idx],
                         suffix_lens[idx],
                         include_endpoint[idx],
-                    );
-                    buckets
-                        .entry((disambig, items[idx].archived))
-                        .or_default()
-                        .push(idx);
-                }
+                    )
+                })
+                .collect();
 
-                let mut progressed = false;
-                for bucket in buckets.into_values() {
-                    if bucket.len() <= 1 {
-                        continue;
-                    }
-                    let distinct_endpoints = bucket
-                        .iter()
-                        .map(|&idx| items[idx].address.endpoint_id.as_str())
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                        > 1;
-                    if distinct_endpoints && bucket.iter().any(|&idx| !include_endpoint[idx]) {
-                        for idx in bucket {
-                            if !include_endpoint[idx] {
-                                include_endpoint[idx] = true;
-                                progressed = true;
-                            }
+            let mut buckets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, label) in rendered.iter().enumerate() {
+                buckets.entry(label.clone()).or_default().push(idx);
+            }
+
+            if buckets.values().all(|bucket| bucket.len() <= 1) {
+                return rendered;
+            }
+
+            let mut progressed = false;
+            for bucket in buckets.into_values() {
+                if bucket.len() <= 1 {
+                    continue;
+                }
+                if bucket.iter().any(|&idx| !show_disambiguator[idx]) {
+                    for idx in bucket {
+                        if !show_disambiguator[idx] {
+                            show_disambiguator[idx] = true;
+                            progressed = true;
                         }
-                        continue;
                     }
-                    if bucket.iter().any(|&idx| suffix_lens[idx] < char_lens[idx]) {
-                        for idx in bucket {
-                            if suffix_lens[idx] < char_lens[idx] {
-                                suffix_lens[idx] += 1;
-                                progressed = true;
-                            }
-                        }
-                        continue;
-                    }
+                    continue;
+                }
+                let distinct_endpoints = bucket
+                    .iter()
+                    .map(|&idx| items[idx].address.endpoint_id.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    > 1;
+                if distinct_endpoints && bucket.iter().any(|&idx| !include_endpoint[idx]) {
                     for idx in bucket {
                         if !include_endpoint[idx] {
                             include_endpoint[idx] = true;
                             progressed = true;
                         }
                     }
+                    continue;
                 }
-                if !progressed {
-                    break;
+                if bucket.iter().any(|&idx| suffix_lens[idx] < char_lens[idx]) {
+                    for idx in bucket {
+                        if suffix_lens[idx] < char_lens[idx] {
+                            suffix_lens[idx] += 1;
+                            progressed = true;
+                        }
+                    }
+                    continue;
+                }
+                for idx in bucket {
+                    if !include_endpoint[idx] {
+                        include_endpoint[idx] = true;
+                        progressed = true;
+                    }
                 }
             }
+            if !progressed {
+                return rendered;
+            }
         }
-
-        items
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let is_duplicate_title = by_title
-                    .get(item.title.as_str())
-                    .is_some_and(|indices| indices.len() > 1);
-                let base = if is_duplicate_title {
-                    let disambig =
-                        Self::disambiguator_for(item, suffix_lens[idx], include_endpoint[idx]);
-                    format!("{} \u{00b7} {disambig}", item.title)
-                } else {
-                    item.title.clone()
-                };
-                if item.archived {
-                    format!("{base} (Archived)")
-                } else {
-                    base
-                }
-            })
-            .collect()
     }
 
     fn badge_for(item: &SidebarSessionItem, view_model: &SidebarViewModel) -> Option<String> {
