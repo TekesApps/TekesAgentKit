@@ -3380,3 +3380,661 @@ fn duplicate_untitled_archived_rows_render_disambiguated_tails_and_restore_targe
 
     rt.block_on(runtime.stop()).unwrap();
 }
+
+#[test]
+fn archived_list_keyboard_and_ax_menu_uses_target_row_without_intervening_sync() {
+    use tekes_agent_presentation::SidebarGroupBy;
+
+    let endpoint = ErrorScopeEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.emit_inventory_archive_deltas = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "a", "cwd": "/work/proj", "running": false, "blank": false, "updatedAt": 50, "projections": {"asOfSeq": 1, "values": {"title": "Active A"}}}),
+            json!({"sessionId": "c", "cwd": "/work/proj", "running": false, "blank": false, "updatedAt": 30, "status": "archived", "projections": {"asOfSeq": 2, "values": {"title": "Archived C"}}}),
+            json!({"sessionId": "d", "cwd": "/work/proj", "running": false, "blank": false, "updatedAt": 20, "status": "archived", "projections": {"asOfSeq": 2, "values": {"title": "Archived D"}}}),
+        ]);
+        guard.archived_ids = vec!["c".to_owned(), "d".to_owned()];
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let runtime = rt.block_on(async {
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "error-scope",
+            Arc::new(endpoint.clone()),
+        ));
+        runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
+        runtime
+    });
+    let controller =
+        rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
+    let workbench = SharedAgentWorkbench::new();
+    let wake: Arc<dyn UiWakeNotifier> = workbench.wake_hub();
+    let binding = {
+        let _guard = rt.enter();
+        RunWorkbenchBinding::new(
+            "error-scope",
+            Arc::clone(&runtime),
+            controller,
+            rt.handle().clone(),
+            Arc::clone(&wake),
+        )
+    };
+    let sidebar_binding = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(rt.handle().clone(), Arc::clone(&wake), None)
+    };
+    workbench.attach_run_binding(Arc::clone(&binding));
+    workbench.attach_sidebar_binding(Arc::clone(&sidebar_binding));
+    binding.open_initial_session("a").unwrap();
+    rt.block_on(wait_store(&runtime, |s| {
+        s.sessions.get("a").is_some_and(|sess| sess.journal_ready)
+            && s.sessions.contains_key("c")
+            && s.sessions.contains_key("d")
+    }));
+    let active_a = SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "a".to_owned(),
+    };
+    workbench.set_active_session(active_a.clone());
+    sidebar_binding.set_show_archived(true);
+
+    for _ in 0..80 {
+        let proj = sidebar_binding.projection();
+        let archived_count = proj.archived.as_ref().map_or(0, |g| g.items.len());
+        if archived_count == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
+    host.set_window_active(true);
+    host.set_action_events(true);
+    SidebarSurface::bind_context_menu(&mut host);
+    let mut surface = SidebarSurface::new();
+    let mut text = TestTextBackend::new();
+    let rect = Rect::new(0.0, 0.0, 320.0, 720.0);
+    let sync_ui =
+        |host: &mut ContentHost, surface: &mut SidebarSurface, text: &mut TestTextBackend| {
+            let vm = SidebarViewModel {
+                projection: sidebar_binding.projection(),
+                selected_session: workbench.active_session(),
+                show_endpoint_badges: false,
+            };
+            surface.sync(host, &vm, ResponsiveWidthMode::Expanded);
+            host.render(
+                &mut Scene::new(),
+                text,
+                rect,
+                rect,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+        };
+    sync_ui(&mut host, &mut surface, &mut text);
+    let _ = host.drain_action_records();
+
+    let shift_f10 = ContentEvent::KeyInput(ContentKeyEvent {
+        key: None,
+        down: true,
+        repeat: false,
+        modifiers: InputModifiers {
+            shift: true,
+            ..Default::default()
+        },
+        native_code: 109,
+        characters: "\u{f70d}".into(),
+        characters_ignoring_modifiers: "\u{f70d}".into(),
+    });
+
+    // 1. Cold AXFocus on archived C (with A selected in Projects and NO intervening sync) -> Shift+F10.
+    let (archived_list_id, _, c_part) =
+        find_row_list_and_frame(&host, &surface, "Archived C (Archived)");
+    assert!(
+        host.accessibility_action(archived_list_id, Some(c_part), AccessibilityAction::Focus)
+            .consumed
+    );
+    let focus_records = host.drain_action_records();
+    assert!(
+        surface
+            .handle_actions(&mut host, Some(&active_a), &focus_records)
+            .is_empty()
+    );
+    assert!(host.event(&shift_f10).consumed);
+    let open_records = host.drain_action_records();
+    assert!(
+        surface
+            .handle_actions(&mut host, Some(&active_a), &open_records)
+            .is_empty()
+    );
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        rect,
+        rect,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let menu_id_c = surface
+        .open_context_menu_id(&host)
+        .expect("Shift+F10 opens Archived list menu");
+    assert_eq!(
+        Some(menu_id_c),
+        surface.list_context_menu_id(archived_list_id)
+    );
+    let menu_labels_c: Vec<String> = host
+        .get(menu_id_c)
+        .and_then(|c| c.component::<MenuContent>())
+        .unwrap()
+        .semantic_parts()
+        .into_iter()
+        .filter(|p| p.semantics.role == ContentRole::MenuItem)
+        .map(|p| p.semantics.name)
+        .collect();
+    assert!(
+        menu_labels_c.iter().any(|l| l == "Unarchive")
+            && !menu_labels_c.iter().any(|l| l == "Archive"),
+        "expected Unarchive (never Archive) on Shift+F10 for C: {menu_labels_c:?}"
+    );
+    let unarchive_part_c = host
+        .get(menu_id_c)
+        .and_then(|c| c.component::<MenuContent>())
+        .unwrap()
+        .semantic_parts()
+        .into_iter()
+        .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Unarchive")
+        .unwrap()
+        .index;
+    let rpc_start_c = endpoint.inner.lock().unwrap().rpcs.len();
+    assert!(
+        host.accessibility_action(
+            menu_id_c,
+            Some(unarchive_part_c),
+            AccessibilityAction::Press
+        )
+        .activated
+    );
+    let sel_records_c = host.drain_action_records();
+    let intents_c = surface.handle_actions(&mut host, Some(&active_a), &sel_records_c);
+    let addr_c = SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "c".to_owned(),
+    };
+    assert_eq!(
+        intents_c,
+        vec![SidebarIntent::UnarchiveSession(addr_c.clone())]
+    );
+    sidebar_binding.unarchive_session(&addr_c);
+    for _ in 0..80 {
+        if endpoint.inner.lock().unwrap().rpcs[rpc_start_c..]
+            .iter()
+            .any(|(m, p)| m == "session.unarchive" && p["sessionId"] == "c")
+            && !binding.has_pending_archive_op("c")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let archive_rpcs_c: Vec<_> = endpoint.inner.lock().unwrap().rpcs[rpc_start_c..]
+        .iter()
+        .filter(|(m, _)| m == "session.archive" || m == "session.unarchive")
+        .cloned()
+        .collect();
+    assert_eq!(
+        archive_rpcs_c,
+        vec![("session.unarchive".to_owned(), json!({"sessionId": "c"}))]
+    );
+    assert_eq!(workbench.active_session(), Some(active_a.clone()));
+    assert_eq!(binding.current_scope().unwrap().session_id, "a");
+    sync_ui(&mut host, &mut surface, &mut text);
+
+    // 2. Cold AXFocus on archived D (without intervening sync) -> AXShowMenu on Archived list.
+    let (archived_list_id_2, _, d_part) =
+        find_row_list_and_frame(&host, &surface, "Archived D (Archived)");
+    assert!(
+        host.accessibility_action(archived_list_id_2, Some(d_part), AccessibilityAction::Focus)
+            .consumed
+    );
+    // Intentionally skip draining Focus action records before AXShowMenu to also prove same-batch reconciliation!
+    assert!(
+        host.accessibility_action(archived_list_id_2, None, AccessibilityAction::ShowMenu)
+            .consumed
+    );
+    let open_records_d = host.drain_action_records();
+    assert!(
+        surface
+            .handle_actions(&mut host, Some(&active_a), &open_records_d)
+            .is_empty()
+    );
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        rect,
+        rect,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let menu_id_d = surface
+        .open_context_menu_id(&host)
+        .expect("AXShowMenu opens Archived list menu");
+    let menu_labels_d: Vec<String> = host
+        .get(menu_id_d)
+        .and_then(|c| c.component::<MenuContent>())
+        .unwrap()
+        .semantic_parts()
+        .into_iter()
+        .filter(|p| p.semantics.role == ContentRole::MenuItem)
+        .map(|p| p.semantics.name)
+        .collect();
+    assert!(
+        menu_labels_d.iter().any(|l| l == "Unarchive")
+            && !menu_labels_d.iter().any(|l| l == "Archive"),
+        "expected Unarchive (never Archive) on AXShowMenu for D: {menu_labels_d:?}"
+    );
+    let unarchive_part_d = host
+        .get(menu_id_d)
+        .and_then(|c| c.component::<MenuContent>())
+        .unwrap()
+        .semantic_parts()
+        .into_iter()
+        .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Unarchive")
+        .unwrap()
+        .index;
+    let rpc_start_d = endpoint.inner.lock().unwrap().rpcs.len();
+    assert!(
+        host.accessibility_action(
+            menu_id_d,
+            Some(unarchive_part_d),
+            AccessibilityAction::Press
+        )
+        .activated
+    );
+    let sel_records_d = host.drain_action_records();
+    let intents_d = surface.handle_actions(&mut host, Some(&active_a), &sel_records_d);
+    let addr_d = SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "d".to_owned(),
+    };
+    assert_eq!(
+        intents_d,
+        vec![SidebarIntent::UnarchiveSession(addr_d.clone())]
+    );
+    sidebar_binding.unarchive_session(&addr_d);
+    for _ in 0..80 {
+        if endpoint.inner.lock().unwrap().rpcs[rpc_start_d..]
+            .iter()
+            .any(|(m, p)| m == "session.unarchive" && p["sessionId"] == "d")
+            && !binding.has_pending_archive_op("d")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let archive_rpcs_d: Vec<_> = endpoint.inner.lock().unwrap().rpcs[rpc_start_d..]
+        .iter()
+        .filter(|(m, _)| m == "session.archive" || m == "session.unarchive")
+        .cloned()
+        .collect();
+    assert_eq!(
+        archive_rpcs_d,
+        vec![("session.unarchive".to_owned(), json!({"sessionId": "d"}))]
+    );
+    assert_eq!(workbench.active_session(), Some(active_a.clone()));
+    sync_ui(&mut host, &mut surface, &mut text);
+
+    // 3. Re-archive C -> switch to flat None view -> open list menu on C, then retire stale menu when target changes.
+    let addr_c = SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "c".to_owned(),
+    };
+    sidebar_binding.archive_session(&addr_c);
+    for _ in 0..80 {
+        if binding.is_harness_archived("c") && !binding.has_pending_archive_op("c") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // ErrorScopeEndpoint::session.unarchive restores C with title "Acceptance B",
+    // so re-archiving C yields "Acceptance B (Archived)".
+    sidebar_binding.set_group_by(SidebarGroupBy::None);
+    sync_ui(&mut host, &mut surface, &mut text);
+    let (flat_list_id, _, flat_c_part) =
+        find_row_list_and_frame(&host, &surface, "Acceptance B (Archived)");
+    assert!(
+        host.accessibility_action(flat_list_id, Some(flat_c_part), AccessibilityAction::Focus)
+            .consumed
+    );
+    let _ = host.drain_action_records();
+    assert!(host.event(&shift_f10).consumed);
+    let open_records_flat = host.drain_action_records();
+    assert!(
+        surface
+            .handle_actions(&mut host, Some(&active_a), &open_records_flat)
+            .is_empty()
+    );
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        rect,
+        rect,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let flat_menu_id = surface
+        .open_context_menu_id(&host)
+        .expect("flat Shift+F10 menu open");
+    let flat_labels: Vec<String> = host
+        .get(flat_menu_id)
+        .and_then(|c| c.component::<MenuContent>())
+        .unwrap()
+        .semantic_parts()
+        .into_iter()
+        .filter(|p| p.semantics.role == ContentRole::MenuItem)
+        .map(|p| p.semantics.name)
+        .collect();
+    assert!(
+        flat_labels.iter().any(|l| l == "Unarchive") && !flat_labels.iter().any(|l| l == "Archive"),
+        "expected Unarchive in flat view: {flat_labels:?}"
+    );
+    // Focus active row A in Threads + sync() must retire the stale open list menu for C.
+    let (_, _, active_a_part) = find_row_list_and_frame(&host, &surface, "Active A");
+    let threads_list_id = find_row_list_and_frame(&host, &surface, "Active A").0;
+    let _ = host.accessibility_action(
+        threads_list_id,
+        Some(active_a_part),
+        AccessibilityAction::Focus,
+    );
+    let _ = host.drain_action_records();
+    sync_ui(&mut host, &mut surface, &mut text);
+    assert_eq!(
+        surface.open_context_menu_id(&host),
+        None,
+        "stale list menu must cancel once target changes and sync runs"
+    );
+
+    assert!(
+        endpoint
+            .inner
+            .lock()
+            .unwrap()
+            .journal_opens
+            .iter()
+            .all(|sid| sid == "a"),
+        "archived rows must never trigger session-journal opens"
+    );
+    rt.block_on(runtime.stop()).unwrap();
+}
+
+#[test]
+fn same_endpoint_same_title_same_tail6_archived_rows_disambiguate_visual_ax_and_menu_targets() {
+    let endpoint = ErrorScopeEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.emit_inventory_archive_deltas = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "active-a", "running": false, "blank": false, "updatedAt": 100, "projections": {"asOfSeq": 1, "values": {"title": "Active A"}}}),
+            json!({"sessionId": "earlier-123456", "running": false, "blank": false, "updatedAt": 90, "status": "archived", "projections": {"asOfSeq": 2, "values": {"title": "Same title"}}}),
+            json!({"sessionId": "later-123456", "running": false, "blank": false, "updatedAt": 80, "status": "archived", "projections": {"asOfSeq": 2, "values": {"title": "Same title"}}}),
+            json!({"sessionId": "alpha-111111", "running": false, "blank": false, "updatedAt": 70, "status": "archived", "projections": {"asOfSeq": 2, "values": {"title": "Normal Dup"}}}),
+            json!({"sessionId": "beta-222222", "running": false, "blank": false, "updatedAt": 60, "status": "archived", "projections": {"asOfSeq": 2, "values": {"title": "Normal Dup"}}}),
+        ]);
+        guard.archived_ids = vec![
+            "earlier-123456".to_owned(),
+            "later-123456".to_owned(),
+            "alpha-111111".to_owned(),
+            "beta-222222".to_owned(),
+        ];
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let runtime = rt.block_on(async {
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "error-scope",
+            Arc::new(endpoint.clone()),
+        ));
+        runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
+        runtime
+    });
+    let controller =
+        rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
+    let workbench = SharedAgentWorkbench::new();
+    let wake: Arc<dyn UiWakeNotifier> = workbench.wake_hub();
+    let binding = {
+        let _guard = rt.enter();
+        RunWorkbenchBinding::new(
+            "error-scope",
+            Arc::clone(&runtime),
+            controller,
+            rt.handle().clone(),
+            Arc::clone(&wake),
+        )
+    };
+    let sidebar_binding = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(rt.handle().clone(), Arc::clone(&wake), None)
+    };
+    workbench.attach_run_binding(Arc::clone(&binding));
+    workbench.attach_sidebar_binding(Arc::clone(&sidebar_binding));
+    binding.open_initial_session("active-a").unwrap();
+    rt.block_on(wait_store(&runtime, |s| {
+        s.sessions
+            .get("active-a")
+            .is_some_and(|sess| sess.journal_ready)
+            && s.sessions.contains_key("earlier-123456")
+            && s.sessions.contains_key("later-123456")
+    }));
+    let active_a = SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "active-a".to_owned(),
+    };
+    workbench.set_active_session(active_a.clone());
+    sidebar_binding.set_show_archived(true);
+    for _ in 0..80 {
+        let count = sidebar_binding
+            .projection()
+            .archived
+            .as_ref()
+            .map_or(0, |g| g.items.len());
+        if count == 4 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
+    host.set_window_active(true);
+    host.set_action_events(true);
+    SidebarSurface::bind_context_menu(&mut host);
+    let mut surface = SidebarSurface::new();
+    let mut text = TestTextBackend::new();
+    let rect = Rect::new(0.0, 0.0, 320.0, 720.0);
+    let vm = SidebarViewModel {
+        projection: sidebar_binding.projection(),
+        selected_session: workbench.active_session(),
+        show_endpoint_badges: false,
+    };
+    surface.sync(&mut host, &vm, ResponsiveWidthMode::Expanded);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        rect,
+        rect,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let _ = host.drain_action_records();
+
+    // Non-colliding duplicate titles preserve compact 6-char suffix.
+    let names = visible_sidebar_names(&host, &surface);
+    assert!(
+        names
+            .iter()
+            .any(|n| n == "Normal Dup \u{00b7} 111111 (Archived)"),
+        "expected short tail6 for non-colliding duplicate title: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n == "Normal Dup \u{00b7} 222222 (Archived)"),
+        "expected short tail6 for non-colliding duplicate title: {names:?}"
+    );
+
+    // Colliding same-endpoint + same-title + same-tail6 rows render distinct visual & accessible names!
+    let same_title_ax: Vec<String> = names
+        .iter()
+        .filter(|n| n.starts_with("Same title"))
+        .cloned()
+        .collect();
+    assert_eq!(same_title_ax.len(), 2, "names={names:?}");
+    assert_ne!(
+        same_title_ax[0], same_title_ax[1],
+        "same-endpoint same-tail6 AX names must be distinct: {same_title_ax:?}"
+    );
+    assert!(
+        same_title_ax
+            .iter()
+            .any(|n| n == "Same title \u{00b7} ier-123456 (Archived)")
+            && same_title_ax
+                .iter()
+                .any(|n| n == "Same title \u{00b7} ter-123456 (Archived)"),
+        "expected minimally extended distinct suffixes in AX names: {same_title_ax:?}"
+    );
+
+    // Check visual row TextContent strings directly inside the ContentHost tree.
+    let visual_titles: Vec<String> = (1..=32)
+        .filter_map(|k| {
+            let title_id =
+                ComponentId(tekes_agent_components_ui::SIDEBAR_ROW_DECOR_BASE + k * 4 + 2);
+            host.get(title_id)
+                .and_then(|node| node.component::<TextContent>())
+                .map(|t| t.text().to_owned())
+        })
+        .collect();
+    let same_title_visual: Vec<String> = visual_titles
+        .into_iter()
+        .filter(|t| t.starts_with("Same title"))
+        .collect();
+    assert_eq!(
+        same_title_visual.len(),
+        2,
+        "visual_titles={same_title_visual:?}"
+    );
+    assert_ne!(same_title_visual[0], same_title_visual[1]);
+    assert!(
+        same_title_visual
+            .iter()
+            .any(|t| t == "Same title \u{00b7} ier-123456 (Archived)")
+            && same_title_visual
+                .iter()
+                .any(|t| t == "Same title \u{00b7} ter-123456 (Archived)"),
+        "expected distinct visual TextContent strings: {same_title_visual:?}"
+    );
+
+    // Row menu Unarchive on each colliding row targets ONLY its full SessionAddress.
+    // Once "earlier-123456" is unarchived, only one "Same title" remains in Archived so its label simplifies cleanly.
+    for (label, expected_sid, other_sid) in [
+        (
+            "Same title \u{00b7} ier-123456 (Archived)",
+            "earlier-123456",
+            "later-123456",
+        ),
+        ("Same title (Archived)", "later-123456", "earlier-123456"),
+    ] {
+        let vm_now = SidebarViewModel {
+            projection: sidebar_binding.projection(),
+            selected_session: workbench.active_session(),
+            show_endpoint_badges: false,
+        };
+        surface.sync(&mut host, &vm_now, ResponsiveWidthMode::Expanded);
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            rect,
+            rect,
+            Palette::from(Theme::LIGHT),
+        )
+        .unwrap();
+        let _ = host.drain_action_records();
+
+        let point = row_center_in_groups(&host, &surface, label);
+        assert!(
+            host.event_with_text(
+                &ContentEvent::Pointer(PointerEvent {
+                    position: point,
+                    phase: PointerPhase::Down,
+                    button: Some(PointerButton::Secondary),
+                    modifiers: PointerModifiers::default(),
+                    click_count: 1,
+                }),
+                &mut text,
+            )
+            .unwrap()
+            .consumed
+        );
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            rect,
+            rect,
+            Palette::from(Theme::LIGHT),
+        )
+        .unwrap();
+        let addr_expected = SessionAddress {
+            endpoint_id: "error-scope".to_owned(),
+            session_id: expected_sid.to_owned(),
+        };
+        let menu_id = surface
+            .open_context_menu_id(&host)
+            .expect("row menu opened");
+        assert_eq!(Some(menu_id), surface.row_context_menu_id(&addr_expected));
+        let part_id = host
+            .get(menu_id)
+            .and_then(|c| c.component::<MenuContent>())
+            .unwrap()
+            .semantic_parts()
+            .into_iter()
+            .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Unarchive")
+            .unwrap()
+            .index;
+        let rpc_start = endpoint.inner.lock().unwrap().rpcs.len();
+        assert!(
+            host.accessibility_action(menu_id, Some(part_id), AccessibilityAction::Press)
+                .activated
+        );
+        let records = host.drain_action_records();
+        let intents = surface.handle_actions(&mut host, Some(&active_a), &records);
+        assert_eq!(
+            intents,
+            vec![SidebarIntent::UnarchiveSession(addr_expected.clone())]
+        );
+        sidebar_binding.unarchive_session(&addr_expected);
+        for _ in 0..80 {
+            if endpoint.inner.lock().unwrap().rpcs[rpc_start..]
+                .iter()
+                .any(|(m, p)| m == "session.unarchive" && p["sessionId"] == expected_sid)
+                && !binding.has_pending_archive_op(expected_sid)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let unarchive_rpcs: Vec<_> = endpoint.inner.lock().unwrap().rpcs[rpc_start..]
+            .iter()
+            .filter(|(m, _)| m == "session.unarchive")
+            .cloned()
+            .collect();
+        assert_eq!(
+            unarchive_rpcs,
+            vec![(
+                "session.unarchive".to_owned(),
+                json!({"sessionId": expected_sid})
+            )]
+        );
+        if expected_sid == "earlier-123456" {
+            assert!(binding.is_harness_archived(other_sid));
+        }
+    }
+
+    rt.block_on(runtime.stop()).unwrap();
+}

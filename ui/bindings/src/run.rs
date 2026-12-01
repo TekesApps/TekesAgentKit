@@ -190,7 +190,6 @@ struct PendingArchiveOp {
 const EMPTY_THREAD_SEARCH_CATALOG_DIGEST: &str =
     "sha256-4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
 const UNTITLED_ARCHIVE_VERIFY_QUERY: &str = "a";
-const MAX_ARCHIVED_SEARCH_PAGES: usize = 64;
 
 #[derive(Clone, Debug)]
 struct ArchivedSessionRecord {
@@ -872,9 +871,9 @@ impl RunWorkbenchBinding {
         self.handle.spawn(async move {
             let mut pages: Vec<Vec<Value>> = Vec::new();
             let mut after_cursor: Option<String> = None;
+            let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
             let mut catalog_digest: Option<String> = None;
             let mut retried_stale = false;
-            let mut page_count = 0usize;
 
             loop {
                 let current_gen_ok = {
@@ -889,10 +888,6 @@ impl RunWorkbenchBinding {
                 if !current_gen_ok || !same_epoch {
                     return;
                 }
-                if page_count >= MAX_ARCHIVED_SEARCH_PAGES {
-                    break;
-                }
-                page_count += 1;
                 let rpc_id = format!("archived-search-{}", uuid::Uuid::new_v4());
                 let mut payload = json!({
                     "query": query_owned,
@@ -911,9 +906,9 @@ impl RunWorkbenchBinding {
                         if !retried_stale && is_cursor_stale_error(&err) {
                             retried_stale = true;
                             after_cursor = None;
+                            seen_cursors.clear();
                             pages.clear();
                             catalog_digest = None;
-                            page_count = 0;
                             continue;
                         }
                         return;
@@ -929,9 +924,9 @@ impl RunWorkbenchBinding {
                     if !retried_stale {
                         retried_stale = true;
                         after_cursor = None;
+                        seen_cursors.clear();
                         pages.clear();
                         catalog_digest = None;
-                        page_count = 0;
                         continue;
                     }
                     return;
@@ -951,13 +946,16 @@ impl RunWorkbenchBinding {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let Some(cursor) = next_cursor else {
+                    break;
+                };
                 if reached_end == Some(true)
-                    || next_cursor.is_none()
-                    || after_cursor.as_ref() == next_cursor.as_ref()
+                    || after_cursor.as_ref() == Some(&cursor)
+                    || !seen_cursors.insert(cursor.clone())
                 {
                     break;
                 }
-                after_cursor = next_cursor;
+                after_cursor = Some(cursor);
             }
 
             let results: Vec<Value> = pages.into_iter().flatten().collect();

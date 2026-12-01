@@ -98,6 +98,7 @@ struct EndpointState {
     supports_thread_search: bool,
     thread_search_max_limit: usize,
     thread_search_stale_once: bool,
+    thread_search_cyclic_cursor: bool,
     thread_search_page2_gate: Option<Arc<RenameGate>>,
     use_workspace_stream: bool,
     rename_seq: i64,
@@ -152,6 +153,7 @@ impl BlockerTestEndpoint {
                 supports_thread_search: false,
                 thread_search_max_limit: 50,
                 thread_search_stale_once: false,
+                thread_search_cyclic_cursor: false,
                 thread_search_page2_gate: None,
                 use_workspace_stream: false,
                 rename_seq: 10,
@@ -761,7 +763,14 @@ impl SessionEndpoint for TestSessionEndpoint {
                 }
                 let start = after.unwrap_or(0).min(all_results.len());
                 let end = (start + page_limit).min(all_results.len());
-                let reached_end = end >= all_results.len();
+                let (reached_end, next_cursor) =
+                    if guard.thread_search_cyclic_cursor && after == Some(100) {
+                        (false, Some("50".to_owned()))
+                    } else {
+                        let reached_end = end >= all_results.len();
+                        let next = (!reached_end).then(|| end.to_string());
+                        (reached_end, next)
+                    };
                 let page_results = all_results[start..end].to_vec();
                 let catalog_digest = if scoped_archived_count == 0 {
                     "sha256-4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
@@ -775,8 +784,8 @@ impl SessionEndpoint for TestSessionEndpoint {
                     "reachedEnd": reached_end,
                     "results": page_results
                 });
-                if !reached_end {
-                    response["nextCursor"] = Value::String(end.to_string());
+                if let Some(cursor) = next_cursor {
+                    response["nextCursor"] = Value::String(cursor);
                 }
                 Ok(response)
             }
@@ -5382,4 +5391,265 @@ fn externally_renamed_and_rearchived_session_preserves_hint_via_catalog_digest_o
     }
 
     std::fs::remove_dir_all(&temp_dir).unwrap();
+}
+
+#[test]
+fn archived_search_paginates_65_pages_3201_items_to_reached_end_with_stale_retry_and_query_fence() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("agentkit-paging-3201-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let prefs_path = temp_dir.join("thread-preferences.json");
+
+    let endpoint = BlockerTestEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.supports_thread_search = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "active-b", "running": false, "blank": false, "updatedAt": 100, "projections": {"asOfSeq": 1, "values": {"title": "Active Workspace"}}}),
+        ]);
+        for i in 1..=3201 {
+            let sid = format!("arch-{i:04}");
+            guard.archived_ids.push(sid.clone());
+            guard
+                .archived_titles
+                .insert(sid, format!("CapProbe Session {i:04}"));
+        }
+        guard.archived_ids.push("other-01".to_owned());
+        guard
+            .archived_titles
+            .insert("other-01".to_owned(), "SeparateQuery Entry".to_owned());
+        guard.thread_search_stale_once = true;
+    }
+
+    let (rt, runtime, binding, wake) = setup_binding_with_wake(&endpoint);
+    let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "paging-3201-scope").unwrap());
+    let sidebar = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(
+            rt.handle().clone(),
+            Arc::new(NoopWakeNotifier),
+            Some(Arc::clone(&prefs)),
+        )
+    };
+    sidebar.register_run_binding(Arc::clone(&binding));
+    binding.open_initial_session("active-b").unwrap();
+
+    sidebar.set_show_archived(true);
+    sidebar.set_search_query("CapProbe".to_owned());
+    rt.block_on(wake.wait_condition_async(
+        "all 3201 paginated archived hits across 65 pages + stale cursor retry",
+        || {
+            let proj = sidebar.projection();
+            let archived_count = proj.archived.as_ref().map_or(0, |g| {
+                g.items
+                    .iter()
+                    .filter(|item| item.address.session_id.starts_with("arch-"))
+                    .count()
+            });
+            let hints_count = prefs
+                .harness_archived_hints("blocker-test")
+                .into_iter()
+                .filter(|h| h.session_id.starts_with("arch-"))
+                .count();
+            archived_count == 3201 && hints_count == 3201
+        },
+    ));
+
+    let proj = sidebar.projection();
+    let projected_ids: std::collections::BTreeSet<SessionAddress> = proj
+        .archived
+        .as_ref()
+        .expect("archived group present")
+        .items
+        .iter()
+        .map(|item| item.address.clone())
+        .collect();
+    let expected_ids: std::collections::BTreeSet<SessionAddress> = (1..=3201)
+        .map(|i| SessionAddress {
+            endpoint_id: "blocker-test".to_owned(),
+            session_id: format!("arch-{i:04}"),
+        })
+        .collect();
+    assert_eq!(projected_ids.len(), 3201);
+    assert_eq!(projected_ids, expected_ids);
+    assert!(projected_ids.contains(&SessionAddress {
+        endpoint_id: "blocker-test".to_owned(),
+        session_id: "arch-3201".to_owned(),
+    }));
+
+    let hint_ids: std::collections::BTreeSet<String> = prefs
+        .harness_archived_hints("blocker-test")
+        .into_iter()
+        .map(|h| h.session_id)
+        .collect();
+    assert_eq!(hint_ids.len(), 3201);
+    assert!(hint_ids.contains("arch-3201"));
+
+    let search_rpcs: Vec<Value> = endpoint
+        .rpcs()
+        .into_iter()
+        .filter_map(|(m, p)| (m == "thread.search" && p["query"] == "CapProbe").then_some(p))
+        .collect();
+    assert!(
+        search_rpcs
+            .iter()
+            .any(|p| p.get("after").and_then(Value::as_str) == Some("3200")),
+        "expected 65th page RPC after=3200, last few={:?}",
+        &search_rpcs[search_rpcs.len().saturating_sub(4)..]
+    );
+    assert!(
+        !search_rpcs
+            .iter()
+            .any(|p| p.get("after").and_then(Value::as_str) == Some("3201")),
+        "fixed catalog must terminate cleanly once page 65 reaches reachedEnd==true"
+    );
+
+    // Query switch during in-flight 3,201-item pagination fences stale pages so old query never overwrites new query.
+    let temp_dir_2 = std::env::temp_dir().join(format!(
+        "agentkit-paging-3201-fence-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&temp_dir_2).unwrap();
+    let prefs_path_2 = temp_dir_2.join("thread-preferences.json");
+    let endpoint_2 = BlockerTestEndpoint::new();
+    let page2_gate = RenameGate::held(Ok(()));
+    {
+        let mut guard = endpoint_2.inner.lock().unwrap();
+        guard.supports_thread_search = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "active-b", "running": false, "blank": false, "updatedAt": 100, "projections": {"asOfSeq": 1, "values": {"title": "Active Workspace"}}}),
+        ]);
+        for i in 1..=3201 {
+            let sid = format!("arch-{i:04}");
+            guard.archived_ids.push(sid.clone());
+            guard
+                .archived_titles
+                .insert(sid, format!("CapProbe Session {i:04}"));
+        }
+        guard.archived_ids.push("other-01".to_owned());
+        guard
+            .archived_titles
+            .insert("other-01".to_owned(), "SeparateQuery Entry".to_owned());
+        guard.thread_search_page2_gate = Some(Arc::clone(&page2_gate));
+    }
+    let (rt_2, runtime_2, binding_2, wake_2) = setup_binding_with_wake(&endpoint_2);
+    let prefs_2 = Arc::new(ThreadPreferences::open(&prefs_path_2, "fence-3201-scope").unwrap());
+    let sidebar_2 = {
+        let _guard = rt_2.enter();
+        SidebarWorkbenchBinding::new(
+            rt_2.handle().clone(),
+            Arc::new(NoopWakeNotifier),
+            Some(Arc::clone(&prefs_2)),
+        )
+    };
+    sidebar_2.register_run_binding(Arc::clone(&binding_2));
+    binding_2.open_initial_session("active-b").unwrap();
+    sidebar_2.set_show_archived(true);
+
+    let c_p2 = Box::pin(page2_gate.commit_done.notified());
+    sidebar_2.set_search_query("CapProbe".to_owned());
+    rt_2.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(5), c_p2)
+            .await
+            .expect("timed out waiting for CapProbe page 2 barrier");
+    });
+
+    sidebar_2.set_search_query("SeparateQuery".to_owned());
+    rt_2.block_on(wake_2.wait_condition_async(
+        "SeparateQuery settles without CapProbe contamination",
+        || {
+            sidebar_2
+                .projection()
+                .archived
+                .as_ref()
+                .is_some_and(|g| g.items.iter().any(|i| i.address.session_id == "other-01"))
+        },
+    ));
+
+    let r_p2 = Box::pin(page2_gate.receipt_returned.notified());
+    page2_gate.receipt_release.notify_one();
+    rt_2.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(5), r_p2)
+            .await
+            .expect("timed out releasing CapProbe page 2");
+    });
+    sidebar_2.set_search_query("SeparateQuery Entry".to_owned());
+    rt_2.block_on(wake_2.wait_condition_async(
+        "old 3201 query never overwrites new SeparateQuery records or hints",
+        || {
+            let followup_ran = endpoint_2
+                .rpcs()
+                .iter()
+                .any(|(m, p)| m == "thread.search" && p["query"] == "SeparateQuery Entry");
+            let hints = prefs_2.harness_archived_hints("blocker-test");
+            followup_ran
+                && hints.iter().any(|h| h.session_id == "other-01")
+                && hints.iter().all(|h| !h.session_id.starts_with("arch-"))
+        },
+    ));
+
+    // Cyclic server cursor must terminate cleanly instead of looping infinitely.
+    let temp_dir_3 = std::env::temp_dir().join(format!(
+        "agentkit-paging-cycle-guard-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&temp_dir_3).unwrap();
+    let prefs_path_3 = temp_dir_3.join("thread-preferences.json");
+    let endpoint_3 = BlockerTestEndpoint::new();
+    {
+        let mut guard = endpoint_3.inner.lock().unwrap();
+        guard.supports_thread_search = true;
+        guard.thread_search_cyclic_cursor = true;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "active-b", "running": false, "blank": false, "updatedAt": 100, "projections": {"asOfSeq": 1, "values": {"title": "Active Workspace"}}}),
+        ]);
+        for i in 1..=200 {
+            let sid = format!("cyc-{i:03}");
+            guard.archived_ids.push(sid.clone());
+            guard
+                .archived_titles
+                .insert(sid, format!("CycleProbe Session {i:03}"));
+        }
+    }
+    let (rt_3, runtime_3, binding_3, wake_3) = setup_binding_with_wake(&endpoint_3);
+    let prefs_3 = Arc::new(ThreadPreferences::open(&prefs_path_3, "cycle-scope").unwrap());
+    let sidebar_3 = {
+        let _guard = rt_3.enter();
+        SidebarWorkbenchBinding::new(
+            rt_3.handle().clone(),
+            Arc::new(NoopWakeNotifier),
+            Some(Arc::clone(&prefs_3)),
+        )
+    };
+    sidebar_3.register_run_binding(Arc::clone(&binding_3));
+    binding_3.open_initial_session("active-b").unwrap();
+    sidebar_3.set_show_archived(true);
+    sidebar_3.set_search_query("CycleProbe".to_owned());
+    rt_3.block_on(wake_3.wait_condition_async(
+        "cyclic cursor guard commits unique visited pages and exits",
+        || {
+            let count = prefs_3
+                .harness_archived_hints("blocker-test")
+                .into_iter()
+                .filter(|h| h.session_id.starts_with("cyc-"))
+                .count();
+            count == 150
+        },
+    ));
+    let cycle_rpcs = endpoint_3
+        .rpcs()
+        .into_iter()
+        .filter(|(m, p)| m == "thread.search" && p["query"] == "CycleProbe")
+        .count();
+    assert_eq!(
+        cycle_rpcs, 3,
+        "must stop once cursor 50 repeats rather than looping forever"
+    );
+
+    rt.block_on(runtime.stop()).unwrap();
+    rt_2.block_on(runtime_2.stop()).unwrap();
+    rt_3.block_on(runtime_3.stop()).unwrap();
+    std::fs::remove_dir_all(&temp_dir).unwrap();
+    std::fs::remove_dir_all(&temp_dir_2).unwrap();
+    std::fs::remove_dir_all(&temp_dir_3).unwrap();
 }
