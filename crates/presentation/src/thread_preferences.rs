@@ -4,7 +4,7 @@ use crate::{SidebarPreferenceChange, SidebarPreferencesSnapshot};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -419,35 +419,64 @@ impl ThreadPreferences {
         if hints.is_empty() {
             return Ok(());
         }
-        let normalized: Vec<HarnessArchivedHint> = hints
+        let raw: Vec<HarnessArchivedHint> = hints
             .into_iter()
             .map(Self::normalize_archived_hint)
             .collect::<Result<_>>()?;
+        let mut deduped: Vec<HarnessArchivedHint> = Vec::with_capacity(raw.len());
+        let mut dedup_idx: HashMap<(String, String), usize> = HashMap::with_capacity(raw.len());
+        for hint in raw {
+            let key = (hint.endpoint_id.clone(), hint.session_id.clone());
+            if let Some(&pos) = dedup_idx.get(&key) {
+                deduped[pos] = hint;
+            } else {
+                dedup_idx.insert(key, deduped.len());
+                deduped.push(hint);
+            }
+        }
         let mut guard = self.archived_hints.lock().expect("archived hints lock");
         if let Some(reason) = &guard.load_error {
             return Err(Error::Protocol(format!(
                 "archived hints sidecar preserved unmodified after load error: {reason}"
             )));
         }
-        let all_unchanged = guard.doc.scopes.get(&self.scope).is_some_and(|entries| {
-            normalized.iter().all(|hint| {
+        let existing_by_key: HashMap<(&str, &str), &HarnessArchivedHint> = guard
+            .doc
+            .scopes
+            .get(&self.scope)
+            .map(|entries| {
                 entries
                     .iter()
-                    .find(|e| e.endpoint_id == hint.endpoint_id && e.session_id == hint.session_id)
-                    == Some(hint)
+                    .map(|e| ((e.endpoint_id.as_str(), e.session_id.as_str()), e))
+                    .collect()
             })
-        });
+            .unwrap_or_default();
+        let all_unchanged = !existing_by_key.is_empty()
+            && deduped.iter().all(|hint| {
+                existing_by_key
+                    .get(&(hint.endpoint_id.as_str(), hint.session_id.as_str()))
+                    .copied()
+                    == Some(hint)
+            });
         if all_unchanged {
             return Ok(());
         }
         let mut next = guard.doc.clone();
         next.version = 1;
         let entries = next.scopes.entry(self.scope.clone()).or_default();
-        for hint in normalized {
-            entries.retain(|e| {
-                !(e.endpoint_id == hint.endpoint_id && e.session_id == hint.session_id)
-            });
-            entries.push(hint);
+        let mut entry_positions: HashMap<(String, String), usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ((e.endpoint_id.clone(), e.session_id.clone()), i))
+            .collect();
+        for hint in deduped {
+            let key = (hint.endpoint_id.clone(), hint.session_id.clone());
+            if let Some(&pos) = entry_positions.get(&key) {
+                entries[pos] = hint;
+            } else {
+                entry_positions.insert(key, entries.len());
+                entries.push(hint);
+            }
         }
         write_private_bytes_atomic(&self.archived_hints_path, &serde_json::to_vec(&next)?)?;
         guard.doc = next;

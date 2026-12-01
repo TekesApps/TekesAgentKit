@@ -422,66 +422,122 @@ impl SidebarSurface {
         }
     }
 
-    fn short_session_disambiguator(session_id: &str) -> String {
+    fn session_id_suffix(session_id: &str, len: usize) -> String {
         let chars: Vec<char> = session_id.chars().collect();
-        if chars.len() <= 6 {
+        if chars.len() <= len {
             session_id.to_owned()
         } else {
-            chars[chars.len() - 6..].iter().collect()
+            chars[chars.len() - len..].iter().collect()
+        }
+    }
+
+    fn disambiguator_for(
+        item: &SidebarSessionItem,
+        suffix_len: usize,
+        include_endpoint: bool,
+    ) -> String {
+        let tail = Self::session_id_suffix(&item.address.session_id, suffix_len);
+        if include_endpoint {
+            format!("{}:{tail}", item.address.endpoint_id)
+        } else {
+            tail
         }
     }
 
     fn build_group_display_titles(items: &[SidebarSessionItem]) -> Vec<String> {
-        let mut title_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut suffix_counts: BTreeMap<(&str, String), usize> = BTreeMap::new();
-        for item in items {
-            *title_counts.entry(item.title.as_str()).or_insert(0) += 1;
-            *suffix_counts
-                .entry((
-                    item.title.as_str(),
-                    Self::short_session_disambiguator(&item.address.session_id),
-                ))
-                .or_insert(0) += 1;
+        let mut by_title: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            by_title.entry(item.title.as_str()).or_default().push(idx);
         }
+
+        let char_lens: Vec<usize> = items
+            .iter()
+            .map(|item| item.address.session_id.chars().count())
+            .collect();
+        let mut suffix_lens = vec![6usize; items.len()];
+        let mut include_endpoint = vec![false; items.len()];
+
+        for indices in by_title.values() {
+            if indices.len() <= 1 {
+                continue;
+            }
+            loop {
+                let mut buckets: BTreeMap<(String, bool), Vec<usize>> = BTreeMap::new();
+                for &idx in indices {
+                    let disambig = Self::disambiguator_for(
+                        &items[idx],
+                        suffix_lens[idx],
+                        include_endpoint[idx],
+                    );
+                    buckets
+                        .entry((disambig, items[idx].archived))
+                        .or_default()
+                        .push(idx);
+                }
+
+                let mut progressed = false;
+                for bucket in buckets.into_values() {
+                    if bucket.len() <= 1 {
+                        continue;
+                    }
+                    let distinct_endpoints = bucket
+                        .iter()
+                        .map(|&idx| items[idx].address.endpoint_id.as_str())
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        > 1;
+                    if distinct_endpoints && bucket.iter().any(|&idx| !include_endpoint[idx]) {
+                        for idx in bucket {
+                            if !include_endpoint[idx] {
+                                include_endpoint[idx] = true;
+                                progressed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if bucket.iter().any(|&idx| suffix_lens[idx] < char_lens[idx]) {
+                        for idx in bucket {
+                            if suffix_lens[idx] < char_lens[idx] {
+                                suffix_lens[idx] += 1;
+                                progressed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    for idx in bucket {
+                        if !include_endpoint[idx] {
+                            include_endpoint[idx] = true;
+                            progressed = true;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        }
+
         items
             .iter()
-            .map(|item| {
-                let tail = Self::short_session_disambiguator(&item.address.session_id);
-                let duplicate_title =
-                    title_counts.get(item.title.as_str()).copied().unwrap_or(0) > 1;
-                let duplicate_tail = suffix_counts
-                    .get(&(item.title.as_str(), tail))
-                    .copied()
-                    .unwrap_or(0)
-                    > 1;
-                Self::display_title_for(item, duplicate_title, duplicate_tail)
+            .enumerate()
+            .map(|(idx, item)| {
+                let is_duplicate_title = by_title
+                    .get(item.title.as_str())
+                    .is_some_and(|indices| indices.len() > 1);
+                let base = if is_duplicate_title {
+                    let disambig =
+                        Self::disambiguator_for(item, suffix_lens[idx], include_endpoint[idx]);
+                    format!("{} \u{00b7} {disambig}", item.title)
+                } else {
+                    item.title.clone()
+                };
+                if item.archived {
+                    format!("{base} (Archived)")
+                } else {
+                    base
+                }
             })
             .collect()
-    }
-
-    fn display_title_for(
-        item: &SidebarSessionItem,
-        duplicate_title: bool,
-        duplicate_tail: bool,
-    ) -> String {
-        let base = if !duplicate_title {
-            item.title.clone()
-        } else {
-            let tail = Self::short_session_disambiguator(&item.address.session_id);
-            if duplicate_tail {
-                format!(
-                    "{} \u{00b7} {}:{}",
-                    item.title, item.address.endpoint_id, tail
-                )
-            } else {
-                format!("{} \u{00b7} {}", item.title, tail)
-            }
-        };
-        if item.archived {
-            format!("{base} (Archived)")
-        } else {
-            base
-        }
     }
 
     fn badge_for(item: &SidebarSessionItem, view_model: &SidebarViewModel) -> Option<String> {
@@ -633,6 +689,22 @@ impl SidebarSurface {
             .collect()
     }
 
+    fn default_group_archived(group: &SidebarGroup) -> bool {
+        group.key == SidebarGroupKey::Archived
+            || (!group.items.is_empty() && group.items.iter().all(|item| item.archived))
+    }
+
+    fn default_mounted_group_archived(&self, mounted: &MountedGroup) -> bool {
+        mounted.key == SidebarGroupKey::Archived
+            || (!mounted.item_keys.is_empty()
+                && mounted.item_keys.iter().all(|key| {
+                    self.key_to_id
+                        .get(key)
+                        .and_then(|addr| self.item_meta.get(addr))
+                        .is_some_and(|meta| meta.archived)
+                }))
+    }
+
     fn resolve_list_context_target(
         &self,
         host: &ContentHost,
@@ -729,6 +801,135 @@ impl SidebarSurface {
                         self.open_list_menus.remove(&group.list_menu_id);
                     }
                 }
+            }
+        }
+    }
+
+    /// Reconcile every mounted group's list-level context menu entries and open target with the live focused row.
+    pub fn sync_list_context_menus(
+        &mut self,
+        host: &mut ContentHost,
+        selected_session: Option<&SessionAddress>,
+    ) {
+        let mounted = self.mounted_groups.clone();
+        self.open_list_menus
+            .retain(|menu_id, _| mounted.iter().any(|g| &g.list_menu_id == menu_id));
+
+        for group in &mounted {
+            let live_target = self.resolve_list_context_target(host, group, selected_session);
+            let resolved_target = live_target
+                .clone()
+                .or_else(|| self.last_fallback_menu_targets.get(&group.list_id).cloned());
+            let desired_archived = live_target
+                .as_ref()
+                .and_then(|addr| self.item_meta.get(addr))
+                .map_or_else(
+                    || self.default_mounted_group_archived(group),
+                    |meta| meta.archived,
+                );
+            let is_open = host
+                .get(group.list_menu_id)
+                .and_then(|c| c.component::<MenuContent>())
+                .is_some_and(MenuContent::is_open);
+
+            if !is_open {
+                self.open_list_menus.remove(&group.list_menu_id);
+                if let Some(target) = live_target {
+                    self.last_fallback_menu_targets
+                        .insert(group.list_id, target);
+                }
+                if self
+                    .last_list_menu_archived
+                    .get(&group.list_menu_id)
+                    .copied()
+                    != Some(desired_archived)
+                    && let Some(menu) = host
+                        .get_mut(group.list_menu_id)
+                        .and_then(|c| c.component_mut::<MenuContent>())
+                    && menu
+                        .set_entries(Self::context_menu_entries(desired_archived))
+                        .is_ok()
+                {
+                    self.last_list_menu_archived
+                        .insert(group.list_menu_id, desired_archived);
+                }
+                continue;
+            }
+
+            let current_open_id = Self::list_menu_open_identity(host, group.list_menu_id);
+            match self.open_list_menus.get_mut(&group.list_menu_id) {
+                Some(open) if open.open_id.is_some() && open.open_id == current_open_id => {
+                    continue;
+                }
+                Some(open) if open.open_id.is_none() => {
+                    if current_open_id.is_some() {
+                        open.open_id = current_open_id;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
+            // Freshly opened list menu: reconcile stale entries before keeping the menu open.
+            let Some(target) = resolved_target else {
+                Self::retire_list_context_menu(host, group.list_id, group.list_menu_id);
+                self.open_list_menus.remove(&group.list_menu_id);
+                continue;
+            };
+            let Some(meta) = self.item_meta.get(&target).cloned() else {
+                Self::retire_list_context_menu(host, group.list_id, group.list_menu_id);
+                self.open_list_menus.remove(&group.list_menu_id);
+                continue;
+            };
+
+            if self
+                .last_list_menu_archived
+                .get(&group.list_menu_id)
+                .copied()
+                != Some(meta.archived)
+            {
+                let updated = host
+                    .get_mut(group.list_menu_id)
+                    .and_then(|c| c.component_mut::<MenuContent>())
+                    .is_some_and(|menu| {
+                        menu.set_entries(Self::context_menu_entries(meta.archived))
+                            .is_ok()
+                    });
+                if updated {
+                    self.last_list_menu_archived
+                        .insert(group.list_menu_id, meta.archived);
+                }
+                if let Ok(binding) = host.bind_context_menu(group.list_id, group.list_menu_id) {
+                    let _ = host.request_context_menu(binding, ContentActionSource::Keyboard);
+                }
+                let reopened_open_id = Self::list_menu_open_identity(host, group.list_menu_id);
+                let still_open = host
+                    .get(group.list_menu_id)
+                    .and_then(|c| c.component::<MenuContent>())
+                    .is_some_and(MenuContent::is_open);
+                if still_open {
+                    self.open_list_menus.insert(
+                        group.list_menu_id,
+                        OpenListMenu {
+                            open_id: reopened_open_id,
+                            list_id: group.list_id,
+                            target,
+                            archived: meta.archived,
+                        },
+                    );
+                } else {
+                    self.open_list_menus.remove(&group.list_menu_id);
+                }
+            } else {
+                self.open_list_menus.insert(
+                    group.list_menu_id,
+                    OpenListMenu {
+                        open_id: current_open_id,
+                        list_id: group.list_id,
+                        target,
+                        archived: meta.archived,
+                    },
+                );
             }
         }
     }
@@ -857,14 +1058,18 @@ impl SidebarSurface {
                     let group_stack_id = ComponentId(base + 7);
                     let disc_empty_body_id = ComponentId(base + 8);
 
+                    let default_archived = Self::default_group_archived(group);
                     if list_menu_id != SIDEBAR_CONTEXT_MENU_ID
                         && let Ok(menu) = MenuContent::context_menu(
                             "Thread actions",
-                            Self::context_menu_entries(false),
+                            Self::context_menu_entries(default_archived),
                         )
+                        && host
+                            .insert(SIDEBAR_CONTEXT_MENUS_ID, Content::new(list_menu_id, menu))
+                            .is_ok()
                     {
-                        let _ =
-                            host.insert(SIDEBAR_CONTEXT_MENUS_ID, Content::new(list_menu_id, menu));
+                        self.last_list_menu_archived
+                            .insert(list_menu_id, default_archived);
                     }
 
                     let header = Content::new(
@@ -1268,7 +1473,10 @@ impl SidebarSurface {
             let fallback_archived = fallback_target
                 .as_ref()
                 .and_then(|addr| self.item_meta.get(addr))
-                .is_some_and(|meta| meta.archived);
+                .map_or_else(
+                    || self.default_mounted_group_archived(mounted),
+                    |meta| meta.archived,
+                );
             let list_menu_open_after = host
                 .get(mounted.list_menu_id)
                 .and_then(|c| c.component::<MenuContent>())
@@ -1337,10 +1545,14 @@ impl SidebarSurface {
                 self.set_rename_visible(host, true, &meta.title);
             }
             Some([action]) if action == "archive" => {
-                out.push(SidebarIntent::ArchiveSession(address.clone()));
+                if !meta.archived {
+                    out.push(SidebarIntent::ArchiveSession(address.clone()));
+                }
             }
             Some([action]) if action == "unarchive" => {
-                out.push(SidebarIntent::UnarchiveSession(address.clone()));
+                if meta.archived {
+                    out.push(SidebarIntent::UnarchiveSession(address.clone()));
+                }
             }
             Some(_) => {}
             None => match sel.index() {
@@ -1638,7 +1850,7 @@ impl SidebarSurface {
                 }
             }
         }
-        self.observe_open_list_menus(host, selected_session);
+        self.sync_list_context_menus(host, selected_session);
         out
     }
 

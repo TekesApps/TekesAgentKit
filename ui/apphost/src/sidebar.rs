@@ -118,6 +118,16 @@ impl AgentContainerAdapter for SidebarAdapter {
         self.surface.sync(host, &view_model, width_mode);
     }
 
+    fn drain_deferred_intents(&mut self, host: &mut ContentHost, workbench: &SharedAgentWorkbench) {
+        let selected_session = workbench.active_session().or_else(|| {
+            workbench
+                .run_binding()
+                .and_then(|r| r.active_session_address())
+        });
+        self.surface
+            .sync_list_context_menus(host, selected_session.as_ref());
+    }
+
     fn handle_actions(
         &mut self,
         host: &mut ContentHost,
