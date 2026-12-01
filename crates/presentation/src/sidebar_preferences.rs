@@ -1,6 +1,6 @@
 //! Agent-owned Sidebar display preferences, separate from pin membership.
 use serde::{Deserialize, Serialize};
-use tekes_agent_contract::{Result, SessionAddress, require};
+use tekes_agent_contract::{Error, Result, SessionAddress, require};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -246,6 +246,73 @@ impl SidebarPreferences {
             )?;
         }
         Ok(())
+    }
+
+    /// Synchronizes `collapsed_folders` and `SidebarGroupKey::Folder` entries in `collapsed_groups`
+    /// when a public caller mutates only one representation relative to `expected`.
+    pub fn reconcile_folder_collapse(&self, expected: &Self) -> Result<Self> {
+        self.validate()?;
+        let expected_folders: std::collections::BTreeSet<&crate::SidebarFolderKey> =
+            expected.collapsed_folders.iter().collect();
+        let next_folders: std::collections::BTreeSet<&crate::SidebarFolderKey> =
+            self.collapsed_folders.iter().collect();
+        let expected_group_folders: std::collections::BTreeSet<&crate::SidebarFolderKey> = expected
+            .collapsed_groups
+            .iter()
+            .filter_map(|key| match key {
+                SidebarGroupKey::Folder(folder) => Some(folder),
+                _ => None,
+            })
+            .collect();
+        let next_group_folders: std::collections::BTreeSet<&crate::SidebarFolderKey> = self
+            .collapsed_groups
+            .iter()
+            .filter_map(|key| match key {
+                SidebarGroupKey::Folder(folder) => Some(folder),
+                _ => None,
+            })
+            .collect();
+
+        let mut normalized = self.clone();
+        if next_folders == next_group_folders {
+            // Already synchronized.
+        } else if next_folders == expected_folders && next_group_folders != expected_group_folders {
+            normalized.collapsed_folders = self
+                .collapsed_groups
+                .iter()
+                .filter_map(|key| match key {
+                    SidebarGroupKey::Folder(folder) => Some(folder.clone()),
+                    _ => None,
+                })
+                .collect();
+        } else if next_group_folders == expected_group_folders && next_folders != expected_folders {
+            let mut reconciled_groups =
+                Vec::with_capacity(self.collapsed_groups.len() + self.collapsed_folders.len());
+            let mut present_folders = std::collections::BTreeSet::new();
+            for key in &self.collapsed_groups {
+                match key {
+                    SidebarGroupKey::Folder(folder) => {
+                        if next_folders.contains(folder) {
+                            present_folders.insert(folder.clone());
+                            reconciled_groups.push(key.clone());
+                        }
+                    }
+                    _ => reconciled_groups.push(key.clone()),
+                }
+            }
+            for folder in &self.collapsed_folders {
+                if !present_folders.contains(folder) {
+                    reconciled_groups.push(SidebarGroupKey::Folder(folder.clone()));
+                }
+            }
+            normalized.collapsed_groups = reconciled_groups;
+        } else {
+            return Err(Error::Protocol(
+                "conflicting Sidebar collapsed_folders and collapsed_groups".into(),
+            ));
+        }
+        normalized.validate()?;
+        Ok(normalized)
     }
 }
 

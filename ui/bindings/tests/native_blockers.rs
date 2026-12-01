@@ -10,10 +10,14 @@ use std::{
     time::Duration,
 };
 use tekes_agent_contract::*;
-use tekes_agent_presentation::{ComposerDestination, RunController, RunScope};
+use tekes_agent_presentation::{
+    ComposerDestination, RunController, RunScope, SidebarGroupBy, SidebarPreferences,
+    ThreadPreferences,
+};
 use tekes_agent_session::{MemoryProjectionStore, SessionRuntime};
 use tekes_agent_ui_bindings::{
-    ComposerQuoteRequest, NoopWakeNotifier, RunWorkbenchBinding, UiWakeNotifier,
+    ComposerQuoteRequest, NoopWakeNotifier, RunWorkbenchBinding, SidebarWorkbenchBinding,
+    UiWakeNotifier,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -78,6 +82,7 @@ impl RenameGate {
 }
 
 struct EndpointState {
+    identity: String,
     rpcs: Vec<(String, Value)>,
     journal_txs: BTreeMap<String, mpsc::UnboundedSender<Result<Value>>>,
     journal_txs_by_conn: BTreeMap<(usize, String), mpsc::UnboundedSender<Result<Value>>>,
@@ -89,6 +94,8 @@ struct EndpointState {
     custom_items: Option<Vec<Value>>,
     control_projections: Vec<Value>,
     archived_ids: Vec<String>,
+    archived_titles: BTreeMap<String, String>,
+    supports_thread_search: bool,
     use_workspace_stream: bool,
     rename_seq: i64,
     reject_rename: bool,
@@ -126,6 +133,7 @@ impl BlockerTestEndpoint {
         );
         Self {
             inner: Arc::new(Mutex::new(EndpointState {
+                identity: "blocker-test".to_owned(),
                 rpcs: Vec::new(),
                 journal_txs: BTreeMap::new(),
                 journal_txs_by_conn: BTreeMap::new(),
@@ -137,6 +145,8 @@ impl BlockerTestEndpoint {
                 custom_items: None,
                 control_projections: Vec::new(),
                 archived_ids: Vec::new(),
+                archived_titles: BTreeMap::new(),
+                supports_thread_search: false,
                 use_workspace_stream: false,
                 rename_seq: 10,
                 reject_rename: false,
@@ -207,6 +217,7 @@ impl BlockerTestEndpoint {
 }
 
 struct TestSessionEndpoint {
+    identity: String,
     conn: usize,
     host: HostDescription,
     source: BlockerTestEndpoint,
@@ -228,10 +239,15 @@ impl EndpointConnector for BlockerTestEndpoint {
             "session-control-sync",
             "session-inventory-sync",
         ];
-        if self.inner.lock().unwrap().use_workspace_stream {
-            caps.push("workspace-sync");
-        }
+        let identity = {
+            let guard = self.inner.lock().unwrap();
+            if guard.use_workspace_stream {
+                caps.push("workspace-sync");
+            }
+            guard.identity.clone()
+        };
         Ok(Arc::new(TestSessionEndpoint {
+            identity,
             conn,
             host: serde_json::from_value(json!({
                 "protocolVersion": 4,
@@ -251,7 +267,7 @@ impl EndpointConnector for BlockerTestEndpoint {
 #[async_trait]
 impl SessionEndpoint for TestSessionEndpoint {
     fn identity(&self) -> &str {
-        "blocker-test"
+        &self.identity
     }
     fn host(&self) -> &HostDescription {
         &self.host
@@ -260,7 +276,7 @@ impl SessionEndpoint for TestSessionEndpoint {
         self.source.supports_recovery.load(Ordering::Acquire)
     }
     fn capabilities(&self) -> EndpointCapabilities {
-        EndpointCapabilities::methods(&[
+        let mut methods = vec![
             "session.prompt",
             "session.cancel",
             "session.updateQueue",
@@ -273,7 +289,11 @@ impl SessionEndpoint for TestSessionEndpoint {
             "approvals.policy",
             "approvals.mode",
             "approvals.select",
-        ])
+        ];
+        if self.source.inner.lock().unwrap().supports_thread_search {
+            methods.push("thread.search");
+        }
+        EndpointCapabilities::methods(&methods)
     }
     async fn follow(&self, target: StreamTarget) -> Result<FrameStream> {
         match target {
@@ -578,11 +598,33 @@ impl SessionEndpoint for TestSessionEndpoint {
                 let reject_archive = {
                     let mut guard = self.source.inner.lock().unwrap();
                     if !deferred && !guard.reject_archive {
+                        let captured_title = guard
+                            .custom_items
+                            .as_ref()
+                            .and_then(|items| items.iter().find(|item| item["sessionId"] == sid))
+                            .and_then(|item| {
+                                item["projections"]["values"]["title"]
+                                    .as_str()
+                                    .or_else(|| item["title"].as_str())
+                                    .map(str::to_owned)
+                            });
+                        if let Some(title) = captured_title {
+                            guard.archived_titles.insert(sid.clone(), title);
+                        }
                         if let Some(items) = guard.custom_items.as_mut() {
                             items.retain(|item| item["sessionId"] != sid);
                         }
                         if !guard.archived_ids.iter().any(|id| id == &sid) {
-                            guard.archived_ids.push(sid);
+                            guard.archived_ids.push(sid.clone());
+                        }
+                        if guard.supports_thread_search
+                            && let Some(tx) = guard.inventory_tx.clone()
+                        {
+                            let _ = tx.send(Ok(json!({
+                                "type": "remove",
+                                "generation": "g",
+                                "sessionId": sid
+                            })));
                         }
                     }
                     guard.reject_archive
@@ -608,12 +650,71 @@ impl SessionEndpoint for TestSessionEndpoint {
                     return Err(Error::Remote(format!("session-not-found: {sid}").into()));
                 }
                 guard.archived_ids.retain(|id| id != &sid);
+                let restored_title = guard.archived_titles.remove(&sid);
+                let restored_item = {
+                    let mut obj = json!({"sessionId": sid, "running": false, "blank": false, "updatedAt": 25});
+                    if let Some(title) = restored_title {
+                        obj["title"] = Value::String(title);
+                    }
+                    obj
+                };
                 if let Some(items) = guard.custom_items.as_mut()
                     && !items.iter().any(|item| item["sessionId"] == sid)
                 {
-                    items.push(json!({"sessionId": sid, "running": false, "blank": false, "updatedAt": 25}));
+                    items.push(restored_item.clone());
+                }
+                if guard.supports_thread_search
+                    && let Some(tx) = guard.inventory_tx.clone()
+                {
+                    let _ = tx.send(Ok(json!({
+                        "type": "upsert",
+                        "generation": "g",
+                        "session": restored_item
+                    })));
                 }
                 Ok(json!({ "sessionId": sid }))
+            }
+            "thread.search" => {
+                let guard = self.source.inner.lock().unwrap();
+                if !guard.supports_thread_search {
+                    return Err(unsupported("thread.search"));
+                }
+                let query = payload["query"].as_str().unwrap_or("").trim();
+                if query.is_empty() {
+                    return Err(Error::Remote("invalid-query".into()));
+                }
+                let visibility = payload["visibility"].as_str().unwrap_or("active");
+                let session_filter = payload.get("sessionId").and_then(Value::as_str);
+                let query_lower = query.to_lowercase();
+                let mut results = Vec::new();
+                if matches!(visibility, "archived" | "all") {
+                    for sid in &guard.archived_ids {
+                        if session_filter.is_some_and(|filter| filter != sid) {
+                            continue;
+                        }
+                        let Some(title) = guard.archived_titles.get(sid) else {
+                            continue;
+                        };
+                        if title.to_lowercase().contains(&query_lower) {
+                            let exact = title.eq_ignore_ascii_case(query);
+                            results.push(json!({
+                                "session_id": sid,
+                                "title": title,
+                                "updated_at": "2026-12-01T01:00:00.000Z",
+                                "archived": true,
+                                "as_of_seq": 2,
+                                "score": if exact { 3000 } else { 2000 },
+                                "match_class": if exact { "exact" } else { "prefix" }
+                            }));
+                        }
+                    }
+                }
+                Ok(json!({
+                    "format": 1,
+                    "catalogDigest": "sha256-0000000000000000000000000000000000000000000000000000000000000000",
+                    "reachedEnd": true,
+                    "results": results
+                }))
             }
             "session.selectModel" | "approvals.select" => Ok(json!({ "ok": true })),
             "session.prompt" => Ok(json!({ "accepted": true })),
@@ -4302,4 +4403,489 @@ fn archive_in_flight_reselection_before_first_disconnect_retires_before_conn2_op
     assert!(runtime.inspect(|s| s.sessions["a"].journal_error.is_none()));
 
     rt.block_on(runtime.stop()).unwrap();
+}
+
+#[test]
+fn pending_rename_matches_across_grouped_and_flat_sidebar_views_with_nested_authoritative_title() {
+    let endpoint = BlockerTestEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "a", "running": false, "blank": false, "updatedAt": 10, "projections": {"asOfSeq": 1, "values": {"title": "Baseline nested title"}}}),
+            json!({"sessionId": "b", "running": false, "blank": false, "updatedAt": 20, "projections": {"asOfSeq": 1, "values": {"title": "Other thread"}}}),
+        ]);
+    }
+    let reject_gate = RenameGate::held(Err("title-invalid".to_owned()));
+    let stale_gate = RenameGate::held(Ok(()));
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.rename_gates.insert(
+            "Rejected pending title".to_owned(),
+            Arc::clone(&reject_gate),
+        );
+        guard
+            .rename_gates
+            .insert("Stale pending title".to_owned(), Arc::clone(&stale_gate));
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let runtime = rt.block_on(async {
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "blocker-test",
+            Arc::new(endpoint.clone()),
+        ));
+        runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
+        runtime
+    });
+    let controller =
+        rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
+    let wake: Arc<dyn UiWakeNotifier> = Arc::new(NoopWakeNotifier);
+    let binding = {
+        let _guard = rt.enter();
+        RunWorkbenchBinding::new(
+            "blocker-test",
+            Arc::clone(&runtime),
+            controller,
+            rt.handle().clone(),
+            Arc::clone(&wake),
+        )
+    };
+    let sidebar = {
+        let _guard = rt.enter();
+        SidebarWorkbenchBinding::new(rt.handle().clone(), wake, None)
+    };
+    sidebar.register_run_binding(Arc::clone(&binding));
+
+    let grouped_title = |group_by: SidebarGroupBy| -> Option<String> {
+        sidebar.set_group_by(group_by);
+        sidebar
+            .projection()
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .find(|item| item.address.session_id == "a")
+            .map(|item| item.title.clone())
+    };
+    let flat_row_title = || -> Option<String> {
+        binding
+            .sidebar_rows()
+            .into_iter()
+            .find(|r| r.session_id == "a")
+            .map(|r| r.title)
+    };
+
+    assert_eq!(flat_row_title().as_deref(), Some("Baseline nested title"));
+    assert_eq!(
+        grouped_title(SidebarGroupBy::Folder).as_deref(),
+        Some("Baseline nested title")
+    );
+    assert_eq!(
+        grouped_title(SidebarGroupBy::None).as_deref(),
+        Some("Baseline nested title")
+    );
+
+    // 1. In-flight rename held behind barrier appears immediately in flat AND grouped views.
+    binding.rename_session("a", "Rejected pending title".to_owned());
+    rt.block_on(reject_gate.commit_done.notified());
+    assert_eq!(flat_row_title().as_deref(), Some("Rejected pending title"));
+    assert_eq!(
+        grouped_title(SidebarGroupBy::Folder).as_deref(),
+        Some("Rejected pending title")
+    );
+    assert_eq!(
+        grouped_title(SidebarGroupBy::None).as_deref(),
+        Some("Rejected pending title")
+    );
+
+    // 2. Rejection reverts both flat and grouped views to authoritative nested title.
+    reject_gate.receipt_release.notify_one();
+    wait_until("rejected rename reverts in flat & grouped", || {
+        binding.session_error("a").is_some()
+            && flat_row_title().as_deref() == Some("Baseline nested title")
+            && grouped_title(SidebarGroupBy::Folder).as_deref() == Some("Baseline nested title")
+            && grouped_title(SidebarGroupBy::None).as_deref() == Some("Baseline nested title")
+    });
+
+    // 3. Held older rename vs newer confirmed rename: both views show newer title and ignore late stale receipt.
+    binding.rename_session("a", "Stale pending title".to_owned());
+    rt.block_on(stale_gate.commit_done.notified());
+    assert_eq!(
+        grouped_title(SidebarGroupBy::Folder).as_deref(),
+        Some("Stale pending title")
+    );
+    binding.rename_session("a", "Final nested title".to_owned());
+    wait_until("newer rename commits in flat & grouped", || {
+        flat_row_title().as_deref() == Some("Final nested title")
+            && grouped_title(SidebarGroupBy::Folder).as_deref() == Some("Final nested title")
+            && grouped_title(SidebarGroupBy::None).as_deref() == Some("Final nested title")
+    });
+    let commits_before_stale = endpoint.inner.lock().unwrap().rename_commits.len();
+    stale_gate.receipt_release.notify_one();
+    rt.block_on(stale_gate.receipt_returned.notified());
+    assert_eq!(flat_row_title().as_deref(), Some("Final nested title"));
+    assert_eq!(
+        grouped_title(SidebarGroupBy::Folder).as_deref(),
+        Some("Final nested title")
+    );
+    assert_eq!(
+        grouped_title(SidebarGroupBy::None).as_deref(),
+        Some("Final nested title")
+    );
+    assert!(endpoint.inner.lock().unwrap().rename_commits.len() >= commits_before_stale);
+    let _ = SidebarPreferences::default();
+    rt.block_on(runtime.stop()).unwrap();
+}
+
+#[test]
+fn native_style_archived_sessions_appear_in_sidebar_persist_across_reopen_reconnect_and_unarchive()
+{
+    let temp_dir =
+        std::env::temp_dir().join(format!("agentkit-native-archive-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let prefs_path = temp_dir.join("thread-preferences.json");
+
+    let endpoint = BlockerTestEndpoint::new();
+    {
+        let mut guard = endpoint.inner.lock().unwrap();
+        guard.supports_thread_search = true;
+        guard.use_workspace_stream = false;
+        guard.custom_items = Some(vec![
+            json!({"sessionId": "a", "cwd": "/work/alpha", "running": false, "blank": false, "updatedAt": 100, "projections": {"asOfSeq": 2, "values": {"title": "Alpha Secret"}}}),
+            json!({"sessionId": "b", "cwd": "/work/beta", "running": false, "blank": false, "updatedAt": 200, "projections": {"asOfSeq": 2, "values": {"title": "Beta Stay"}}}),
+        ]);
+    }
+    let addr_a = SessionAddress {
+        endpoint_id: "blocker-test".to_owned(),
+        session_id: "a".to_owned(),
+    };
+
+    // Session lifetime 1: archive A while staying on B, confirm in Archived, survive reconnect.
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runtime = rt.block_on(async {
+            let runtime = Arc::new(SessionRuntime::spawn(
+                "blocker-test",
+                Arc::new(endpoint.clone()),
+            ));
+            runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
+            runtime
+        });
+        let controller =
+            rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "test-scope").unwrap());
+        let wake: Arc<dyn UiWakeNotifier> = Arc::new(NoopWakeNotifier);
+        let binding = {
+            let _guard = rt.enter();
+            RunWorkbenchBinding::new(
+                "blocker-test",
+                Arc::clone(&runtime),
+                controller,
+                rt.handle().clone(),
+                Arc::clone(&wake),
+            )
+        };
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(rt.handle().clone(), wake, Some(Arc::clone(&prefs)))
+        };
+        sidebar.register_run_binding(Arc::clone(&binding));
+        binding.open_initial_session("b").unwrap();
+        sidebar.set_show_archived(true);
+
+        sidebar.archive_session(&addr_a);
+        wait_until("A archived and visible in Archived group", || {
+            let rpc_done = endpoint
+                .rpcs()
+                .iter()
+                .any(|(m, p)| m == "session.archive" && p["sessionId"] == "a")
+                && !binding.has_pending_archive_op("a");
+            let proj = sidebar.projection();
+            let in_active = proj
+                .groups
+                .iter()
+                .flat_map(|g| &g.items)
+                .any(|i| i.address == addr_a);
+            let in_archived = proj.archived.as_ref().is_some_and(|g| {
+                g.items
+                    .iter()
+                    .any(|i| i.address == addr_a && i.title == "Alpha Secret")
+            });
+            rpc_done && !in_active && in_archived
+        });
+        assert_eq!(
+            binding
+                .active_session_address()
+                .map(|a| a.session_id)
+                .as_deref(),
+            Some("b")
+        );
+        assert!(
+            endpoint
+                .journal_opens()
+                .into_iter()
+                .all(|(_, sid)| sid != "a"),
+            "displaying archived A must not open its journal"
+        );
+
+        let search_rpcs_before = endpoint
+            .rpcs()
+            .iter()
+            .filter(|(m, _)| m == "thread.search")
+            .count();
+        rt.block_on(runtime.reconnect()).unwrap();
+        wait_until("A verified via thread.search after reconnect", || {
+            let search_rpcs_now = endpoint
+                .rpcs()
+                .iter()
+                .filter(|(m, _)| m == "thread.search")
+                .count();
+            let proj = sidebar.projection();
+            search_rpcs_now > search_rpcs_before
+                && proj.archived.as_ref().is_some_and(|g| {
+                    g.items
+                        .iter()
+                        .any(|i| i.address == addr_a && i.title == "Alpha Secret")
+                })
+        });
+        assert!(
+            endpoint
+                .journal_opens()
+                .into_iter()
+                .all(|(_, sid)| sid != "a")
+        );
+        rt.block_on(runtime.stop()).unwrap();
+    }
+
+    // Session lifetime 2: fresh reopen with same ThreadPreferences discovers A in Archived and unarchives it.
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runtime = rt.block_on(async {
+            let runtime = Arc::new(SessionRuntime::spawn(
+                "blocker-test",
+                Arc::new(endpoint.clone()),
+            ));
+            runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
+            runtime
+        });
+        let controller =
+            rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "test-scope").unwrap());
+        let wake: Arc<dyn UiWakeNotifier> = Arc::new(NoopWakeNotifier);
+        let binding = {
+            let _guard = rt.enter();
+            RunWorkbenchBinding::new(
+                "blocker-test",
+                Arc::clone(&runtime),
+                controller,
+                rt.handle().clone(),
+                Arc::clone(&wake),
+            )
+        };
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(rt.handle().clone(), wake, Some(Arc::clone(&prefs)))
+        };
+        sidebar.register_run_binding(Arc::clone(&binding));
+        binding.open_initial_session("b").unwrap();
+
+        wait_until("A appears in Archived after fresh reopen", || {
+            let proj = sidebar.projection();
+            proj.show_archived
+                && proj.archived.as_ref().is_some_and(|g| {
+                    g.items
+                        .iter()
+                        .any(|i| i.address == addr_a && i.title == "Alpha Secret")
+                })
+        });
+        assert!(
+            endpoint
+                .journal_opens()
+                .into_iter()
+                .all(|(_, sid)| sid != "a"),
+            "fresh reopen discovering archived A must not open its journal"
+        );
+
+        sidebar.unarchive_session(&addr_a);
+        wait_until("A restored to active groups after unarchive", || {
+            let rpc_done = endpoint
+                .rpcs()
+                .iter()
+                .any(|(m, p)| m == "session.unarchive" && p["sessionId"] == "a")
+                && !binding.has_pending_archive_op("a");
+            let proj = sidebar.projection();
+            let in_active = proj
+                .groups
+                .iter()
+                .flat_map(|g| &g.items)
+                .any(|i| i.address == addr_a && i.title == "Alpha Secret");
+            let in_archived = proj
+                .archived
+                .as_ref()
+                .is_some_and(|g| g.items.iter().any(|i| i.address == addr_a));
+            rpc_done && in_active && !in_archived
+        });
+        assert_eq!(
+            binding
+                .active_session_address()
+                .map(|a| a.session_id)
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(binding.session_error("a"), None);
+        assert_eq!(binding.session_error("b"), None);
+        assert_eq!(
+            endpoint
+                .rpcs()
+                .iter()
+                .filter(|(m, p)| m == "session.archive" && p["sessionId"] == "a")
+                .count(),
+            1
+        );
+        assert_eq!(
+            endpoint
+                .rpcs()
+                .iter()
+                .filter(|(m, p)| m == "session.unarchive" && p["sessionId"] == "a")
+                .count(),
+            1
+        );
+        rt.block_on(runtime.stop()).unwrap();
+    }
+
+    std::fs::remove_dir_all(&temp_dir).unwrap();
+}
+
+#[test]
+fn dual_endpoint_same_session_id_archive_and_unarchive_are_isolated_by_full_address() {
+    // [fixture] Dual controlled endpoints share the same sessionId ("shared-id").
+    let ep_a = BlockerTestEndpoint::new();
+    ep_a.inner.lock().unwrap().identity = "ep-a".to_owned();
+    ep_a.inner.lock().unwrap().supports_thread_search = true;
+    ep_a.inner.lock().unwrap().custom_items = Some(vec![
+        json!({"sessionId": "shared-id", "cwd": "/work/a", "running": false, "blank": false, "updatedAt": 100, "projections": {"asOfSeq": 2, "values": {"title": "Endpoint A Shared"}}}),
+    ]);
+
+    let ep_b = BlockerTestEndpoint::new();
+    ep_b.inner.lock().unwrap().identity = "ep-b".to_owned();
+    ep_b.inner.lock().unwrap().supports_thread_search = true;
+    ep_b.inner.lock().unwrap().custom_items = Some(vec![
+        json!({"sessionId": "shared-id", "cwd": "/work/b", "running": false, "blank": false, "updatedAt": 200, "projections": {"asOfSeq": 2, "values": {"title": "Endpoint B Shared"}}}),
+    ]);
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("agentkit-dual-archive-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let prefs =
+        Arc::new(ThreadPreferences::open(temp_dir.join("prefs.json"), "dual-scope").unwrap());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (rt_a, rt_b) = rt.block_on(async {
+        let a = Arc::new(SessionRuntime::spawn("ep-a", Arc::new(ep_a.clone())));
+        let b = Arc::new(SessionRuntime::spawn("ep-b", Arc::new(ep_b.clone())));
+        a.wait_ready(Duration::from_secs(2)).await.unwrap();
+        b.wait_ready(Duration::from_secs(2)).await.unwrap();
+        (a, b)
+    });
+    let ctrl_a = rt.block_on(async { Arc::new(RunController::new(Arc::clone(&rt_a)).unwrap()) });
+    let ctrl_b = rt.block_on(async { Arc::new(RunController::new(Arc::clone(&rt_b)).unwrap()) });
+    let wake: Arc<dyn UiWakeNotifier> = Arc::new(NoopWakeNotifier);
+    let (bind_a, bind_b, sidebar) = {
+        let _guard = rt.enter();
+        (
+            RunWorkbenchBinding::new(
+                "ep-a",
+                Arc::clone(&rt_a),
+                ctrl_a,
+                rt.handle().clone(),
+                Arc::clone(&wake),
+            ),
+            RunWorkbenchBinding::new(
+                "ep-b",
+                Arc::clone(&rt_b),
+                ctrl_b,
+                rt.handle().clone(),
+                Arc::clone(&wake),
+            ),
+            SidebarWorkbenchBinding::new(rt.handle().clone(), wake, Some(Arc::clone(&prefs))),
+        )
+    };
+    sidebar.register_run_binding(Arc::clone(&bind_a));
+    sidebar.register_run_binding(Arc::clone(&bind_b));
+    sidebar.set_show_archived(true);
+
+    let addr_a = SessionAddress {
+        endpoint_id: "ep-a".to_owned(),
+        session_id: "shared-id".to_owned(),
+    };
+    let addr_b = SessionAddress {
+        endpoint_id: "ep-b".to_owned(),
+        session_id: "shared-id".to_owned(),
+    };
+
+    sidebar.archive_session(&addr_a);
+    wait_until("only ep-a shared-id archived", || {
+        let rpc_done = ep_a
+            .rpcs()
+            .iter()
+            .any(|(m, p)| m == "session.archive" && p["sessionId"] == "shared-id")
+            && !bind_a.has_pending_archive_op("shared-id");
+        let proj = sidebar.projection();
+        let archived_a = proj
+            .archived
+            .as_ref()
+            .is_some_and(|g| g.items.iter().any(|i| i.address == addr_a));
+        let archived_b = proj
+            .archived
+            .as_ref()
+            .is_some_and(|g| g.items.iter().any(|i| i.address == addr_b));
+        let active_b = proj
+            .groups
+            .iter()
+            .flat_map(|g| &g.items)
+            .any(|i| i.address == addr_b);
+        rpc_done && archived_a && !archived_b && active_b
+    });
+    assert!(
+        ep_b.rpcs()
+            .iter()
+            .all(|(m, _)| m != "session.archive" && m != "session.unarchive")
+    );
+
+    sidebar.unarchive_session(&addr_a);
+    wait_until("ep-a shared-id unarchived without touching ep-b", || {
+        let rpc_done = ep_a
+            .rpcs()
+            .iter()
+            .any(|(m, p)| m == "session.unarchive" && p["sessionId"] == "shared-id")
+            && !bind_a.has_pending_archive_op("shared-id");
+        let proj = sidebar.projection();
+        let active_a = proj
+            .groups
+            .iter()
+            .flat_map(|g| &g.items)
+            .any(|i| i.address == addr_a);
+        let active_b = proj
+            .groups
+            .iter()
+            .flat_map(|g| &g.items)
+            .any(|i| i.address == addr_b);
+        let archived_empty = proj.archived.as_ref().is_none_or(|g| g.items.is_empty());
+        rpc_done && active_a && active_b && archived_empty
+    });
+    assert_eq!(
+        ep_a.rpcs()
+            .iter()
+            .filter(|(m, p)| m == "session.unarchive" && p["sessionId"] == "shared-id")
+            .count(),
+        1
+    );
+    assert!(
+        ep_b.rpcs()
+            .iter()
+            .all(|(m, _)| m != "session.archive" && m != "session.unarchive")
+    );
+
+    rt.block_on(rt_a.stop()).unwrap();
+    rt.block_on(rt_b.stop()).unwrap();
+    std::fs::remove_dir_all(&temp_dir).unwrap();
 }

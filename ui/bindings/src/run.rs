@@ -9,9 +9,10 @@ use std::{
 };
 use tekes_agent_contract::{ComposerAnnotation, PromptMode, Result, SessionAddress};
 use tekes_agent_presentation::{
-    ActionablePrompt, ComposerArtifact, ComposerDestination, RunController, RunScope, RunSnapshot,
-    SidebarEndpointSource, SidebarPreferences, SidebarProjection, SummaryFacts, TranscriptDocument,
-    canonical_session_title, project_sidebar, thread_activity,
+    ActionablePrompt, ComposerArtifact, ComposerDestination, HarnessArchivedHint, RunController,
+    RunScope, RunSnapshot, SidebarEndpointSource, SidebarPreferences, SidebarProjection,
+    SummaryFacts, ThreadPreferences, TranscriptDocument, canonical_session_title,
+    normalize_timestamp_ms, project_sidebar, thread_activity,
 };
 use tekes_agent_session::{
     ConnectionState, MemoryProjectionStore, SessionHistoryLease, SessionProjection, SessionRuntime,
@@ -186,6 +187,16 @@ struct PendingArchiveOp {
     start_epoch: u64,
 }
 
+#[derive(Clone, Debug)]
+struct ArchivedSessionRecord {
+    summary: Value,
+    has_queryable_title: bool,
+    verified_epoch: Option<u64>,
+    verifying_epoch: Option<u64>,
+    confirmed_in_process: bool,
+    confirmed_absent_or_archived_in_runtime: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct SessionSidebarOpTracking {
     latest_op_id: u64,
@@ -236,7 +247,11 @@ struct RunUiState {
     local_pins: BTreeSet<String>,
     pending_renames: BTreeMap<String, PendingRename>,
     pending_archive_ops: BTreeMap<String, PendingArchiveOp>,
+    pending_archive_summaries: BTreeMap<String, (Value, bool)>,
     uncertain_archives: BTreeMap<String, UncertainArchive>,
+    archived_records: BTreeMap<String, ArchivedSessionRecord>,
+    archived_search_gen: u64,
+    archived_hint_store: Option<Arc<ThreadPreferences>>,
     rename_op_tracking: BTreeMap<String, SessionSidebarOpTracking>,
     archive_op_tracking: BTreeMap<String, SessionSidebarOpTracking>,
     next_sidebar_op_id: u64,
@@ -640,7 +655,11 @@ impl RunWorkbenchBinding {
             local_pins: BTreeSet::new(),
             pending_renames: BTreeMap::new(),
             pending_archive_ops: BTreeMap::new(),
+            pending_archive_summaries: BTreeMap::new(),
             uncertain_archives: BTreeMap::new(),
+            archived_records: BTreeMap::new(),
+            archived_search_gen: 0,
+            archived_hint_store: None,
             rename_op_tracking: BTreeMap::new(),
             archive_op_tracking: BTreeMap::new(),
             next_sidebar_op_id: 0,
@@ -674,7 +693,10 @@ impl RunWorkbenchBinding {
                             break;
                         }
                         if let Some(ui_strong) = ui_weak.upgrade() {
-                            reconcile_uncertain_archives(&runtime_w, &ui_strong);
+                            reconcile_uncertain_archives(
+                                &runtime_w,
+                                &ui_strong,
+                            );
                             try_spawn_history_acquire(
                                 &runtime_w,
                                 &controller_w,
@@ -684,6 +706,12 @@ impl RunWorkbenchBinding {
                             );
                             reconcile_uncertain_cancels(&runtime_w, &ui_strong);
                             reconcile_sidebar_overrides(&runtime_w, &ui_strong);
+                            reconcile_archived_records(
+                                &runtime_w,
+                                &ui_strong,
+                                &wake_clone,
+                                &handle_w,
+                            );
                         } else {
                             break;
                         }
@@ -749,6 +777,183 @@ impl RunWorkbenchBinding {
     pub fn supports_harness_unarchive(&self) -> bool {
         self.runtime
             .inspect(|s| s.endpoint_capabilities.supports("session.unarchive"))
+    }
+
+    pub(crate) fn attach_archived_hint_store(&self, store: Arc<ThreadPreferences>) {
+        let endpoint_id = self.endpoint_id();
+        let hints = store.harness_archived_hints(&endpoint_id);
+        {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            guard.archived_hint_store = Some(store);
+            for hint in hints {
+                if guard.archived_records.contains_key(&hint.session_id) {
+                    continue;
+                }
+                let (summary, has_queryable_title) = build_archived_summary(
+                    &hint.session_id,
+                    hint.title.as_deref(),
+                    hint.cwd.as_deref(),
+                    hint.folder.as_deref(),
+                    hint.updated_at_ms,
+                    None,
+                );
+                guard.archived_records.insert(
+                    hint.session_id,
+                    ArchivedSessionRecord {
+                        summary,
+                        has_queryable_title,
+                        verified_epoch: None,
+                        verifying_epoch: None,
+                        confirmed_in_process: false,
+                        confirmed_absent_or_archived_in_runtime: true,
+                    },
+                );
+            }
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        reconcile_archived_records(&self.runtime, &self.ui, &self.wake, &self.handle);
+        self.wake.wake();
+    }
+
+    pub fn is_harness_archived(&self, session_id: &str) -> bool {
+        let (present, runtime_archived) = self
+            .runtime
+            .inspect(|store| authoritative_archived_info(store, session_id));
+        if runtime_archived {
+            return true;
+        }
+        if present {
+            return false;
+        }
+        let guard = self.ui.lock().expect("run ui lock");
+        guard
+            .archived_records
+            .get(session_id)
+            .is_some_and(|record| record.confirmed_in_process || record.verified_epoch.is_some())
+    }
+
+    pub fn search_archived_threads(&self, query: &str) {
+        let trimmed = truncated_search_query(query.trim());
+        if trimmed.is_empty() {
+            return;
+        }
+        let (is_ready, epoch, supported) = self.runtime.inspect(|s| {
+            (
+                s.connection == ConnectionState::Ready && s.ready(),
+                s.connection_epoch,
+                s.endpoint_capabilities.supports("thread.search"),
+            )
+        });
+        if !is_ready || !supported {
+            return;
+        }
+        let search_gen = {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            guard.archived_search_gen = guard.archived_search_gen.saturating_add(1);
+            guard.archived_search_gen
+        };
+        let query_owned = trimmed.to_owned();
+        let runtime = Arc::clone(&self.runtime);
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            let rpc_id = format!("archived-search-{}", uuid::Uuid::new_v4());
+            let payload = json!({
+                "query": query_owned,
+                "visibility": "archived",
+                "limit": 50,
+            });
+            let Ok(value) = runtime
+                .call_at_epoch(epoch, "thread.search", payload, &rpc_id)
+                .await
+            else {
+                return;
+            };
+            let Some(results) = value.get("results").and_then(Value::as_array) else {
+                return;
+            };
+            let (current_epoch, active_ids): (u64, BTreeSet<String>) = runtime.inspect(|store| {
+                let active = results
+                    .iter()
+                    .filter_map(|item| item.get("session_id").and_then(Value::as_str))
+                    .filter(|sid| {
+                        let (present, archived) = authoritative_archived_info(store, sid);
+                        present && !archived
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                (store.connection_epoch, active)
+            });
+            if current_epoch != epoch {
+                return;
+            }
+            let (hint_store, hints_to_save, changed) = {
+                let mut guard = ui.lock().expect("run ui lock");
+                if guard.archived_search_gen != search_gen {
+                    return;
+                }
+                let endpoint_id = guard.endpoint_id.clone();
+                let mut hints_to_save = Vec::new();
+                let mut changed = false;
+                for item in results {
+                    if item.get("archived").and_then(Value::as_bool) != Some(true) {
+                        continue;
+                    }
+                    let Some(sid) = item
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if active_ids.contains(sid) {
+                        continue;
+                    }
+                    let title = item.get("title").and_then(Value::as_str);
+                    let updated_ms = item
+                        .get("updated_at")
+                        .and_then(Value::as_str)
+                        .and_then(parse_rfc3339_ms)
+                        .unwrap_or(0);
+                    let existing_summary =
+                        guard.archived_records.get(sid).map(|r| r.summary.clone());
+                    let (summary, has_queryable_title) = build_archived_summary(
+                        sid,
+                        title,
+                        None,
+                        None,
+                        updated_ms,
+                        existing_summary.as_ref(),
+                    );
+                    let hint = hint_from_archived_summary(&endpoint_id, sid, &summary);
+                    hints_to_save.push(hint);
+                    guard.archived_records.insert(
+                        sid.to_owned(),
+                        ArchivedSessionRecord {
+                            summary,
+                            has_queryable_title,
+                            verified_epoch: Some(epoch),
+                            verifying_epoch: None,
+                            confirmed_in_process: true,
+                            confirmed_absent_or_archived_in_runtime: true,
+                        },
+                    );
+                    changed = true;
+                }
+                if changed {
+                    guard.revision = guard.revision.saturating_add(1);
+                }
+                (guard.archived_hint_store.clone(), hints_to_save, changed)
+            };
+            if let Some(store) = hint_store {
+                for hint in hints_to_save {
+                    let _ = store.record_harness_archived_hint(hint);
+                }
+            }
+            if changed {
+                wake.wake();
+            }
+        });
     }
 
     pub fn ui_revision(&self) -> u64 {
@@ -1536,15 +1741,23 @@ impl RunWorkbenchBinding {
     }
 
     fn submit_archive_transition(&self, session_id: &str, target: ArchiveTargetState) {
-        let (start_epoch, (present, archived)) = self.runtime.inspect(|store| {
-            (
-                store.connection_epoch,
-                authoritative_archived_info(store, session_id),
-            )
-        });
+        let (start_epoch, (present, archived), pre_archive_summary, has_archived_record) = {
+            let guard = self.ui.lock().expect("run ui lock");
+            let has_record = guard.archived_records.contains_key(session_id);
+            let pending_renames = guard.pending_renames.clone();
+            drop(guard);
+            let (epoch, info, pre_archive) = self.runtime.inspect(|store| {
+                let info = authoritative_archived_info(store, session_id);
+                let pre = (target == ArchiveTargetState::Archived)
+                    .then(|| pre_archive_summary_from_snapshot(store, &pending_renames, session_id))
+                    .flatten();
+                (store.connection_epoch, info, pre)
+            });
+            (epoch, info, pre_archive, has_record)
+        };
         let should_stage_optimistic = match target {
             ArchiveTargetState::Archived => present && !archived,
-            ArchiveTargetState::Active => archived,
+            ArchiveTargetState::Active => archived || (!present && has_archived_record),
         };
         let (op_id, start_error_seq) = {
             let mut guard = self.ui.lock().expect("run ui lock");
@@ -1556,6 +1769,13 @@ impl RunWorkbenchBinding {
                 .map_or(0, |entry| entry.seq);
             begin_sidebar_op(&mut guard.archive_op_tracking, session_id, op_id);
             guard.uncertain_archives.remove(session_id);
+            if let Some(summary) = pre_archive_summary {
+                guard
+                    .pending_archive_summaries
+                    .insert(session_id.to_owned(), summary);
+            } else if target == ArchiveTargetState::Active {
+                guard.pending_archive_summaries.remove(session_id);
+            }
             if should_stage_optimistic {
                 guard.pending_archive_ops.insert(
                     session_id.to_owned(),
@@ -1587,14 +1807,30 @@ impl RunWorkbenchBinding {
                 }
             };
             match result {
-                Ok(_) => {
-                    let (current_epoch, (present, archived)) = runtime.inspect(|store| {
-                        (
-                            store.connection_epoch,
-                            authoritative_archived_info(store, &sid),
-                        )
-                    });
-                    let retired_lease = {
+                Ok(response) => {
+                    let pending_renames_snapshot = {
+                        let guard = ui.lock().expect("run ui lock");
+                        guard.pending_renames.clone()
+                    };
+                    let (current_epoch, (present, archived), refreshed_pre_archive) = runtime
+                        .inspect(|store| {
+                            (
+                                store.connection_epoch,
+                                authoritative_archived_info(store, &sid),
+                                (target == ArchiveTargetState::Archived)
+                                    .then(|| {
+                                        pre_archive_summary_from_snapshot(
+                                            store,
+                                            &pending_renames_snapshot,
+                                            &sid,
+                                        )
+                                    })
+                                    .flatten(),
+                            )
+                        });
+                    let mut hints_to_save = Vec::new();
+                    let mut hint_to_remove: Option<(String, String)> = None;
+                    let (hint_store, retired_lease) = {
                         let mut guard = ui.lock().expect("run ui lock");
                         guard.uncertain_archives.remove(&sid);
                         let is_latest =
@@ -1612,6 +1848,46 @@ impl RunWorkbenchBinding {
                                 });
                             if should_retire {
                                 guard.pending_archive_ops.remove(&sid);
+                            }
+                            match target {
+                                ArchiveTargetState::Archived => {
+                                    if let Some(refreshed) = refreshed_pre_archive {
+                                        guard
+                                            .pending_archive_summaries
+                                            .insert(sid.clone(), refreshed);
+                                    } else if let Some(pending) =
+                                        guard.pending_renames.get(&sid).cloned()
+                                        && let Some((summary, has_queryable)) =
+                                            guard.pending_archive_summaries.get_mut(&sid)
+                                    {
+                                        let (updated, updated_queryable) = build_archived_summary(
+                                            &sid,
+                                            Some(&pending.title),
+                                            summary.get("cwd").and_then(Value::as_str),
+                                            summary.get("folder").and_then(Value::as_str),
+                                            normalize_timestamp_ms(
+                                                summary["updatedAt"].as_f64().unwrap_or(0.0),
+                                            ),
+                                            Some(summary),
+                                        );
+                                        *summary = updated;
+                                        *has_queryable = updated_queryable;
+                                    }
+                                    hints_to_save = record_confirmed_archive_locked(
+                                        &mut guard,
+                                        &sid,
+                                        Some(&response),
+                                        current_epoch,
+                                        !present || archived,
+                                    );
+                                }
+                                ArchiveTargetState::Active => {
+                                    let endpoint_id = guard.endpoint_id.clone();
+                                    if present && !archived {
+                                        guard.archived_records.remove(&sid);
+                                    }
+                                    hint_to_remove = Some((endpoint_id, sid.clone()));
+                                }
                             }
                             clear_session_error_if_not_newer_locked(
                                 &mut guard,
@@ -1634,9 +1910,10 @@ impl RunWorkbenchBinding {
                             None
                         };
                         guard.revision = guard.revision.saturating_add(1);
-                        lease
+                        (guard.archived_hint_store.clone(), lease)
                     };
                     drop(retired_lease);
+                    persist_archive_hints(hint_store.as_deref(), hints_to_save, hint_to_remove);
                 }
                 Err(err) => {
                     let prefix = match target {
@@ -1649,11 +1926,23 @@ impl RunWorkbenchBinding {
                             | tekes_agent_contract::Error::Transport(_)
                             | tekes_agent_contract::Error::Timeout
                     );
-                    let already_confirmed = is_uncertain
-                        && runtime.inspect(|store| {
-                            authoritative_archive_target_confirmed(store, &sid, target, start_epoch)
-                        });
-                    let retired_lease = {
+                    let (current_epoch, present, archived, already_confirmed) = if is_uncertain {
+                        runtime.inspect(|store| {
+                            let (p, a) = authoritative_archived_info(store, &sid);
+                            let conf = authoritative_archive_target_confirmed(
+                                store,
+                                &sid,
+                                target,
+                                start_epoch,
+                            );
+                            (store.connection_epoch, p, a, conf)
+                        })
+                    } else {
+                        (start_epoch, false, false, false)
+                    };
+                    let mut hints_to_save = Vec::new();
+                    let mut hint_to_remove: Option<(String, String)> = None;
+                    let (hint_store, retired_lease) = {
                         let mut guard = ui.lock().expect("run ui lock");
                         let is_latest =
                             finish_sidebar_op(&mut guard.archive_op_tracking, &sid, op_id);
@@ -1669,6 +1958,24 @@ impl RunWorkbenchBinding {
                         if already_confirmed {
                             guard.uncertain_archives.remove(&sid);
                             if is_latest {
+                                match target {
+                                    ArchiveTargetState::Archived => {
+                                        hints_to_save = record_confirmed_archive_locked(
+                                            &mut guard,
+                                            &sid,
+                                            None,
+                                            current_epoch,
+                                            !present || archived,
+                                        );
+                                    }
+                                    ArchiveTargetState::Active => {
+                                        let endpoint_id = guard.endpoint_id.clone();
+                                        if present && !archived {
+                                            guard.archived_records.remove(&sid);
+                                        }
+                                        hint_to_remove = Some((endpoint_id, sid.clone()));
+                                    }
+                                }
                                 clear_session_error_if_not_newer_locked(
                                     &mut guard,
                                     &sid,
@@ -1681,7 +1988,7 @@ impl RunWorkbenchBinding {
                                 None
                             };
                             guard.revision = guard.revision.saturating_add(1);
-                            lease
+                            (guard.archived_hint_store.clone(), lease)
                         } else if is_latest {
                             if is_uncertain {
                                 let uncertain = UncertainArchive {
@@ -1707,21 +2014,25 @@ impl RunWorkbenchBinding {
                                 guard.revision = guard.revision.saturating_add(1);
                             } else {
                                 guard.uncertain_archives.remove(&sid);
+                                if !guard.archive_op_tracking.contains_key(&sid) {
+                                    guard.pending_archive_summaries.remove(&sid);
+                                }
                                 record_session_error_locked(
                                     &mut guard,
                                     &sid,
                                     Some(format!("{prefix}: {err}")),
                                 );
                             }
-                            None
+                            (None, None)
                         } else {
                             if changed {
                                 guard.revision = guard.revision.saturating_add(1);
                             }
-                            None
+                            (None, None)
                         }
                     };
                     drop(retired_lease);
+                    persist_archive_hints(hint_store.as_deref(), hints_to_save, hint_to_remove);
                     if is_uncertain && !already_confirmed {
                         reconcile_uncertain_archives(&runtime, &ui);
                     }
@@ -2027,12 +2338,19 @@ impl RunWorkbenchBinding {
     }
 
     pub fn effective_sidebar_snapshot(&self) -> MemoryProjectionStore {
-        let (endpoint_id, pending_renames, pending_archive_ops) = {
+        let (endpoint_id, pending_renames, pending_archive_ops, archived_records) = {
             let ui = self.ui.lock().expect("run ui lock");
             (
                 ui.endpoint_id.clone(),
                 ui.pending_renames.clone(),
                 ui.pending_archive_ops.clone(),
+                ui.archived_records
+                    .iter()
+                    .filter(|(_, record)| {
+                        record.confirmed_in_process || record.verified_epoch.is_some()
+                    })
+                    .map(|(sid, record)| (sid.clone(), record.clone()))
+                    .collect::<Vec<_>>(),
             )
         };
         let mut store = (*self.runtime.snapshot()).clone();
@@ -2052,6 +2370,28 @@ impl RunWorkbenchBinding {
                 .then_some((id.clone(), pending.target))
             })
             .collect();
+        for (sid, record) in archived_records {
+            if !record.confirmed_in_process && record.verified_epoch != Some(store.connection_epoch)
+            {
+                continue;
+            }
+            if store
+                .sessions
+                .get(&sid)
+                .and_then(|projection| projection.summary.as_ref())
+                .is_some()
+            {
+                continue;
+            }
+            store.sessions.entry(sid.clone()).or_default().summary = Some(record.summary);
+            if !store
+                .archived_session_ids
+                .iter()
+                .any(|existing| existing == &sid)
+            {
+                store.archived_session_ids.push(sid);
+            }
+        }
         let connection_epoch = store.connection_epoch;
         for (id, projection) in &mut store.sessions {
             let auth_title = authoritative_title_info(projection);
@@ -2064,6 +2404,14 @@ impl RunWorkbenchBinding {
                 && let Some(summary) = &mut projection.summary
             {
                 summary["title"] = Value::String(pending.title.clone());
+                if let Some(values) = summary
+                    .get_mut("projections")
+                    .and_then(|p| p.get_mut("values"))
+                    .and_then(Value::as_object_mut)
+                {
+                    values.remove("title");
+                    values.remove("sessionTitle");
+                }
                 projection.projections.remove("title");
             }
         }
@@ -2594,11 +2942,11 @@ fn pending_rename_is_retired_fields(
         return true;
     };
     if let Some(confirmed_seq) = pending.confirmed_seq
-        && current_seq.is_some_and(|seq| seq >= confirmed_seq)
+        && let Some(seq) = current_seq
     {
-        return true;
+        return seq >= confirmed_seq;
     }
-    if current_seq > pending.baseline_seq {
+    if current_seq > pending.baseline_seq && current_title != pending.baseline_title {
         return true;
     }
     !pending.in_flight
@@ -2998,28 +3346,31 @@ fn reconcile_uncertain_archives(runtime: &SessionRuntime, ui: &Mutex<RunUiState>
             .map(|(sid, ua)| (sid.clone(), *ua))
             .collect()
     };
-    let (ready, outcomes) = runtime.inspect(|store| {
+    let (ready, current_epoch, outcomes) = runtime.inspect(|store| {
         if store.connection != ConnectionState::Ready || !store.ready() {
-            return (false, Vec::new());
+            return (false, store.connection_epoch, Vec::new());
         }
-        let outcomes: Vec<(String, UncertainArchive, bool)> = pending
+        let outcomes: Vec<(String, UncertainArchive, bool, bool, bool)> = pending
             .into_iter()
             .map(|(sid, ua)| {
+                let (present, auth_archived) = authoritative_archived_info(store, &sid);
                 let confirmed =
                     authoritative_archive_target_confirmed(store, &sid, ua.target, ua.start_epoch);
-                (sid, ua, confirmed)
+                (sid, ua, confirmed, present, auth_archived)
             })
             .collect();
-        (true, outcomes)
+        (true, store.connection_epoch, outcomes)
     });
     if !ready {
         return false;
     }
     let mut retired_leases = Vec::new();
+    let mut hints_to_save = Vec::new();
+    let mut hint_to_remove: Option<(String, String)> = None;
     let mut changed = false;
-    {
+    let hint_store = {
         let mut guard = ui.lock().expect("run ui lock");
-        for (sid, ua, confirmed) in outcomes {
+        for (sid, ua, confirmed, present, auth_archived) in outcomes {
             if guard.uncertain_archives.get(&sid) != Some(&ua) {
                 continue;
             }
@@ -3030,10 +3381,26 @@ fn reconcile_uncertain_archives(runtime: &SessionRuntime, ui: &Mutex<RunUiState>
                 }) {
                     guard.session_errors.remove(&sid);
                 }
-                if ua.target == ArchiveTargetState::Archived
-                    && let Some(lease) = retire_session_history_lease_locked(&mut guard, &sid)
-                {
-                    retired_leases.push(lease);
+                match ua.target {
+                    ArchiveTargetState::Archived => {
+                        hints_to_save.extend(record_confirmed_archive_locked(
+                            &mut guard,
+                            &sid,
+                            None,
+                            current_epoch,
+                            !present || auth_archived,
+                        ));
+                        if let Some(lease) = retire_session_history_lease_locked(&mut guard, &sid) {
+                            retired_leases.push(lease);
+                        }
+                    }
+                    ArchiveTargetState::Active => {
+                        if present && !auth_archived {
+                            guard.archived_records.remove(&sid);
+                        }
+                        let endpoint_id = guard.endpoint_id.clone();
+                        hint_to_remove = Some((endpoint_id, sid));
+                    }
                 }
                 changed = true;
             }
@@ -3041,8 +3408,10 @@ fn reconcile_uncertain_archives(runtime: &SessionRuntime, ui: &Mutex<RunUiState>
         if changed {
             guard.revision = guard.revision.saturating_add(1);
         }
-    }
+        changed.then(|| guard.archived_hint_store.clone()).flatten()
+    };
     drop(retired_leases);
+    persist_archive_hints(hint_store.as_deref(), hints_to_save, hint_to_remove);
     changed
 }
 
@@ -3406,6 +3775,504 @@ async fn create_session_async(
     Ok(session_id)
 }
 
+fn truncated_search_query(title: &str) -> &str {
+    const MAX_BYTES: usize = 256;
+    if title.len() <= MAX_BYTES {
+        return title;
+    }
+    let mut end = MAX_BYTES;
+    while end > 0 && !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    &title[..end]
+}
+
+fn extract_explicit_title(projection: &SessionProjection, summary: &Value) -> Option<String> {
+    let projected = projection
+        .projections
+        .get("title")
+        .map(|v| &v.value)
+        .or_else(|| {
+            summary
+                .get("projections")
+                .and_then(|p| p.get("values"))
+                .and_then(|values| {
+                    values
+                        .get("title")
+                        .or_else(|| values.get("sessionTitle").and_then(|st| st.get("title")))
+                })
+        });
+    match projected {
+        Some(val) => val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        None => summary
+            .get("title")
+            .or_else(|| summary.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    }
+}
+
+fn build_archived_summary(
+    session_id: &str,
+    title: Option<&str>,
+    cwd: Option<&str>,
+    folder: Option<&str>,
+    updated_at_ms: i64,
+    base: Option<&Value>,
+) -> (Value, bool) {
+    let mut summary = base
+        .and_then(|v| v.as_object().cloned())
+        .map(Value::Object)
+        .unwrap_or_else(|| json!({}));
+    summary["sessionId"] = Value::String(session_id.to_owned());
+    summary["status"] = Value::String("archived".to_owned());
+    summary["running"] = Value::Bool(false);
+    if updated_at_ms > 0 {
+        summary["updatedAt"] = json!(updated_at_ms);
+    } else if summary.get("updatedAt").is_none() {
+        summary["updatedAt"] = json!(0);
+    }
+    if let Some(cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        summary["cwd"] = Value::String(cwd.to_owned());
+    }
+    if let Some(folder) = folder.map(str::trim).filter(|s| !s.is_empty()) {
+        summary["folder"] = Value::String(folder.to_owned());
+    }
+    if let Some(values) = summary
+        .get_mut("projections")
+        .and_then(|p| p.get_mut("values"))
+        .and_then(Value::as_object_mut)
+    {
+        values.remove("title");
+        values.remove("sessionTitle");
+    }
+    let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(title) = clean_title {
+        summary["title"] = Value::String(title.to_owned());
+    } else if let Some(obj) = summary.as_object_mut() {
+        obj.remove("title");
+        obj.remove("name");
+    }
+    (summary, clean_title.is_some())
+}
+
+fn pre_archive_summary_from_snapshot(
+    store: &MemoryProjectionStore,
+    pending_renames: &BTreeMap<String, PendingRename>,
+    session_id: &str,
+) -> Option<(Value, bool)> {
+    let projection = store.sessions.get(session_id)?;
+    let summary = projection.summary.as_ref()?;
+    let auth_title = authoritative_title_info(projection);
+    let pending_title = pending_renames
+        .get(session_id)
+        .filter(|pending| {
+            !pending_rename_is_retired_fields(
+                pending,
+                store.connection_epoch,
+                auth_title.as_ref().map(|(t, s)| (t.as_str(), *s)),
+            )
+        })
+        .map(|pending| pending.title.clone());
+    let title = pending_title.or_else(|| extract_explicit_title(projection, summary));
+    let cwd = summary.get("cwd").and_then(Value::as_str);
+    let folder = summary.get("folder").and_then(Value::as_str);
+    let updated_at_ms = normalize_timestamp_ms(summary["updatedAt"].as_f64().unwrap_or(0.0));
+    Some(build_archived_summary(
+        session_id,
+        title.as_deref(),
+        cwd,
+        folder,
+        updated_at_ms,
+        Some(summary),
+    ))
+}
+
+fn hint_from_archived_summary(
+    endpoint_id: &str,
+    session_id: &str,
+    summary: &Value,
+) -> HarnessArchivedHint {
+    HarnessArchivedHint {
+        endpoint_id: endpoint_id.to_owned(),
+        session_id: session_id.to_owned(),
+        title: summary
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        cwd: summary
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        folder: summary
+            .get("folder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        updated_at_ms: normalize_timestamp_ms(summary["updatedAt"].as_f64().unwrap_or(0.0)),
+    }
+}
+
+fn record_confirmed_archive_locked(
+    guard: &mut RunUiState,
+    primary_sid: &str,
+    response: Option<&Value>,
+    epoch: u64,
+    primary_absent_or_archived: bool,
+) -> Vec<HarnessArchivedHint> {
+    let mut archived_ids: Vec<String> = response
+        .and_then(|v| v.get("archivedSessionIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if archived_ids.is_empty() || !archived_ids.iter().any(|id| id == primary_sid) {
+        archived_ids.push(primary_sid.to_owned());
+    }
+    let pre_summary = guard.pending_archive_summaries.remove(primary_sid);
+    let endpoint_id = guard.endpoint_id.clone();
+    let mut hints = Vec::with_capacity(archived_ids.len());
+    for id in archived_ids {
+        let absent_or_archived = if id == primary_sid {
+            primary_absent_or_archived
+        } else {
+            true
+        };
+        let (summary, has_queryable_title) = if id == primary_sid {
+            if let Some(captured) = pre_summary.clone() {
+                captured
+            } else if let Some(existing) = guard.archived_records.get(&id) {
+                (existing.summary.clone(), existing.has_queryable_title)
+            } else {
+                build_archived_summary(&id, None, None, None, 0, None)
+            }
+        } else if let Some(existing) = guard.archived_records.get(&id) {
+            (existing.summary.clone(), existing.has_queryable_title)
+        } else {
+            build_archived_summary(&id, None, None, None, 0, None)
+        };
+        hints.push(hint_from_archived_summary(&endpoint_id, &id, &summary));
+        guard.archived_records.insert(
+            id,
+            ArchivedSessionRecord {
+                summary,
+                has_queryable_title,
+                verified_epoch: Some(epoch),
+                verifying_epoch: None,
+                confirmed_in_process: true,
+                confirmed_absent_or_archived_in_runtime: absent_or_archived,
+            },
+        );
+    }
+    hints
+}
+
+fn persist_archive_hints(
+    store: Option<&ThreadPreferences>,
+    to_save: Vec<HarnessArchivedHint>,
+    to_remove: Option<(String, String)>,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    if let Some((endpoint_id, session_id)) = to_remove {
+        let _ = store.remove_harness_archived_hint(&endpoint_id, &session_id);
+    }
+    for hint in to_save {
+        let _ = store.record_harness_archived_hint(hint);
+    }
+}
+
+fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let (date_part, rest) = trimmed.split_once(['T', 't'])?;
+    let mut date_it = date_part.split('-');
+    let year: i64 = date_it.next()?.parse().ok()?;
+    let month: i64 = date_it.next()?.parse().ok()?;
+    let day: i64 = date_it.next()?.parse().ok()?;
+    if date_it.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (time_part, offset_secs) = if let Some(stripped) = rest.strip_suffix(['Z', 'z']) {
+        (stripped, 0i64)
+    } else if let Some(idx) = rest.rfind(['+', '-']) {
+        let (t, off) = rest.split_at(idx);
+        let sign = if off.starts_with('+') { 1i64 } else { -1i64 };
+        let (hh, mm) = off[1..].split_once(':')?;
+        let oh: i64 = hh.parse().ok()?;
+        let om: i64 = mm.parse().ok()?;
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        (t, sign * (oh * 3600 + om * 60))
+    } else {
+        return None;
+    };
+
+    let (hms, frac_ms) = match time_part.split_once('.') {
+        Some((hms, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut ms = 0i64;
+            let bytes = frac.as_bytes();
+            for i in 0..3 {
+                let digit = bytes.get(i).map(|b| i64::from(b - b'0')).unwrap_or(0);
+                ms = ms * 10 + digit;
+            }
+            (hms, ms)
+        }
+        None => (time_part, 0i64),
+    };
+    let mut hms_it = hms.split(':');
+    let hour: i64 = hms_it.next()?.parse().ok()?;
+    let minute: i64 = hms_it.next()?.parse().ok()?;
+    let second: i64 = hms_it.next()?.parse().ok()?;
+    if hms_it.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
+    Some(secs * 1000 + frac_ms)
+}
+
+fn reconcile_archived_records(
+    runtime: &Arc<SessionRuntime>,
+    ui: &Arc<Mutex<RunUiState>>,
+    wake: &Arc<dyn UiWakeNotifier>,
+    handle: &Handle,
+) {
+    let candidate_ids: Vec<String> = {
+        let guard = ui.lock().expect("run ui lock");
+        if guard.dropped || guard.archived_records.is_empty() {
+            return;
+        }
+        guard.archived_records.keys().cloned().collect()
+    };
+    let (is_ready, epoch, supports_search, runtime_states) = runtime.inspect(|store| {
+        let states: Vec<(String, bool, bool)> = candidate_ids
+            .iter()
+            .map(|sid| {
+                let (present, archived) = authoritative_archived_info(store, sid);
+                (sid.clone(), present, archived)
+            })
+            .collect();
+        (
+            store.connection == ConnectionState::Ready && store.ready(),
+            store.connection_epoch,
+            store.endpoint_capabilities.supports("thread.search"),
+            states,
+        )
+    });
+
+    let mut to_remove_hints = Vec::new();
+    let mut to_verify = Vec::new();
+    let (hint_store, changed) = {
+        let mut guard = ui.lock().expect("run ui lock");
+        if guard.dropped {
+            return;
+        }
+        let mut changed = false;
+        let endpoint_id = guard.endpoint_id.clone();
+        for (sid, present, auth_archived) in runtime_states {
+            if !present || auth_archived {
+                if let Some(record) = guard.archived_records.get_mut(&sid) {
+                    record.confirmed_absent_or_archived_in_runtime = true;
+                }
+            } else {
+                let should_prune = !guard.pending_archive_ops.contains_key(&sid)
+                    && !guard.uncertain_archives.contains_key(&sid)
+                    && guard.archived_records.get(&sid).is_some_and(|record| {
+                        record.confirmed_absent_or_archived_in_runtime
+                            || record.verified_epoch != Some(epoch)
+                    });
+                if should_prune && guard.archived_records.remove(&sid).is_some() {
+                    to_remove_hints.push((endpoint_id.clone(), sid));
+                    changed = true;
+                }
+            }
+        }
+        if is_ready && supports_search {
+            for (sid, record) in &mut guard.archived_records {
+                if record.verified_epoch == Some(epoch) || record.verifying_epoch == Some(epoch) {
+                    continue;
+                }
+                if record.has_queryable_title {
+                    if let Some(title) = record.summary.get("title").and_then(Value::as_str) {
+                        let query = truncated_search_query(title.trim());
+                        if !query.is_empty() {
+                            record.verifying_epoch = Some(epoch);
+                            to_verify.push((sid.clone(), query.to_owned()));
+                        }
+                    }
+                } else if record.confirmed_in_process {
+                    record.verified_epoch = Some(epoch);
+                }
+            }
+        }
+        if changed {
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        (guard.archived_hint_store.clone(), changed)
+    };
+
+    if let Some(store) = hint_store.as_deref() {
+        for (endpoint_id, sid) in to_remove_hints {
+            let _ = store.remove_harness_archived_hint(&endpoint_id, &sid);
+        }
+    }
+    if changed {
+        wake.wake();
+    }
+    if to_verify.is_empty() {
+        return;
+    }
+
+    let runtime = Arc::clone(runtime);
+    let ui = Arc::clone(ui);
+    let wake = Arc::clone(wake);
+    handle.spawn(async move {
+        let mut any_changed = false;
+        for (sid, query) in to_verify {
+            let still_same_epoch = runtime.inspect(|store| {
+                store.connection == ConnectionState::Ready
+                    && store.ready()
+                    && store.connection_epoch == epoch
+            });
+            if !still_same_epoch {
+                break;
+            }
+            let rpc_id = format!("verify-archived-{}", uuid::Uuid::new_v4());
+            let payload = json!({
+                "query": query,
+                "sessionId": sid,
+                "visibility": "archived",
+                "limit": 10,
+            });
+            let result = runtime
+                .call_at_epoch(epoch, "thread.search", payload, &rpc_id)
+                .await;
+            let same_epoch = runtime.inspect(|store| store.connection_epoch == epoch);
+            if !same_epoch {
+                break;
+            }
+            match result {
+                Ok(value) => {
+                    let matched = value
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter().find(|item| {
+                                item.get("session_id").and_then(Value::as_str) == Some(sid.as_str())
+                                    && item.get("archived").and_then(Value::as_bool) == Some(true)
+                            })
+                        });
+                    let mut hint_to_save = None;
+                    let mut hint_to_remove = None;
+                    let hint_store = {
+                        let mut guard = ui.lock().expect("run ui lock");
+                        let endpoint_id = guard.endpoint_id.clone();
+                        if let Some(item) = matched {
+                            if let Some(existing) = guard.archived_records.get(&sid) {
+                                let existing_summary = existing.summary.clone();
+                                let title = item.get("title").and_then(Value::as_str);
+                                let updated_ms = item
+                                    .get("updated_at")
+                                    .and_then(Value::as_str)
+                                    .and_then(parse_rfc3339_ms)
+                                    .unwrap_or(0);
+                                let (summary, has_queryable_title) = build_archived_summary(
+                                    &sid,
+                                    title,
+                                    None,
+                                    None,
+                                    updated_ms,
+                                    Some(&existing_summary),
+                                );
+                                hint_to_save =
+                                    Some(hint_from_archived_summary(&endpoint_id, &sid, &summary));
+                                let existing_absent =
+                                    existing.confirmed_absent_or_archived_in_runtime;
+                                guard.archived_records.insert(
+                                    sid.clone(),
+                                    ArchivedSessionRecord {
+                                        summary,
+                                        has_queryable_title,
+                                        verified_epoch: Some(epoch),
+                                        verifying_epoch: None,
+                                        confirmed_in_process: true,
+                                        confirmed_absent_or_archived_in_runtime: existing_absent,
+                                    },
+                                );
+                                guard.revision = guard.revision.saturating_add(1);
+                                any_changed = true;
+                            }
+                        } else if !guard.pending_archive_ops.contains_key(&sid)
+                            && !guard.uncertain_archives.contains_key(&sid)
+                            && guard.archived_records.get(&sid).is_some_and(|r| {
+                                r.verifying_epoch == Some(epoch) && r.verified_epoch != Some(epoch)
+                            })
+                        {
+                            guard.archived_records.remove(&sid);
+                            hint_to_remove = Some((endpoint_id, sid.clone()));
+                            guard.revision = guard.revision.saturating_add(1);
+                            any_changed = true;
+                        } else if let Some(record) = guard.archived_records.get_mut(&sid)
+                            && record.verifying_epoch == Some(epoch)
+                        {
+                            record.verifying_epoch = None;
+                        }
+                        guard.archived_hint_store.clone()
+                    };
+                    persist_archive_hints(
+                        hint_store.as_deref(),
+                        hint_to_save.into_iter().collect(),
+                        hint_to_remove,
+                    );
+                }
+                Err(_) => {
+                    let mut guard = ui.lock().expect("run ui lock");
+                    if let Some(record) = guard.archived_records.get_mut(&sid)
+                        && record.verifying_epoch == Some(epoch)
+                    {
+                        record.verifying_epoch = None;
+                    }
+                }
+            }
+        }
+        if any_changed {
+            wake.wake();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3546,5 +4413,62 @@ mod tests {
         reconcile_sidebar_overrides(&runtime, &binding.ui);
         assert_eq!(binding.ui_revision(), rev_before);
         rt.block_on(runtime.stop()).unwrap();
+    }
+
+    #[test]
+    fn parse_rfc3339_and_query_truncation_preserve_utc_and_utf8_boundaries() {
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_ms("2026-12-01T01:49:39.572Z"),
+            parse_rfc3339_ms("2026-12-01T09:49:39.572+08:00")
+        );
+        let chinese = "中文测试".repeat(40);
+        let truncated = truncated_search_query(&chinese);
+        assert!(truncated.len() <= 256);
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn pending_rename_survives_unrelated_as_of_seq_bumps_until_confirmed_seq() {
+        let mut pending = PendingRename {
+            op_id: 1,
+            title: "Beta Manual Rename".to_owned(),
+            start_epoch: 1,
+            baseline_seq: Some(3),
+            baseline_title: "UI_B_MANUAL".to_owned(),
+            confirmed_seq: None,
+            in_flight: true,
+        };
+        assert!(!pending_rename_is_retired_fields(
+            &pending,
+            1,
+            Some(("UI_B_MANUAL", Some(11))),
+        ));
+        pending.confirmed_seq = Some(12);
+        pending.in_flight = false;
+        assert!(!pending_rename_is_retired_fields(
+            &pending,
+            1,
+            Some(("Auto Title Before Confirmed Seq", Some(11))),
+        ));
+        assert!(pending_rename_is_retired_fields(
+            &pending,
+            1,
+            Some(("Beta Manual Rename", Some(12))),
+        ));
+        let external = PendingRename {
+            op_id: 2,
+            title: "Local Draft".to_owned(),
+            start_epoch: 1,
+            baseline_seq: Some(3),
+            baseline_title: "UI_B_MANUAL".to_owned(),
+            confirmed_seq: None,
+            in_flight: true,
+        };
+        assert!(pending_rename_is_retired_fields(
+            &external,
+            1,
+            Some(("External Authoritative Title", Some(11))),
+        ));
     }
 }
