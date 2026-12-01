@@ -12,7 +12,7 @@ use tekes_agent_presentation::{
     SidebarEndpointSource, SidebarGroupBy, SidebarGroupKey, SidebarPreferenceChange,
     SidebarPreferences, SidebarProjection, SidebarSort, ThreadPreferences, project_sidebar,
 };
-use tekes_agent_session::SessionRuntime;
+use tekes_agent_session::{ProjectionSubscription, SessionRuntime};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
@@ -126,13 +126,51 @@ impl SidebarWorkbenchBinding {
         harness_kind: impl Into<String>,
         run_binding: Arc<RunWorkbenchBinding>,
     ) {
+        if let Some(store) = &self.preferences_store {
+            run_binding.attach_archived_hint_store(Arc::clone(store));
+        }
         let endpoint_id = run_binding.endpoint_id();
         let endpoint_label = endpoint_label.into();
         let harness_kind = harness_kind.into();
         let runtime: Arc<SessionRuntime> = Arc::clone(run_binding.runtime());
-        let mut rx = runtime.subscribe();
+        let rx = runtime.subscribe();
         let state_clone = Arc::clone(&self.state);
         let wake_clone = Arc::clone(&self.wake);
+        let prefs_clone = self.preferences_store.clone();
+        let initial_ready = runtime.inspect(|s| (s.ready(), s.connection_epoch));
+
+        let spawn_watcher =
+            |mut rx: ProjectionSubscription,
+             runtime_w: Arc<SessionRuntime>,
+             run_w: Arc<RunWorkbenchBinding>,
+             state_w: Arc<Mutex<SidebarBindingState>>,
+             wake_w: Arc<dyn UiWakeNotifier>,
+             prefs_w: Option<Arc<ThreadPreferences>>,
+             (mut last_ready, mut last_epoch): (bool, u64)| {
+                self.handle.spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        let (ready, epoch) = runtime_w.inspect(|s| (s.ready(), s.connection_epoch));
+                        let became_ready_epoch = ready && (!last_ready || epoch != last_epoch);
+                        last_ready = ready;
+                        last_epoch = epoch;
+                        let (query, fallback_show_archived) = {
+                            let mut g = state_w.lock().expect("sidebar state lock");
+                            g.revision = g.revision.saturating_add(1);
+                            (g.search_query.clone(), g.fallback_preferences.show_archived)
+                        };
+                        if became_ready_epoch && !query.trim().is_empty() {
+                            let show_archived =
+                                prefs_w.as_ref().map_or(fallback_show_archived, |p| {
+                                    p.sidebar_preferences().preferences.show_archived
+                                });
+                            if show_archived {
+                                run_w.search_archived_threads(query.trim());
+                            }
+                        }
+                        wake_w.wake();
+                    }
+                })
+            };
 
         {
             let mut guard = self.state.lock().expect("sidebar state lock");
@@ -144,17 +182,17 @@ impl SidebarWorkbenchBinding {
                 let same_binding = Arc::ptr_eq(&existing.run_binding, &run_binding);
                 existing.endpoint_label = endpoint_label;
                 existing.harness_kind = harness_kind;
-                existing.run_binding = run_binding;
+                existing.run_binding = Arc::clone(&run_binding);
                 if !same_binding {
-                    let watcher = self.handle.spawn(async move {
-                        while rx.changed().await.is_ok() {
-                            {
-                                let mut g = state_clone.lock().expect("sidebar state lock");
-                                g.revision = g.revision.saturating_add(1);
-                            }
-                            wake_clone.wake();
-                        }
-                    });
+                    let watcher = spawn_watcher(
+                        rx,
+                        runtime,
+                        run_binding,
+                        state_clone,
+                        wake_clone,
+                        prefs_clone,
+                        initial_ready,
+                    );
                     guard.watchers.push(watcher);
                 }
                 guard.revision = guard.revision.saturating_add(1);
@@ -166,17 +204,17 @@ impl SidebarWorkbenchBinding {
                 endpoint_id,
                 endpoint_label,
                 harness_kind,
+                run_binding: Arc::clone(&run_binding),
+            });
+            let watcher = spawn_watcher(
+                rx,
+                runtime,
                 run_binding,
-            });
-            let watcher = self.handle.spawn(async move {
-                while rx.changed().await.is_ok() {
-                    {
-                        let mut g = state_clone.lock().expect("sidebar state lock");
-                        g.revision = g.revision.saturating_add(1);
-                    }
-                    wake_clone.wake();
-                }
-            });
+                state_clone,
+                wake_clone,
+                prefs_clone,
+                initial_ready,
+            );
             guard.watchers.push(watcher);
             guard.revision = guard.revision.saturating_add(1);
         }
@@ -245,15 +283,34 @@ impl SidebarWorkbenchBinding {
             .clone()
     }
 
+    fn trigger_archived_search_if_enabled(&self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || !self.preferences().show_archived {
+            return;
+        }
+        let runs: Vec<Arc<RunWorkbenchBinding>> = self
+            .state
+            .lock()
+            .expect("sidebar state lock")
+            .endpoints
+            .iter()
+            .map(|entry| Arc::clone(&entry.run_binding))
+            .collect();
+        for run in runs {
+            run.search_archived_threads(trimmed);
+        }
+    }
+
     pub fn set_search_query(&self, query: String) {
         {
             let mut guard = self.state.lock().expect("sidebar state lock");
             if guard.search_query == query {
                 return;
             }
-            guard.search_query = query;
+            guard.search_query = query.clone();
             guard.revision = guard.revision.saturating_add(1);
         }
+        self.trigger_archived_search_if_enabled(&query);
         self.wake.wake();
     }
 
@@ -296,10 +353,16 @@ impl SidebarWorkbenchBinding {
 
     pub fn set_show_archived(&self, show: bool) {
         self.update_preferences(|prefs| prefs.show_archived = show);
+        if show {
+            let query = self.search_query();
+            self.trigger_archived_search_if_enabled(&query);
+        }
     }
 
     pub fn toggle_show_archived(&self) {
         self.update_preferences(|prefs| prefs.show_archived = !prefs.show_archived);
+        let query = self.search_query();
+        self.trigger_archived_search_if_enabled(&query);
     }
 
     pub fn is_pinned(&self, address: &SessionAddress) -> bool {
@@ -427,19 +490,7 @@ impl SidebarWorkbenchBinding {
             self.set_application_archived(address, false);
         }
 
-        let harness_archived = run.runtime().inspect(|store| {
-            store
-                .archived_session_ids
-                .iter()
-                .any(|id| id == &address.session_id)
-                || store
-                    .sessions
-                    .get(&address.session_id)
-                    .and_then(|s| s.summary.as_ref())
-                    .and_then(|summary| summary.get("status"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("archived")
-        });
+        let harness_archived = run.is_harness_archived(&address.session_id);
         if (harness_archived || run.has_pending_archive_op(&address.session_id) || !app_archived)
             && run.supports_harness_unarchive()
         {

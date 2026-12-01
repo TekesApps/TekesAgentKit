@@ -53,6 +53,27 @@ pub struct ApplicationArchiveSnapshot {
     pub revision: u64,
     pub session_ids: BTreeSet<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessArchivedHint {
+    pub endpoint_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchivedHintsDocument {
+    version: u32,
+    #[serde(default)]
+    scopes: BTreeMap<String, Vec<HarnessArchivedHint>>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Document {
     version: u32,
@@ -60,10 +81,43 @@ struct Document {
 }
 pub struct ThreadPreferences {
     path: PathBuf,
+    archived_hints_path: PathBuf,
     scope: String,
     state: Mutex<Document>,
+    archived_hints: Mutex<ArchivedHintsDocument>,
     changes: watch::Sender<u64>,
     _lock: File,
+}
+fn archived_hints_path_for(path: &Path) -> PathBuf {
+    path.with_extension("archived-hints.json")
+}
+fn non_empty_opt(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty())
+}
+fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp).map_err(io_error)?;
+        file.write_all(bytes).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        fs::rename(&temp, path).map_err(io_error)?;
+        // Rename is the commit point. Keep memory aligned even if directory sync is unsupported.
+        if let Ok(parent) = File::open(path.parent().expect("parent")) {
+            let _ = parent.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 fn io_error(error: std::io::Error) -> Error {
     Error::Transport(format!("thread preferences: {error}"))
@@ -131,10 +185,33 @@ impl ThreadPreferences {
                         && matches!(r.action_id.as_str(), "archive" | "unarchive")
             });
         }
+        let hints_path = archived_hints_path_for(&path);
+        let archived_hints: ArchivedHintsDocument = match fs::read(&hints_path) {
+            Ok(bytes) => {
+                let doc: ArchivedHintsDocument = serde_json::from_slice(&bytes)?;
+                require(doc.version == 1, "unsupported archived hints version")?;
+                for entries in doc.scopes.values() {
+                    for entry in entries {
+                        require(
+                            !entry.endpoint_id.is_empty() && !entry.session_id.is_empty(),
+                            "invalid archived hint identity",
+                        )?;
+                    }
+                }
+                doc
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ArchivedHintsDocument {
+                version: 1,
+                scopes: BTreeMap::new(),
+            },
+            Err(e) => return Err(io_error(e)),
+        };
         let store = Self {
             path,
+            archived_hints_path: hints_path,
             scope: scope.into(),
             state: Mutex::new(document),
+            archived_hints: Mutex::new(archived_hints),
             changes: watch::channel(0).0,
             _lock: lock,
         };
@@ -166,7 +243,10 @@ impl ThreadPreferences {
             change.expected == current,
             "stale Sidebar preference callback",
         )?;
-        if change.value == current.preferences {
+        let normalized = change
+            .value
+            .reconcile_folder_collapse(&current.preferences)?;
+        if normalized == current.preferences {
             return Ok(());
         }
         let revision = current
@@ -176,7 +256,7 @@ impl ThreadPreferences {
         let mut next = state.clone();
         next.scopes.entry(self.scope.clone()).or_default().sidebar = SidebarPreferencesSnapshot {
             revision,
-            preferences: change.value.clone(),
+            preferences: normalized,
         };
         self.commit(&next)?;
         *state = next;
@@ -256,33 +336,75 @@ impl ThreadPreferences {
         }
         Ok(false)
     }
-    fn commit(&self, document: &Document) -> Result<()> {
-        let temp = self
-            .path
-            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut options = OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp).map_err(io_error)?;
-            file.write_all(&serde_json::to_vec(document)?)
-                .map_err(io_error)?;
-            file.sync_all().map_err(io_error)?;
-            fs::rename(&temp, &self.path).map_err(io_error)?;
-            // Rename is the commit point. Keep memory aligned even if directory sync is unsupported.
-            if let Ok(parent) = File::open(self.path.parent().expect("parent")) {
-                let _ = parent.sync_all();
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
+    /// Lightweight lookup hints for Harness-archived sessions whose inventories
+    /// omit archived items across restarts. Never trusted without endpoint verification
+    /// when the endpoint supports `thread.search`. Stored in a sibling file so v5
+    /// `thread-preferences.json` stays free of Harness metadata.
+    pub fn harness_archived_hints(&self, endpoint_id: &str) -> Vec<HarnessArchivedHint> {
+        self.archived_hints
+            .lock()
+            .expect("archived hints lock")
+            .scopes
+            .get(&self.scope)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.endpoint_id == endpoint_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    pub fn record_harness_archived_hint(&self, mut hint: HarnessArchivedHint) -> Result<()> {
+        require(
+            !hint.endpoint_id.is_empty() && !hint.session_id.is_empty(),
+            "archived hint identity is required",
+        )?;
+        hint.title = non_empty_opt(hint.title);
+        hint.cwd = non_empty_opt(hint.cwd);
+        hint.folder = non_empty_opt(hint.folder);
+        let mut guard = self.archived_hints.lock().expect("archived hints lock");
+        if guard.scopes.get(&self.scope).and_then(|entries| {
+            entries
+                .iter()
+                .find(|e| e.endpoint_id == hint.endpoint_id && e.session_id == hint.session_id)
+        }) == Some(&hint)
+        {
+            return Ok(());
         }
-        result
+        let mut next = guard.clone();
+        next.version = 1;
+        let entries = next.scopes.entry(self.scope.clone()).or_default();
+        entries.retain(|e| !(e.endpoint_id == hint.endpoint_id && e.session_id == hint.session_id));
+        entries.push(hint);
+        write_private_bytes_atomic(&self.archived_hints_path, &serde_json::to_vec(&next)?)?;
+        *guard = next;
+        Ok(())
+    }
+    pub fn remove_harness_archived_hint(&self, endpoint_id: &str, session_id: &str) -> Result<()> {
+        let mut guard = self.archived_hints.lock().expect("archived hints lock");
+        let has_entry = guard.scopes.get(&self.scope).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.endpoint_id == endpoint_id && e.session_id == session_id)
+        });
+        if !has_entry {
+            return Ok(());
+        }
+        let mut next = guard.clone();
+        next.version = 1;
+        if let Some(entries) = next.scopes.get_mut(&self.scope) {
+            entries.retain(|e| !(e.endpoint_id == endpoint_id && e.session_id == session_id));
+            if entries.is_empty() {
+                next.scopes.remove(&self.scope);
+            }
+        }
+        write_private_bytes_atomic(&self.archived_hints_path, &serde_json::to_vec(&next)?)?;
+        *guard = next;
+        Ok(())
+    }
+    fn commit(&self, document: &Document) -> Result<()> {
+        write_private_bytes_atomic(&self.path, &serde_json::to_vec(document)?)
     }
 }
 #[async_trait]
@@ -854,6 +976,156 @@ mod tests {
                 .is_empty()
         );
         drop(store);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn direct_set_sidebar_preferences_keeps_v5_collapsed_folders_and_groups_synchronized() {
+        use crate::{SidebarFolderIdentity, SidebarFolderKey, SidebarGroupKey};
+        let path = path();
+        let folder = SidebarFolderKey {
+            endpoint_id: "kernel".into(),
+            identity: SidebarFolderIdentity::Path("/repo/alpha".into()),
+        };
+        let group = SidebarGroupKey::Folder(folder.clone());
+        {
+            let store = ThreadPreferences::open(&path, "s").unwrap();
+            // 1. Direct caller mutates only collapsed_groups to collapse folder.
+            let expected = store.sidebar_preferences();
+            let mut next = expected.preferences.clone();
+            next.collapsed_groups.push(group.clone());
+            store
+                .set_sidebar_preferences(&SidebarPreferenceChange {
+                    expected,
+                    value: next,
+                })
+                .unwrap();
+
+            let snap = store.sidebar_preferences();
+            assert_eq!(snap.preferences.collapsed_folders, vec![folder.clone()]);
+            assert_eq!(snap.preferences.collapsed_groups, vec![group.clone()]);
+            let doc: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc["version"], 5);
+            let serialized_prefs = &doc["scopes"]["s"]["sidebar"]["preferences"];
+            assert_eq!(
+                serialized_prefs["collapsedFolders"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                serialized_prefs["collapsedGroups"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            // 2. Direct caller mutates only collapsed_groups to expand folder (collapsed_folders stays stale).
+            let mut expanded = snap.preferences.clone();
+            expanded.collapsed_groups.retain(|g| g != &group);
+            store
+                .set_sidebar_preferences(&SidebarPreferenceChange {
+                    expected: snap.clone(),
+                    value: expanded,
+                })
+                .unwrap();
+
+            let snap2 = store.sidebar_preferences();
+            assert!(snap2.preferences.collapsed_folders.is_empty());
+            assert!(snap2.preferences.collapsed_groups.is_empty());
+            let doc2: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let serialized_prefs2 = &doc2["scopes"]["s"]["sidebar"]["preferences"];
+            assert_eq!(serialized_prefs2["collapsedFolders"], serde_json::json!([]));
+            assert_eq!(serialized_prefs2["collapsedGroups"], serde_json::json!([]));
+
+            // 3. Direct caller mutates only legacy collapsed_folders to collapse & expand.
+            let mut legacy_collapsed = snap2.preferences.clone();
+            legacy_collapsed.collapsed_folders.push(folder.clone());
+            store
+                .set_sidebar_preferences(&SidebarPreferenceChange {
+                    expected: snap2.clone(),
+                    value: legacy_collapsed,
+                })
+                .unwrap();
+            let snap3 = store.sidebar_preferences();
+            assert_eq!(snap3.preferences.collapsed_folders, vec![folder.clone()]);
+            assert_eq!(snap3.preferences.collapsed_groups, vec![group.clone()]);
+
+            // 4. Conflicting simultaneous mutation to both fields is rejected without altering disk.
+            let mut conflicting = snap3.preferences.clone();
+            conflicting.collapsed_folders.clear();
+            conflicting.collapsed_groups.push(SidebarGroupKey::Archived);
+            let folder2 = SidebarFolderKey {
+                endpoint_id: "kernel".into(),
+                identity: SidebarFolderIdentity::Path("/repo/beta".into()),
+            };
+            conflicting
+                .collapsed_groups
+                .push(SidebarGroupKey::Folder(folder2));
+            assert!(
+                store
+                    .set_sidebar_preferences(&SidebarPreferenceChange {
+                        expected: snap3.clone(),
+                        value: conflicting,
+                    })
+                    .is_err()
+            );
+            assert_eq!(store.sidebar_preferences(), snap3);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn harness_archived_hints_are_scoped_isolated_and_kept_out_of_v5_preferences() {
+        let path = path();
+        {
+            let store = ThreadPreferences::open(&path, "scope-a").unwrap();
+            store
+                .record_harness_archived_hint(HarnessArchivedHint {
+                    endpoint_id: "ep-1".into(),
+                    session_id: "shared-id".into(),
+                    title: Some("Alpha Archived".into()),
+                    cwd: Some("/work/a".into()),
+                    folder: Some("/work/a".into()),
+                    updated_at_ms: 1_700_000_000_000,
+                })
+                .unwrap();
+            store
+                .record_harness_archived_hint(HarnessArchivedHint {
+                    endpoint_id: "ep-2".into(),
+                    session_id: "shared-id".into(),
+                    title: Some("Beta Archived".into()),
+                    cwd: Some("/work/b".into()),
+                    folder: Some("/work/b".into()),
+                    updated_at_ms: 1_700_000_000_100,
+                })
+                .unwrap();
+            assert_eq!(store.harness_archived_hints("ep-1").len(), 1);
+            assert_eq!(
+                store.harness_archived_hints("ep-1")[0].title.as_deref(),
+                Some("Alpha Archived")
+            );
+            assert_eq!(
+                store.harness_archived_hints("ep-2")[0].title.as_deref(),
+                Some("Beta Archived")
+            );
+            // v5 preferences file was not created/polluted with Harness titles.
+            assert!(!path.exists());
+        }
+        {
+            let reopened = ThreadPreferences::open(&path, "scope-a").unwrap();
+            assert_eq!(reopened.harness_archived_hints("ep-1").len(), 1);
+            reopened
+                .remove_harness_archived_hint("ep-1", "shared-id")
+                .unwrap();
+            assert!(reopened.harness_archived_hints("ep-1").is_empty());
+            assert_eq!(reopened.harness_archived_hints("ep-2").len(), 1);
+        }
+        {
+            let other = ThreadPreferences::open(&path, "scope-b").unwrap();
+            assert!(other.harness_archived_hints("ep-2").is_empty());
+        }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
