@@ -14,34 +14,54 @@ use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
 
 struct SideChatAdapter {
     instance_id: String,
+    bound_key: Option<String>,
+    skip_first_sync: bool,
     surface: SideChatSurface,
     initialized: bool,
 }
 
 impl SideChatAdapter {
-    fn new(instance_id: impl Into<String>) -> Self {
+    fn new(instance_id: impl Into<String>, skip_first_sync: bool) -> Self {
         Self {
             instance_id: instance_id.into(),
+            bound_key: None,
+            skip_first_sync,
             surface: SideChatSurface::new(),
             initialized: false,
         }
     }
 
+    fn binding_key(&self) -> &str {
+        self.bound_key.as_deref().unwrap_or(&self.instance_id)
+    }
+
     fn ensure_binding(&mut self, workbench: &SharedAgentWorkbench) -> Option<Arc<SideChatBinding>> {
-        if let Some(existing) = workbench.sidechat_binding(&self.instance_id) {
+        let key = self.binding_key().to_owned();
+        if let Some(existing) = workbench.sidechat_binding(&key) {
             return Some(existing);
         }
         if self.initialized {
             return None;
         }
         self.initialized = true;
-        let run = workbench.run_binding()?;
         let wake: Arc<dyn tekes_agent_ui_bindings::UiWakeNotifier> = workbench.wake_hub();
+        if let Some(bound_key) = &self.bound_key {
+            let req = workbench.sidechat_request_for_key(bound_key)?;
+            let run = workbench
+                .run_binding_for(&req.parent_scope.endpoint_id)
+                .or_else(|| workbench.run_binding())?;
+            let binding =
+                SideChatBinding::new(Arc::clone(run.runtime()), run.handle().clone(), wake);
+            binding.create_for_parent(req.parent_scope, Some(&req.title));
+            workbench.attach_sidechat_binding(key, Arc::clone(&binding));
+            return Some(binding);
+        }
+        let run = workbench.run_binding()?;
         let binding = SideChatBinding::new(Arc::clone(run.runtime()), run.handle().clone(), wake);
         if let Some(req) = workbench.pop_pending_sidechat() {
             binding.create_for_parent(req.parent_scope, Some(&req.title));
         }
-        workbench.attach_sidechat_binding(&self.instance_id, Arc::clone(&binding));
+        workbench.attach_sidechat_binding(key, Arc::clone(&binding));
         Some(binding)
     }
 }
@@ -53,6 +73,10 @@ impl AgentContainerAdapter for SideChatAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
+        if self.skip_first_sync {
+            self.skip_first_sync = false;
+            return;
+        }
         let Some(binding) = self.ensure_binding(workbench) else {
             return;
         };
@@ -85,7 +109,7 @@ impl AgentContainerAdapter for SideChatAdapter {
         workbench: &SharedAgentWorkbench,
         records: Vec<ContentActionRecord>,
     ) {
-        let Some(binding) = workbench.sidechat_binding(&self.instance_id) else {
+        let Some(binding) = workbench.sidechat_binding(self.binding_key()) else {
             return;
         };
         for intent in self.surface.handle_actions(host, &records) {
@@ -110,14 +134,21 @@ impl AgentContainerAdapter for SideChatAdapter {
             }
         }
     }
+
+    fn handle_container_key(&mut self, dedup_key: &str, _workbench: &SharedAgentWorkbench) {
+        self.bound_key = Some(dedup_key.to_owned());
+        self.skip_first_sync = false;
+        self.initialized = false;
+    }
 }
 
 pub struct SideChatContainer;
 
 impl SideChatContainer {
-    pub fn build(
+    fn build_inner(
         instance_id: impl Into<String>,
         workbench: SharedAgentWorkbench,
+        skip_first_sync: bool,
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
         let container = ManagedAgentContainer::build_local(
@@ -125,10 +156,17 @@ impl SideChatContainer {
             SIDECHAT_SHELL_ID,
             SideChatSurface::build_content(),
             workbench,
-            SideChatAdapter::new(id),
+            SideChatAdapter::new(id, skip_first_sync),
             false,
         )?;
         Ok(container.title("SideChat").switcher_icon("tekes-side-chat"))
+    }
+
+    pub fn build(
+        instance_id: impl Into<String>,
+        workbench: SharedAgentWorkbench,
+    ) -> Result<LocalContainer> {
+        Self::build_inner(instance_id, workbench, false)
     }
 
     /// Registers a `ContainerMultiplicity::Multiple` factory for ephemeral side-chat panels.
@@ -139,7 +177,7 @@ impl SideChatContainer {
             factory_id,
             "SideChat",
             ContainerMultiplicity::Multiple,
-            move |instance_id| Self::build(instance_id, workbench.clone()),
+            move |instance_id| Self::build_inner(instance_id, workbench.clone(), true),
         )
         .switcher_icon("tekes-side-chat")
     }

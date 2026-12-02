@@ -266,3 +266,41 @@ fn passive_task_outcome_uses_original_parent_tool_and_never_child_result_prose()
     assert_eq!(transcript.tools[0].phase, "error");
     assert_eq!(facts.tasks[0].canonical_status(), "failed");
 }
+
+#[test]
+fn file_tools_populate_artifacts_newest_first_without_duplicates() {
+    let parent = RunScope::main("dsh", "parent");
+    let entries: Vec<HistoryEntry> = vec![
+        serde_json::from_value(json!({"event":{"type":"turn/start","seq":0,"time":0,"data":{"turn":1}}})).unwrap(),
+        serde_json::from_value(json!({"event":{"type":"tool/call","seq":1,"time":1,"data":{
+            "turn":1,"callId":"c-read-1","name":"read","arguments":{"path":"src/first.rs"}
+        }}})).unwrap(),
+        serde_json::from_value(json!({"event":{"type":"tool/call","seq":2,"time":2,"data":{
+            "turn":1,"callId":"c-edit-2","name":"edit","arguments":r#"{"file_path":"src/second.rs"}"#
+        }}})).unwrap(),
+        serde_json::from_value(json!({"event":{"type":"tool/call","seq":3,"time":3,"data":{
+            "turn":1,"callId":"c-view-3","name":"view","arguments":{"path":"src/first.rs"}
+        }}})).unwrap(),
+    ];
+    let mut projection = SessionProjection::default();
+    projection
+        .apply_snapshot(JournalSnapshot {
+            session_id: "parent".into(),
+            generation: "g".into(),
+            through_sequence: 3,
+            window_limit: 50,
+            entries,
+            has_more_before: false,
+            projections: None,
+            history_revision: None,
+        })
+        .unwrap();
+    let transcript = TranscriptSnapshot::read(&parent, &projection).unwrap();
+    let facts = SummaryFacts::read(&parent, &projection, &transcript).unwrap();
+    let ids: Vec<_> = facts.artifacts.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, vec!["src/first.rs", "src/second.rs"]);
+    let sections = facts.sections(&parent);
+    let artifacts_section = sections.iter().find(|s| s.id == "artifacts").unwrap();
+    assert_eq!(artifacts_section.rows.len(), 2);
+    assert_eq!(artifacts_section.rows[0].id, "src/first.rs");
+}

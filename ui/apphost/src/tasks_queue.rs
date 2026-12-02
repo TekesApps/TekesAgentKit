@@ -7,10 +7,10 @@ use tekes_agent_components_ui::{
     QueuedPromptViewModel, ResponsiveWidthMode, TASKS_SHELL_ID, TaskRowViewModel, TasksQueueIntent,
     TasksQueueSurface, TasksQueueViewModel,
 };
-use tekes_agent_ui_bindings::{
-    ChildRunOpenRequest, WorkbenchCommand, project_queued_prompts, project_tasks,
+use tekes_agent_ui_bindings::{ChildRunOpenRequest, project_queued_prompts, project_tasks};
+use tekes_ui_app_host::{
+    ContainerFactory, ContainerMultiplicity, ContainerPresentation, LocalContainer,
 };
-use tekes_ui_app_host::{ContainerPresentation, LocalContainer};
 use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
 
 struct TasksQueueAdapter {
@@ -108,14 +108,12 @@ impl AgentContainerAdapter for TasksQueueAdapter {
                     child_session_id,
                     title,
                 } => {
-                    workbench.enqueue_command(WorkbenchCommand::OpenChildRun(
-                        ChildRunOpenRequest {
-                            scope: parent_scope,
-                            task_id,
-                            child_session_id,
-                            title,
-                        },
-                    ));
+                    workbench.open_child_run(ChildRunOpenRequest {
+                        scope: parent_scope,
+                        task_id,
+                        child_session_id,
+                        title,
+                    });
                 }
             }
         }
@@ -160,5 +158,16 @@ impl TasksQueueContainer {
             .title("Tasks & Queue")
             .switcher_icon("tekes-task")
             .presentation(ContainerPresentation::Tab))
+    }
+
+    pub fn factory(id: impl Into<String>, workbench: SharedAgentWorkbench) -> ContainerFactory {
+        let factory_id = id.into();
+        ContainerFactory::local(
+            factory_id,
+            "Tasks & Queue",
+            ContainerMultiplicity::Single,
+            move |instance_id| Self::build_tab(instance_id, workbench.clone()),
+        )
+        .switcher_icon("tekes-task")
     }
 }

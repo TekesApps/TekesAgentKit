@@ -234,6 +234,16 @@ impl SummaryFacts {
                 });
             }
         }
+        for tool in transcript.tools.iter().rev() {
+            if let Some(path) = tool.artifact_path()
+                && !facts.artifacts.iter().any(|existing| existing.id == path)
+            {
+                facts.artifacts.push(SummaryArtifact {
+                    id: path,
+                    source: None,
+                });
+            }
+        }
         Ok(facts)
     }
     pub fn sections(&self, current: &RunScope) -> Vec<SummarySection> {

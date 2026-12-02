@@ -108,4 +108,29 @@ impl TranscriptToolCall {
             change_count,
         }
     }
+
+    /// Extract a navigable workspace/artifact file path from read/edit/write/view tool arguments.
+    pub fn artifact_path(&self) -> Option<String> {
+        if !matches!(self.name.as_str(), "read" | "edit" | "write" | "view") {
+            return None;
+        }
+        let parsed;
+        let obj = match &self.arguments {
+            serde_json::Value::Object(_) => &self.arguments,
+            serde_json::Value::String(raw) => {
+                parsed = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+                &parsed
+            }
+            _ => return None,
+        };
+        ["path", "file_path", "target_file"]
+            .into_iter()
+            .find_map(|key| {
+                obj.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    }
 }

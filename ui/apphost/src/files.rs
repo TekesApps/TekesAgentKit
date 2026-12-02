@@ -71,17 +71,13 @@ impl AgentContainerAdapter for WorkspaceFilesAdapter {
                 }
                 FilesIntent::OpenFile(path) => {
                     ws.select_file(Some(path.clone()));
-                    ws.load_artifact_blocking(&path);
-                    workbench.set_artifact_target("default", path.clone());
-                    workbench.enqueue_command(WorkbenchCommand::OpenArtifact(
-                        ArtifactOpenRequest {
-                            workspace_id: ws.workspace_id(),
-                            path,
-                            revision: None,
-                            line_hint: None,
-                            source_scope: workbench.run_binding().and_then(|r| r.current_scope()),
-                        },
-                    ));
+                    workbench.open_artifact(ArtifactOpenRequest {
+                        workspace_id: ws.workspace_id(),
+                        path,
+                        revision: None,
+                        line_hint: None,
+                        source_scope: workbench.run_binding().and_then(|r| r.current_scope()),
+                    });
                 }
                 FilesIntent::AttachFile(path) => {
                     if let Some(run) = workbench.run_binding() {

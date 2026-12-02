@@ -901,6 +901,14 @@ impl RunWorkbenchBinding {
             .is_some_and(|record| record.confirmed_in_process || record.verified_epoch.is_some())
     }
 
+    /// Whether `session_id` currently exists in runtime inventory and is not archived.
+    pub fn has_session(&self, session_id: &str) -> bool {
+        let (present, runtime_archived) = self
+            .runtime
+            .inspect(|store| authoritative_archived_info(store, session_id));
+        present && !runtime_archived && !self.is_harness_archived(session_id)
+    }
+
     pub fn cancel_archived_search(&self) {
         let mut guard = self.ui.lock().expect("run ui lock");
         guard.archived_search_gen = guard.archived_search_gen.saturating_add(1);
