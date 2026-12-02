@@ -3,14 +3,15 @@
 
 use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tekes_agent_components_ui::{
     ResponsiveWidthMode, SIDEBAR_SHELL_ID, SidebarIntent, SidebarSurface, SidebarViewModel,
 };
 use tekes_agent_contract::SessionAddress;
 use tekes_agent_presentation::{
-    SidebarEndpointSource, SidebarPreferences, SidebarProjection, project_sidebar,
+    SidebarEndpointSource, SidebarPreferences, SidebarProjection, SidebarWorkspaceEntry,
+    project_sidebar_with_workspaces,
 };
 use tekes_ui_app_host::LocalContainer;
 use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
@@ -81,8 +82,28 @@ impl SidebarAdapter {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
+        let mut registered_workspaces: BTreeMap<String, Vec<SidebarWorkspaceEntry>> =
+            BTreeMap::new();
+        for ctx in workbench.known_projects() {
+            registered_workspaces
+                .entry(ctx.endpoint_id)
+                .or_default()
+                .push(SidebarWorkspaceEntry {
+                    workspace_id: ctx.workspace_id,
+                    label: ctx.label,
+                    path: Some(ctx.cwd),
+                    is_remote: ctx.is_remote,
+                });
+        }
         Some((
-            project_sidebar(&sources, &pinned, &self.fallback_prefs, &query, now_ms),
+            project_sidebar_with_workspaces(
+                &sources,
+                &registered_workspaces,
+                &pinned,
+                &self.fallback_prefs,
+                &query,
+                now_ms,
+            ),
             multi,
         ))
     }
@@ -149,8 +170,39 @@ impl AgentContainerAdapter for SidebarAdapter {
                     workbench.select_session(address);
                 }
                 SidebarIntent::CreateSession => {
-                    if let Some(run) = workbench.run_binding() {
-                        run.create_session(&run.default_cwd());
+                    workbench.begin_new_thread_for_active_project();
+                }
+                SidebarIntent::OpenProject => {
+                    let _ = workbench.open_local_project(false);
+                }
+                SidebarIntent::SelectWorkspace {
+                    endpoint_id, path, ..
+                } => {
+                    let ep = if endpoint_id.is_empty() {
+                        workbench
+                            .run_binding()
+                            .map(|r| r.endpoint_id())
+                            .unwrap_or_default()
+                    } else {
+                        endpoint_id
+                    };
+                    if !ep.is_empty() {
+                        let _ = workbench.activate_project(&ep, &path, false);
+                    }
+                }
+                SidebarIntent::CreateThreadInWorkspace {
+                    endpoint_id, path, ..
+                } => {
+                    let ep = if endpoint_id.is_empty() {
+                        workbench
+                            .run_binding()
+                            .map(|r| r.endpoint_id())
+                            .unwrap_or_default()
+                    } else {
+                        endpoint_id
+                    };
+                    if !ep.is_empty() {
+                        workbench.begin_new_thread_in_project(&ep, &path, false);
                     }
                 }
                 SidebarIntent::SearchChanged(q) => {

@@ -4,10 +4,11 @@
 use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
 use tekes_agent_components_ui::{
-    ComposerIntent, ComposerSurface, RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID,
-    ResponsiveWidthMode, TRANSCRIPT_ROOT_ID, TranscriptIntent, TranscriptSurface,
+    ComposerIntent, ComposerSurface, DraftProjectBarModel, DraftProjectOption,
+    RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID, ResponsiveWidthMode, TRANSCRIPT_ROOT_ID,
+    TranscriptIntent, TranscriptSurface,
 };
-use tekes_agent_presentation::ActionablePrompt;
+use tekes_agent_presentation::{ActionablePrompt, ComposerDestination};
 use tekes_agent_ui_bindings::{AVAILABLE_HARNESSES, ArtifactOpenRequest, WorkbenchCommand};
 use tekes_ui_app_host::{
     LocalContainer, LocalToolbarAction, LocalToolbarGroup, LocalToolbarGroupOverflow,
@@ -95,7 +96,81 @@ impl AgentContainerAdapter for AgentRunAdapter {
                 .sync(host, &snapshot, &actionables, width_mode);
         }
         if !self.transcript_only {
-            self.composer.sync(host, &snapshot, width_mode);
+            let draft_bar = if run.is_new_thread_draft() {
+                let active_target = run.active_draft_target();
+                let (selected_ep, selected_ws, active_label, active_path) =
+                    if let Some(ref target) = active_target {
+                        (
+                            target.endpoint_id.clone(),
+                            target.workspace_id.clone(),
+                            target.label.clone(),
+                            target.cwd.clone(),
+                        )
+                    } else if let Some(ComposerDestination::NewThread {
+                        endpoint_id,
+                        workspace_id,
+                    }) = snapshot.selection.as_ref().map(|s| &s.destination)
+                    {
+                        let fallback_cwd = run.active_cwd().unwrap_or_else(|| run.default_cwd());
+                        let label = std::path::Path::new(&fallback_cwd)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&fallback_cwd)
+                            .to_owned();
+                        (
+                            endpoint_id.clone(),
+                            workspace_id.clone(),
+                            label,
+                            fallback_cwd,
+                        )
+                    } else {
+                        (
+                            run.endpoint_id(),
+                            workbench.active_workspace_id().unwrap_or_default(),
+                            "Choose project".to_owned(),
+                            String::new(),
+                        )
+                    };
+                let mut options: Vec<DraftProjectOption> = workbench
+                    .known_projects()
+                    .into_iter()
+                    .map(|p| DraftProjectOption {
+                        selected: p.endpoint_id == selected_ep && p.workspace_id == selected_ws,
+                        endpoint_id: p.endpoint_id,
+                        workspace_id: p.workspace_id,
+                        label: p.label,
+                        path: p.cwd,
+                        is_remote: p.is_remote,
+                    })
+                    .collect();
+                if !options
+                    .iter()
+                    .any(|o| o.endpoint_id == selected_ep && o.workspace_id == selected_ws)
+                    && !active_path.is_empty()
+                {
+                    options.insert(
+                        0,
+                        DraftProjectOption {
+                            endpoint_id: selected_ep.clone(),
+                            workspace_id: selected_ws.clone(),
+                            label: active_label.clone(),
+                            path: active_path.clone(),
+                            is_remote: false,
+                            selected: true,
+                        },
+                    );
+                }
+                Some(DraftProjectBarModel {
+                    active_label,
+                    active_path,
+                    options,
+                    supports_host_folder_picker: run.supports_host_directory_picker(),
+                })
+            } else {
+                None
+            };
+            self.composer
+                .sync_with_draft_projects(host, &snapshot, draft_bar.as_ref(), width_mode);
         }
     }
 
@@ -219,6 +294,18 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         epoch,
                     } => {
                         let _ = run.remove_queued_prompt_at_epoch(epoch, &session_id, &item_id);
+                    }
+                    ComposerIntent::SelectDraftProject {
+                        endpoint_id,
+                        workspace_id,
+                    } => {
+                        workbench.retarget_draft_project(&endpoint_id, &workspace_id);
+                    }
+                    ComposerIntent::OpenLocalProjectForDraft => {
+                        let _ = workbench.open_local_project(true);
+                    }
+                    ComposerIntent::OpenHostFolderForDraft => {
+                        let _ = workbench.open_host_folder_for_draft();
                     }
                 }
             }

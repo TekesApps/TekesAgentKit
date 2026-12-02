@@ -58,6 +58,8 @@ pub enum ChangesIntent {
 #[derive(Debug)]
 pub struct WorkspaceChangesSurface {
     next_key: u64,
+    dataset_gen: u64,
+    last_workspace_id: String,
     path_to_key: BTreeMap<String, ListItemKey>,
     key_to_path: BTreeMap<ListItemKey, String>,
     last_list_sig: String,
@@ -75,6 +77,8 @@ impl WorkspaceChangesSurface {
     pub fn new() -> Self {
         Self {
             next_key: 1,
+            dataset_gen: 3,
+            last_workspace_id: String::new(),
             path_to_key: BTreeMap::new(),
             key_to_path: BTreeMap::new(),
             last_list_sig: String::new(),
@@ -223,6 +227,14 @@ impl WorkspaceChangesSurface {
         model: &ChangesViewModel,
         _width_mode: ResponsiveWidthMode,
     ) {
+        if self.last_workspace_id != model.workspace_id {
+            self.last_workspace_id = model.workspace_id.clone();
+            self.dataset_gen = self.dataset_gen.saturating_add(1);
+            self.path_to_key.clear();
+            self.key_to_path.clear();
+            self.last_list_sig.clear();
+            self.last_diff_sig.clear();
+        }
         if let Some(header) = host
             .get_mut(CHANGES_HEADER_ID)
             .and_then(|c| c.component_mut::<TextContent>())
@@ -251,7 +263,7 @@ impl WorkspaceChangesSurface {
             let _ = seg.set_selected(model.mode_index.min(1));
         }
 
-        let mut sig = String::new();
+        let mut sig = format!("ws:{}|", model.workspace_id);
         let mut list_items = Vec::with_capacity(model.files.len());
         let mut display_items = Vec::with_capacity(model.files.len());
         let mut rows = Vec::with_capacity(model.files.len());
@@ -280,7 +292,7 @@ impl WorkspaceChangesSurface {
 
         if sig != self.last_list_sig {
             let snap = KeyedListSnapshot {
-                dataset: ListDatasetKey(3),
+                dataset: ListDatasetKey(self.dataset_gen),
                 items: list_items,
                 display_items,
             };
@@ -299,7 +311,8 @@ impl WorkspaceChangesSurface {
         let _ = host.set_keyed_list_selection(CHANGES_FILES_LIST_ID, sel_key);
 
         let diff_sig = format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
+            model.workspace_id,
             model.selected_path.as_deref().unwrap_or(""),
             model.diff_revision,
             model.diff_text

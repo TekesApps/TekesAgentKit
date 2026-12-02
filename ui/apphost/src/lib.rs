@@ -34,4 +34,4 @@ pub use sidebar::SessionSidebarContainer;
 pub use sidechat::SideChatContainer;
 pub use summary::SummaryContainer;
 pub use tasks_queue::TasksQueueContainer;
-pub use workbench::{AppHostWakeHub, SharedAgentWorkbench};
+pub use workbench::{ActiveProjectContext, AppHostWakeHub, SharedAgentWorkbench};

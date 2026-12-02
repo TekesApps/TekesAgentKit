@@ -41,6 +41,17 @@ pub struct SidebarViewModel {
 pub enum SidebarIntent {
     SelectSession(SessionAddress),
     CreateSession,
+    OpenProject,
+    SelectWorkspace {
+        endpoint_id: String,
+        workspace_id: String,
+        path: String,
+    },
+    CreateThreadInWorkspace {
+        endpoint_id: String,
+        workspace_id: String,
+        path: String,
+    },
     SearchChanged(String),
     SetGroupBy(SidebarGroupBy),
     SetSort(SidebarSort),
@@ -63,12 +74,15 @@ pub enum SidebarIntent {
 struct MountedGroup {
     key: SidebarGroupKey,
     label: String,
+    workspace_path: Option<String>,
+    workspace_id: Option<String>,
     group_stack_id: ComponentId,
     disc_id: ComponentId,
     trigger_id: ComponentId,
     title_id: ComponentId,
     count_id: ComponentId,
     list_id: ComponentId,
+    empty_btn_id: ComponentId,
     list_menu_id: ComponentId,
     list_menu_bound_mount: Option<u64>,
     item_keys: Vec<ListItemKey>,
@@ -275,6 +289,8 @@ impl SidebarSurface {
             ))
             .expect("valid sidebar view menu entries");
 
+        let open_project_btn =
+            icon_button(SIDEBAR_OPEN_PROJECT_ICON_ID, "tekes-folder", "Open project");
         let new_btn = icon_button(SIDEBAR_NEW_ICON_ID, "tekes-new", "New thread");
         let search_toggle = icon_button(SIDEBAR_SEARCH_ICON_ID, "tekes-search", "Search threads");
 
@@ -284,6 +300,7 @@ impl SidebarSurface {
                 Spacing::Micro.value(),
                 vec![
                     Content::new(SIDEBAR_VIEW_MENU_ID, view_menu),
+                    Content::new(SIDEBAR_OPEN_PROJECT_BTN_ID, open_project_btn),
                     Content::new(SIDEBAR_NEW_BTN_ID, new_btn),
                     Content::new(SIDEBAR_SEARCH_TOGGLE_BTN_ID, search_toggle),
                 ],
@@ -691,7 +708,7 @@ impl SidebarSurface {
             .iter()
             .chain(projection.groups.iter())
             .chain(projection.archived.iter())
-            .filter(|g| !g.items.is_empty())
+            .filter(|g| !g.items.is_empty() || matches!(g.key, SidebarGroupKey::Folder(_)))
             .collect()
     }
 
@@ -1063,6 +1080,7 @@ impl SidebarSurface {
                     };
                     let group_stack_id = ComponentId(base + 7);
                     let disc_empty_body_id = ComponentId(base + 8);
+                    let empty_btn_id = ComponentId(base + 9);
 
                     let default_archived = Self::default_group_archived(group);
                     if list_menu_id != SIDEBAR_CONTEXT_MENU_ID
@@ -1137,21 +1155,30 @@ impl SidebarSurface {
 
                     let mut group_children = vec![Content::new(disc_id, disc)];
                     if !group.collapsed {
-                        let snap = KeyedListSnapshot {
-                            dataset: ListDatasetKey((idx as u64) + 1),
-                            items: list_items,
-                            display_items: item_keys.clone(),
-                        };
-                        if let Ok(mut list) = SelectableListContent::keyed(
-                            &group.label,
-                            &snap,
-                            &mut display_rows,
-                            Self::budget(),
-                        ) {
-                            list.set_navigation_layout(true);
-                            list.set_navigation_selection_fill_only(true);
-                            group_children.push(Content::new(list_id, list));
-                            self.last_list_sigs.insert(list_id, list_sig);
+                        if group.items.is_empty() {
+                            let cta_label = format!("New thread in {}", group.label);
+                            let mut cta_btn =
+                                Button::new(cta_label.clone()).with_accessible_name(cta_label);
+                            cta_btn.set_variant(ButtonVariant::Quiet);
+                            cta_btn.set_transparent_chrome(true);
+                            group_children.push(Content::new(empty_btn_id, cta_btn));
+                        } else {
+                            let snap = KeyedListSnapshot {
+                                dataset: ListDatasetKey((idx as u64) + 1),
+                                items: list_items,
+                                display_items: item_keys.clone(),
+                            };
+                            if let Ok(mut list) = SelectableListContent::keyed(
+                                &group.label,
+                                &snap,
+                                &mut display_rows,
+                                Self::budget(),
+                            ) {
+                                list.set_navigation_layout(true);
+                                list.set_navigation_selection_fill_only(true);
+                                group_children.push(Content::new(list_id, list));
+                                self.last_list_sigs.insert(list_id, list_sig);
+                            }
                         }
                     }
                     children.push(Content::new(
@@ -1161,12 +1188,15 @@ impl SidebarSurface {
                     mounted.push(MountedGroup {
                         key: group.key.clone(),
                         label: group.label.clone(),
+                        workspace_path: group.workspace_path.clone(),
+                        workspace_id: group.workspace_id.clone(),
                         group_stack_id,
                         disc_id,
                         trigger_id,
                         title_id,
                         count_id,
                         list_id,
+                        empty_btn_id,
                         list_menu_id,
                         list_menu_bound_mount: None,
                         item_keys,
@@ -1204,10 +1234,16 @@ impl SidebarSurface {
                     }
                 }
 
+                mounted.workspace_path = group.workspace_path.clone();
+                mounted.workspace_id = group.workspace_id.clone();
+
                 if group.collapsed {
                     if host.get(mounted.list_id).is_some() {
                         let _ = host.remove(mounted.list_id);
                         mounted.list_menu_bound_mount = None;
+                    }
+                    if host.get(mounted.empty_btn_id).is_some() {
+                        let _ = host.remove(mounted.empty_btn_id);
                     }
                     self.last_list_sigs.remove(&mounted.list_id);
                     for item in &group.items {
@@ -1220,6 +1256,39 @@ impl SidebarSurface {
                         .map(|item| self.key_for(&item.address))
                         .collect();
                     continue;
+                }
+
+                if group.items.is_empty() {
+                    if host.get(mounted.list_id).is_some() {
+                        let _ = host.remove(mounted.list_id);
+                        mounted.list_menu_bound_mount = None;
+                    }
+                    self.last_list_sigs.remove(&mounted.list_id);
+                    let cta_label = format!("New thread in {}", group.label);
+                    if let Some(btn) = host
+                        .get_mut(mounted.empty_btn_id)
+                        .and_then(|c| c.component_mut::<Button>())
+                    {
+                        if btn.label() != cta_label {
+                            btn.set_contents(cta_label.clone());
+                            btn.set_accessible_name(Some(cta_label));
+                        }
+                    } else {
+                        let mut cta_btn =
+                            Button::new(cta_label.clone()).with_accessible_name(cta_label);
+                        cta_btn.set_variant(ButtonVariant::Quiet);
+                        cta_btn.set_transparent_chrome(true);
+                        let _ = host.insert(
+                            mounted.group_stack_id,
+                            Content::new(mounted.empty_btn_id, cta_btn),
+                        );
+                    }
+                    mounted.item_keys.clear();
+                    continue;
+                }
+
+                if host.get(mounted.empty_btn_id).is_some() {
+                    let _ = host.remove(mounted.empty_btn_id);
                 }
 
                 let list_mounted = host.get(mounted.list_id).is_some();
@@ -1823,7 +1892,28 @@ impl SidebarSurface {
                 continue;
             }
             if matches!(record.action.kind, ContentActionKind::Activate) {
+                if let Some(mounted) = self
+                    .mounted_groups
+                    .iter()
+                    .find(|g| g.empty_btn_id == record.action.target)
+                {
+                    let endpoint_id = match &mounted.key {
+                        SidebarGroupKey::Folder(folder) => folder.endpoint_id.clone(),
+                        _ => String::new(),
+                    };
+                    if let Some(path) = mounted.workspace_path.clone() {
+                        out.push(SidebarIntent::CreateThreadInWorkspace {
+                            endpoint_id,
+                            workspace_id: mounted.workspace_id.clone().unwrap_or_default(),
+                            path,
+                        });
+                    }
+                    continue;
+                }
                 match record.action.target {
+                    id if id == SIDEBAR_OPEN_PROJECT_BTN_ID => {
+                        out.push(SidebarIntent::OpenProject);
+                    }
                     id if id == SIDEBAR_NEW_BTN_ID => out.push(SidebarIntent::CreateSession),
                     id if id == SIDEBAR_SEARCH_TOGGLE_BTN_ID => {
                         self.search_open = !self.search_open;

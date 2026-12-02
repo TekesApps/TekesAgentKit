@@ -9,10 +9,11 @@ use std::{
 };
 use tekes_agent_contract::{ComposerAnnotation, PromptMode, Result, SessionAddress};
 use tekes_agent_presentation::{
-    ActionablePrompt, ComposerArtifact, ComposerDestination, HarnessArchivedHint, RunController,
-    RunScope, RunSnapshot, SidebarEndpointSource, SidebarPreferences, SidebarProjection,
-    SummaryFacts, ThreadPreferences, TranscriptDocument, canonical_session_title,
-    normalize_timestamp_ms, project_sidebar, thread_activity,
+    ActionablePrompt, ComposerArtifact, ComposerDestination, ComposerDraft, HarnessArchivedHint,
+    PreparedSubmission, RunController, RunScope, RunSnapshot, SidebarEndpointSource,
+    SidebarPreferences, SidebarProjection, SubmissionPreparation, SummaryFacts, ThreadPreferences,
+    TranscriptDocument, canonical_session_title, normalize_timestamp_ms, project_sidebar,
+    thread_activity,
 };
 use tekes_agent_session::{
     ConnectionState, MemoryProjectionStore, SessionHistoryLease, SessionProjection, SessionRuntime,
@@ -53,6 +54,22 @@ pub struct ModelCatalogEntry {
 pub struct ApprovalModeOption {
     pub value: String,
     pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftProjectTarget {
+    pub endpoint_id: String,
+    pub workspace_id: String,
+    pub cwd: String,
+    pub label: String,
+    pub is_remote: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostDirectoryEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +254,8 @@ fn finish_sidebar_op(
 struct RunUiState {
     endpoint_id: String,
     default_cwd: String,
+    active_draft_target: Option<DraftProjectTarget>,
+    project_approval_modes: BTreeMap<String, String>,
     live_kernel_tools: bool,
     filter_mode: SidebarFilterMode,
     search_query: String,
@@ -592,6 +611,47 @@ impl tekes_agent_presentation::SubmissionPreparation for RunSubmissionPreparatio
     }
 }
 
+struct NewThreadSubmissionPreparation {
+    inner: RunSubmissionPreparation,
+    runtime: Arc<SessionRuntime>,
+    ui: Arc<Mutex<RunUiState>>,
+    cwd: String,
+    default_controls: SessionControlState,
+}
+
+#[async_trait::async_trait]
+impl SubmissionPreparation for NewThreadSubmissionPreparation {
+    async fn prepare(
+        &self,
+        runtime: &SessionRuntime,
+        ticket: &PreparedSubmission,
+        scope: &RunScope,
+    ) -> Result<()> {
+        let lease = self.runtime.acquire_history(&scope.session_id).await?;
+        let epoch = runtime.inspect(|s| s.connection_epoch);
+        let old_lease = {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            guard.active_draft_target = None;
+            if !self.cwd.trim().is_empty() {
+                guard.default_cwd = self.cwd.clone();
+            }
+            guard
+                .session_controls
+                .entry(scope.session_id.clone())
+                .or_insert_with(|| self.default_controls.clone());
+            guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
+            let lease_gen = guard.history_lease_generation;
+            guard.published_lease_generation = guard.published_lease_generation.max(lease_gen);
+            guard.desired_history_session = Some(scope.session_id.clone());
+            guard.history_acquire_attempted = Some((lease_gen, epoch, scope.session_id.clone()));
+            guard.revision = guard.revision.saturating_add(1);
+            guard.history_lease.replace(lease)
+        };
+        drop(old_lease);
+        self.inner.prepare(runtime, ticket, scope).await
+    }
+}
+
 /// Coordinates one `SessionRuntime` + `RunController` with UI containers via `UiWakeNotifier`.
 pub struct RunWorkbenchBinding {
     runtime: Arc<SessionRuntime>,
@@ -645,6 +705,8 @@ impl RunWorkbenchBinding {
         let ui = Arc::new(Mutex::new(RunUiState {
             endpoint_id,
             default_cwd: "/fixture/tekes-agentkit".to_owned(),
+            active_draft_target: None,
+            project_approval_modes: BTreeMap::new(),
             live_kernel_tools: false,
             filter_mode: SidebarFilterMode::All,
             search_query: String::new(),
@@ -717,6 +779,7 @@ impl RunWorkbenchBinding {
                                 &wake_clone,
                                 &handle_w,
                             );
+                            sync_default_cwd_from_active_summary(&runtime_w, &ui_strong);
                         } else {
                             break;
                         }
@@ -1226,6 +1289,180 @@ impl RunWorkbenchBinding {
         self.ui.lock().expect("run ui lock").default_cwd.clone()
     }
 
+    pub fn session_cwd(&self, session_id: &str) -> Option<String> {
+        self.runtime.inspect(|store| {
+            store
+                .sessions
+                .get(session_id)
+                .and_then(|proj| proj.summary.as_ref())
+                .and_then(extract_summary_cwd)
+        })
+    }
+
+    pub fn active_cwd(&self) -> Option<String> {
+        if let Some(target) = self.active_draft_target() {
+            return (!target.cwd.trim().is_empty()).then_some(target.cwd);
+        }
+        if let Some(sid) = self.active_session_id()
+            && let Some(cwd) = self.session_cwd(&sid)
+        {
+            return Some(cwd);
+        }
+        let fallback = self.default_cwd();
+        (!fallback.trim().is_empty()).then_some(fallback)
+    }
+
+    pub fn active_draft_target(&self) -> Option<DraftProjectTarget> {
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .active_draft_target
+            .clone()
+    }
+
+    pub fn is_new_thread_draft(&self) -> bool {
+        matches!(
+            self.current_destination(),
+            Some(ComposerDestination::NewThread { .. })
+        )
+    }
+
+    pub fn project_approval_mode(&self, cwd: &str) -> Option<String> {
+        let key = normalize_cwd_key(cwd);
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .project_approval_modes
+            .get(&key)
+            .cloned()
+    }
+
+    pub fn set_project_approval_mode(&self, cwd: &str, mode: impl Into<String>) {
+        let key = normalize_cwd_key(cwd);
+        if key.is_empty() {
+            return;
+        }
+        let mode = mode.into();
+        let mut guard = self.ui.lock().expect("run ui lock");
+        guard
+            .project_approval_modes
+            .insert(key.clone(), mode.clone());
+        let apply_default = guard
+            .active_draft_target
+            .as_ref()
+            .is_some_and(|t| normalize_cwd_key(&t.cwd) == key)
+            || normalize_cwd_key(&guard.default_cwd) == key;
+        if apply_default {
+            apply_approval_value_to_controls(&mut guard.default_controls, &mode);
+        }
+        guard.revision = guard.revision.saturating_add(1);
+    }
+
+    pub fn draft_snapshot(&self) -> ComposerDraft {
+        self.controller.snapshot().draft.clone()
+    }
+
+    pub fn apply_draft_snapshot(&self, destination: &ComposerDestination, draft: ComposerDraft) {
+        let _ = self.controller.edit(destination, draft);
+        self.bump_ui();
+    }
+
+    pub fn begin_new_thread_draft(&self, target: DraftProjectTarget) {
+        let endpoint_id = self.endpoint_id();
+        if target.endpoint_id != endpoint_id || target.workspace_id.trim().is_empty() {
+            return;
+        }
+        let dest = ComposerDestination::NewThread {
+            endpoint_id: target.endpoint_id.clone(),
+            workspace_id: target.workspace_id.clone(),
+        };
+        let old_lease = {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            if guard.dropped {
+                return;
+            }
+            guard.desired_history_session = None;
+            guard.history_acquire_attempted = None;
+            guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
+            guard.published_lease_generation = guard.history_lease_generation;
+            let prev = guard.history_lease.take();
+            guard.active_draft_target = Some(target.clone());
+            if !target.cwd.trim().is_empty() {
+                guard.default_cwd = target.cwd.clone();
+                let key = normalize_cwd_key(&target.cwd);
+                if let Some(mode) = guard.project_approval_modes.get(&key).cloned() {
+                    apply_approval_value_to_controls(&mut guard.default_controls, &mode);
+                }
+            }
+            guard.revision = guard.revision.saturating_add(1);
+            prev
+        };
+        drop(old_lease);
+        let pub_guard = self
+            .selection_publish
+            .lock()
+            .expect("selection publish lock");
+        let _ = self.controller.select(dest);
+        drop(pub_guard);
+        self.wake.wake();
+    }
+
+    pub fn retarget_new_thread_draft(&self, target: DraftProjectTarget) {
+        let snap = self.controller.snapshot();
+        let prev_dest = snap.selection.as_ref().map(|s| s.destination.clone());
+        let saved_draft = snap.draft.clone();
+        let next_dest = ComposerDestination::NewThread {
+            endpoint_id: target.endpoint_id.clone(),
+            workspace_id: target.workspace_id.clone(),
+        };
+        self.begin_new_thread_draft(target);
+        if !saved_draft.text.is_empty()
+            || !saved_draft.artifacts.is_empty()
+            || !saved_draft.annotations.is_empty()
+            || !saved_draft.settings.is_empty()
+        {
+            let _ = self.controller.edit(&next_dest, saved_draft);
+        }
+        if let Some(old_dest) = prev_dest
+            && matches!(old_dest, ComposerDestination::NewThread { .. })
+            && old_dest != next_dest
+        {
+            self.controller.forget_destination(&old_dest);
+        }
+        self.wake.wake();
+    }
+
+    pub fn supports_host_directory_picker(&self) -> bool {
+        self.runtime.inspect(|store| {
+            store.endpoint_capabilities.supports("directoryPicker/list")
+                || store.endpoint_capabilities.supports("directories.list")
+        })
+    }
+
+    pub fn list_host_directories_blocking(
+        &self,
+        path: Option<&str>,
+    ) -> Result<Vec<HostDirectoryEntry>> {
+        let use_slash = self
+            .runtime
+            .inspect(|store| store.endpoint_capabilities.supports("directoryPicker/list"));
+        let method = if use_slash {
+            "directoryPicker/list"
+        } else {
+            "directories.list"
+        };
+        let payload = match path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => json!({ "path": p }),
+            None => json!({}),
+        };
+        let rpc_id = format!("dir-list-{}", uuid::Uuid::new_v4());
+        let runtime = Arc::clone(&self.runtime);
+        let value = self
+            .handle
+            .block_on(async move { runtime.call(method, payload, &rpc_id).await })?;
+        Ok(parse_host_directory_entries(&value))
+    }
+
     pub fn set_live_kernel_tools(&self, enabled: bool) {
         self.ui.lock().expect("run ui lock").live_kernel_tools = enabled;
     }
@@ -1321,6 +1558,7 @@ impl RunWorkbenchBinding {
     /// is preserved and acquires the selected session's history lease as soon as
     /// `SessionRuntime` becomes `Ready`.
     pub fn select_session(&self, session_id: &str) {
+        let resolved_cwd = self.session_cwd(session_id);
         let (need_acquire, old_lease) = {
             let mut guard = self.ui.lock().expect("run ui lock");
             if guard.dropped {
@@ -1329,6 +1567,10 @@ impl RunWorkbenchBinding {
             let scope = RunScope::main(guard.endpoint_id.clone(), session_id);
             if scope.validate().is_err() {
                 return;
+            }
+            guard.active_draft_target = None;
+            if let Some(cwd) = resolved_cwd {
+                guard.default_cwd = cwd;
             }
             guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
             guard.desired_history_session = Some(session_id.to_owned());
@@ -1501,42 +1743,90 @@ impl RunWorkbenchBinding {
             return;
         };
         let prep = self.preparation_for_destination(destination);
-        let target_session = match destination {
-            ComposerDestination::Run { scope } => Some(scope.session_id.clone()),
-            _ => None,
-        };
-        let start_error_seq = target_session
-            .as_deref()
-            .map(|sid| current_session_error_seq(&self.ui, sid))
-            .unwrap_or(0);
         let controller = Arc::clone(&self.controller);
+        let runtime = Arc::clone(&self.runtime);
         let ui = Arc::clone(&self.ui);
         let wake = Arc::clone(&self.wake);
-        self.handle.spawn(async move {
-            match controller.dispatch_with(ticket, None, &prep).await {
-                Ok(_) => {
-                    if let Some(sid) = &target_session {
-                        clear_session_error_if_not_newer(&ui, sid, start_error_seq);
-                    } else {
-                        let mut guard = ui.lock().expect("run ui lock");
-                        guard.last_error = None;
-                        guard.revision = guard.revision.saturating_add(1);
+        match destination {
+            ComposerDestination::NewThread {
+                endpoint_id: _,
+                workspace_id,
+            } => {
+                let (target_cwd, live_tools, default_controls_snap) = {
+                    let guard = self.ui.lock().expect("run ui lock");
+                    let cwd = guard
+                        .active_draft_target
+                        .as_ref()
+                        .filter(|t| t.workspace_id == *workspace_id && !t.cwd.trim().is_empty())
+                        .map(|t| t.cwd.clone())
+                        .unwrap_or_else(|| guard.default_cwd.clone());
+                    (cwd, guard.live_kernel_tools, guard.default_controls.clone())
+                };
+                let execution = if live_tools && !target_cwd.trim().is_empty() {
+                    Some(json!({
+                        "cwd": target_cwd,
+                        "read_roots": [target_cwd],
+                        "writable_roots": [target_cwd],
+                        "toolchain_roots": ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"],
+                        "network": false,
+                        "allowed_tools": ["read", "write", "edit", "shell"],
+                        "mcp": []
+                    }))
+                } else {
+                    None
+                };
+                let create_req = tekes_agent_contract::CreateSessionRequest {
+                    cwd: Some(target_cwd.clone()),
+                    workspace_id: Some(workspace_id.clone()),
+                    session_id: None,
+                    agent_preset: None,
+                    execution,
+                };
+                let new_prep = NewThreadSubmissionPreparation {
+                    inner: prep,
+                    runtime: Arc::clone(&runtime),
+                    ui: Arc::clone(&ui),
+                    cwd: target_cwd,
+                    default_controls: default_controls_snap,
+                };
+                self.handle.spawn(async move {
+                    match controller
+                        .dispatch_with(ticket, Some(create_req), &new_prep)
+                        .await
+                    {
+                        Ok(_) => {
+                            let mut guard = ui.lock().expect("run ui lock");
+                            guard.last_error = None;
+                            guard.revision = guard.revision.saturating_add(1);
+                        }
+                        Err(err) => {
+                            eprintln!("AgentKit submit failed: {err:#}");
+                            let _ = runtime;
+                            let mut guard = ui.lock().expect("run ui lock");
+                            guard.last_error = Some(err.to_string());
+                            guard.revision = guard.revision.saturating_add(1);
+                        }
                     }
-                }
-                Err(err) => {
-                    eprintln!("AgentKit submit failed: {err:#}");
-                    let msg = err.to_string();
-                    if let Some(sid) = &target_session {
-                        record_session_error(&ui, sid, Some(msg));
-                    } else {
-                        let mut guard = ui.lock().expect("run ui lock");
-                        guard.last_error = Some(msg);
-                        guard.revision = guard.revision.saturating_add(1);
-                    }
-                }
+                    wake.wake();
+                });
             }
-            wake.wake();
-        });
+            ComposerDestination::Run { scope } => {
+                let target_session = scope.session_id.clone();
+                let start_error_seq = current_session_error_seq(&self.ui, &target_session);
+                self.handle.spawn(async move {
+                    match controller.dispatch_with(ticket, None, &prep).await {
+                        Ok(_) => {
+                            clear_session_error_if_not_newer(&ui, &target_session, start_error_seq);
+                        }
+                        Err(err) => {
+                            eprintln!("AgentKit submit failed: {err:#}");
+                            record_session_error(&ui, &target_session, Some(err.to_string()));
+                        }
+                    }
+                    wake.wake();
+                });
+            }
+        }
         self.bump_ui();
     }
 
@@ -2266,22 +2556,32 @@ impl RunWorkbenchBinding {
         });
         let target_sid = target_scope.as_ref().map(|s| s.session_id.clone());
         let expected_epoch = self.runtime.inspect(|s| s.connection_epoch);
+        let active_cwd = self.active_cwd();
         let approval_value = {
             let mut guard = self.ui.lock().expect("run ui lock");
-            let controls = guard.controls_for_mut(target_sid.as_deref());
-            controls.selected_preset = preset.clone();
-            controls.approval_generation = controls.approval_generation.saturating_add(1);
-            let raw_val = controls
-                .approval_options
-                .get(index)
-                .map(|o| o.value.clone())
-                .or_else(|| match preset.as_str() {
-                    "Workspace Write" => Some("workspace-write".to_owned()),
-                    "Read Only" => Some("read-only".to_owned()),
-                    "Full Access" => Some("danger-full-access".to_owned()),
-                    _ => None,
-                });
-            controls.selected_approval_value = raw_val.clone();
+            let raw_val = {
+                let controls = guard.controls_for_mut(target_sid.as_deref());
+                controls.selected_preset = preset.clone();
+                controls.approval_generation = controls.approval_generation.saturating_add(1);
+                let raw_val = controls
+                    .approval_options
+                    .get(index)
+                    .map(|o| o.value.clone())
+                    .or_else(|| match preset.as_str() {
+                        "Workspace Write" => Some("workspace-write".to_owned()),
+                        "Read Only" => Some("read-only".to_owned()),
+                        "Full Access" => Some("danger-full-access".to_owned()),
+                        _ => None,
+                    });
+                controls.selected_approval_value = raw_val.clone();
+                raw_val
+            };
+            if let (Some(cwd), Some(val)) = (&active_cwd, &raw_val) {
+                let key = normalize_cwd_key(cwd);
+                if !key.is_empty() {
+                    guard.project_approval_modes.insert(key, val.clone());
+                }
+            }
             guard.revision = guard.revision.saturating_add(1);
             raw_val
         };
@@ -2957,6 +3257,120 @@ impl RunWorkbenchBinding {
         self.wake.wake();
         res.map(|_| ())
     }
+}
+
+fn normalize_cwd_key(cwd: &str) -> String {
+    let trimmed = cwd.trim().trim_end_matches('/');
+    if trimmed.is_empty() && cwd.trim().starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn extract_summary_cwd(summary: &Value) -> Option<String> {
+    let candidates = [
+        summary.get("cwd").and_then(Value::as_str),
+        summary
+            .get("workspace")
+            .and_then(|w| w.get("cwd"))
+            .and_then(Value::as_str),
+        summary
+            .get("execution")
+            .and_then(|e| e.get("cwd"))
+            .and_then(Value::as_str),
+        summary.get("workspacePath").and_then(Value::as_str),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn apply_approval_value_to_controls(controls: &mut SessionControlState, mode: &str) {
+    let label = controls
+        .approval_options
+        .iter()
+        .find(|opt| opt.value == mode)
+        .map(|opt| opt.label.clone())
+        .unwrap_or_else(|| approval_label_for(mode, None));
+    controls.selected_approval_value = Some(mode.to_owned());
+    controls.selected_preset = label;
+}
+
+fn sync_default_cwd_from_active_summary(runtime: &SessionRuntime, ui: &Mutex<RunUiState>) {
+    let sid = {
+        let guard = ui.lock().expect("run ui lock");
+        if guard.dropped || guard.active_draft_target.is_some() {
+            return;
+        }
+        guard.desired_history_session.clone()
+    };
+    let Some(sid) = sid else {
+        return;
+    };
+    let resolved_cwd = runtime.inspect(|store| {
+        store
+            .sessions
+            .get(&sid)
+            .and_then(|proj| proj.summary.as_ref())
+            .and_then(extract_summary_cwd)
+    });
+    if let Some(cwd) = resolved_cwd {
+        let mut guard = ui.lock().expect("run ui lock");
+        if !guard.dropped
+            && guard.active_draft_target.is_none()
+            && guard.desired_history_session.as_deref() == Some(sid.as_str())
+            && guard.default_cwd != cwd
+        {
+            guard.default_cwd = cwd;
+            guard.revision = guard.revision.saturating_add(1);
+        }
+    }
+}
+
+fn parse_host_directory_entries(value: &Value) -> Vec<HostDirectoryEntry> {
+    let arr = value
+        .get("entries")
+        .or_else(|| value.get("directories"))
+        .or_else(|| value.get("items"))
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(arr) = arr else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|entry| {
+            let path = entry
+                .get("path")
+                .or_else(|| entry.get("fullPath"))
+                .and_then(Value::as_str)?
+                .trim();
+            if path.is_empty() {
+                return None;
+            }
+            let name = entry
+                .get("name")
+                .or_else(|| entry.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+                .to_owned();
+            let is_dir = entry
+                .get("isDirectory")
+                .or_else(|| entry.get("isDir"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            Some(HostDirectoryEntry {
+                path: path.to_owned(),
+                name,
+                is_dir,
+            })
+        })
+        .collect()
 }
 
 fn publish_latest_selection_locked(

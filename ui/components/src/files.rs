@@ -37,6 +37,8 @@ pub enum FilesIntent {
 #[derive(Debug)]
 pub struct WorkspaceFilesSurface {
     next_key: u64,
+    dataset_gen: u64,
+    last_workspace_id: String,
     path_to_key: BTreeMap<String, TreeNodeKey>,
     key_to_path: BTreeMap<TreeNodeKey, String>,
     key_is_dir: BTreeMap<TreeNodeKey, bool>,
@@ -55,6 +57,8 @@ impl WorkspaceFilesSurface {
     pub fn new() -> Self {
         Self {
             next_key: 1,
+            dataset_gen: 1,
+            last_workspace_id: String::new(),
             path_to_key: BTreeMap::new(),
             key_to_path: BTreeMap::new(),
             key_is_dir: BTreeMap::new(),
@@ -164,6 +168,15 @@ impl WorkspaceFilesSurface {
     ) {
         self.last_mode = width_mode;
 
+        if self.last_workspace_id != workspace_id {
+            self.last_workspace_id = workspace_id.to_owned();
+            self.dataset_gen = self.dataset_gen.saturating_add(1);
+            self.path_to_key.clear();
+            self.key_to_path.clear();
+            self.key_is_dir.clear();
+            self.last_sig.clear();
+        }
+
         if let Some(header) = host
             .get_mut(FILES_HEADER_ID)
             .and_then(|c| c.component_mut::<TextContent>())
@@ -178,7 +191,7 @@ impl WorkspaceFilesSurface {
             }
         }
 
-        let mut sig = String::new();
+        let mut sig = format!("ws:{workspace_id}|");
         let mut tree_nodes = Vec::with_capacity(items.len());
         self.key_is_dir.clear();
 
@@ -213,7 +226,7 @@ impl WorkspaceFilesSurface {
 
         if sig != self.last_sig
             && host
-                .replace_tree_nodes(FILES_TREE_ID, TreeDatasetKey(1), tree_nodes)
+                .replace_tree_nodes(FILES_TREE_ID, TreeDatasetKey(self.dataset_gen), tree_nodes)
                 .is_ok()
         {
             self.last_sig = sig;

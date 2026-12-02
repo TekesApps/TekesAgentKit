@@ -54,9 +54,24 @@ pub struct SidebarEndpointSource<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SidebarWorkspaceEntry {
+    pub workspace_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub is_remote: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SidebarGroup {
     pub key: SidebarGroupKey,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub collapsed: bool,
     pub items: Vec<SidebarSessionItem>,
 }
@@ -354,6 +369,26 @@ pub fn project_sidebar(
     search_query: &str,
     now_ms: i64,
 ) -> SidebarProjection {
+    project_sidebar_with_workspaces(
+        sources,
+        &BTreeMap::new(),
+        pinned_addresses,
+        preferences,
+        search_query,
+        now_ms,
+    )
+}
+
+/// Project sessions and registered workspaces (including empty projects with zero active threads)
+/// into standalone `Pinned`, grouped active sections, and optional `Archived` section.
+pub fn project_sidebar_with_workspaces(
+    sources: &[SidebarEndpointSource<'_>],
+    registered_workspaces: &BTreeMap<String, Vec<SidebarWorkspaceEntry>>,
+    pinned_addresses: &BTreeSet<SessionAddress>,
+    preferences: &SidebarPreferences,
+    search_query: &str,
+    now_ms: i64,
+) -> SidebarProjection {
     let query_lower = search_query.trim().to_lowercase();
     let mut source_order = BTreeMap::<String, usize>::new();
     let mut endpoint_labels = BTreeMap::<String, String>::new();
@@ -464,12 +499,17 @@ pub fn project_sidebar(
             collapsed: preferences.is_group_collapsed(&key),
             key,
             label: "Pinned".to_owned(),
+            workspace_path: None,
+            workspace_id: None,
             items: active_pinned,
         })
     };
 
     let groups = build_active_groups(
         active_unpinned,
+        sources,
+        registered_workspaces,
+        &query_lower,
         preferences,
         &source_order,
         &endpoint_labels,
@@ -485,6 +525,8 @@ pub fn project_sidebar(
             collapsed: preferences.is_group_collapsed(&key),
             key,
             label: "Archived".to_owned(),
+            workspace_path: None,
+            workspace_id: None,
             items: archived_items,
         })
     } else {
@@ -502,15 +544,23 @@ pub fn project_sidebar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_active_groups(
     mut items: Vec<SidebarSessionItem>,
+    sources: &[SidebarEndpointSource<'_>],
+    registered_workspaces: &BTreeMap<String, Vec<SidebarWorkspaceEntry>>,
+    query_lower: &str,
     preferences: &SidebarPreferences,
     source_order: &BTreeMap<String, usize>,
     endpoint_labels: &BTreeMap<String, String>,
     multi_endpoint: bool,
     now_ms: i64,
 ) -> Vec<SidebarGroup> {
-    if items.is_empty() {
+    if items.is_empty()
+        && !(preferences.group_by == SidebarGroupBy::Folder
+            && (sources.iter().any(|s| !s.store.workspaces.is_empty())
+                || !registered_workspaces.is_empty()))
+    {
         return Vec::new();
     }
 
@@ -522,43 +572,173 @@ fn build_active_groups(
                 collapsed: preferences.is_group_collapsed(&key),
                 key,
                 label: "Threads".to_owned(),
+                workspace_path: None,
+                workspace_id: None,
                 items,
             }]
         }
         SidebarGroupBy::Folder => {
-            let mut buckets =
-                BTreeMap::<SidebarFolderKey, (Option<String>, Vec<SidebarSessionItem>)>::new();
-            for item in items {
-                let entry = buckets
-                    .entry(item.folder_key.clone())
-                    .or_insert_with(|| (item.folder_label.clone(), Vec::new()));
-                if entry.0.is_none() && item.folder_label.is_some() {
-                    entry.0 = item.folder_label.clone();
+            struct FolderBucket {
+                label: Option<String>,
+                workspace_path: Option<String>,
+                workspace_id: Option<String>,
+                items: Vec<SidebarSessionItem>,
+            }
+            let mut buckets = BTreeMap::<SidebarFolderKey, FolderBucket>::new();
+            let mut path_to_key = BTreeMap::<(String, String), SidebarFolderKey>::new();
+
+            // Seed buckets from authoritative store workspaces and host-opened workspaces
+            // so empty projects still render cleanly as Folder sections.
+            for source in sources {
+                let endpoint_id = if source.endpoint_id.is_empty() {
+                    source.store.endpoint_id.as_str()
+                } else {
+                    source.endpoint_id
+                };
+                for ws in &source.store.workspaces {
+                    let Some(ws_id) = non_empty_str(ws.get("workspaceId")) else {
+                        continue;
+                    };
+                    let ws_path = non_empty_str(ws.get("path")).map(str::to_owned);
+                    let label = non_empty_str(ws.get("title"))
+                        .or_else(|| non_empty_str(ws.get("name")))
+                        .map(str::to_owned)
+                        .or_else(|| ws_path.as_deref().and_then(path_basename))
+                        .unwrap_or_else(|| ws_id.to_owned());
+                    if !query_lower.is_empty()
+                        && !label.to_lowercase().contains(query_lower)
+                        && !ws_path
+                            .as_deref()
+                            .is_some_and(|p| p.to_lowercase().contains(query_lower))
+                    {
+                        continue;
+                    }
+                    let fk = SidebarFolderKey {
+                        endpoint_id: endpoint_id.to_owned(),
+                        identity: SidebarFolderIdentity::Id(ws_id.to_owned()),
+                    };
+                    if let Some(p) = &ws_path {
+                        path_to_key.insert((endpoint_id.to_owned(), p.clone()), fk.clone());
+                    }
+                    buckets.entry(fk).or_insert_with(|| FolderBucket {
+                        label: Some(label),
+                        workspace_path: ws_path,
+                        workspace_id: Some(ws_id.to_owned()),
+                        items: Vec::new(),
+                    });
                 }
-                entry.1.push(item);
+                if let Some(entries) = registered_workspaces.get(endpoint_id) {
+                    for entry in entries {
+                        if !query_lower.is_empty()
+                            && !entry.label.to_lowercase().contains(query_lower)
+                            && !entry
+                                .path
+                                .as_deref()
+                                .is_some_and(|p| p.to_lowercase().contains(query_lower))
+                        {
+                            continue;
+                        }
+                        let existing_key = entry.path.as_deref().and_then(|p| {
+                            path_to_key
+                                .get(&(endpoint_id.to_owned(), p.to_owned()))
+                                .cloned()
+                        });
+                        let fk = existing_key.unwrap_or_else(|| SidebarFolderKey {
+                            endpoint_id: endpoint_id.to_owned(),
+                            identity: entry
+                                .path
+                                .as_ref()
+                                .map(|p| SidebarFolderIdentity::Path(p.clone()))
+                                .unwrap_or_else(|| {
+                                    SidebarFolderIdentity::Id(entry.workspace_id.clone())
+                                }),
+                        });
+                        if let Some(p) = &entry.path {
+                            path_to_key
+                                .entry((endpoint_id.to_owned(), p.clone()))
+                                .or_insert_with(|| fk.clone());
+                        }
+                        let bucket = buckets.entry(fk).or_insert_with(|| FolderBucket {
+                            label: Some(entry.label.clone()),
+                            workspace_path: entry.path.clone(),
+                            workspace_id: Some(entry.workspace_id.clone()),
+                            items: Vec::new(),
+                        });
+                        if bucket.workspace_path.is_none() {
+                            bucket.workspace_path = entry.path.clone();
+                        }
+                        if bucket.workspace_id.is_none() {
+                            bucket.workspace_id = Some(entry.workspace_id.clone());
+                        }
+                    }
+                }
+            }
+            for item in items {
+                let target_key = item
+                    .cwd
+                    .as_deref()
+                    .and_then(|p| {
+                        path_to_key
+                            .get(&(item.address.endpoint_id.clone(), p.to_owned()))
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| item.folder_key.clone());
+                let item_ws_id = match &target_key.identity {
+                    SidebarFolderIdentity::Id(id) => Some(id.clone()),
+                    _ => None,
+                };
+                let bucket = buckets.entry(target_key).or_insert_with(|| FolderBucket {
+                    label: item.folder_label.clone(),
+                    workspace_path: item.cwd.clone(),
+                    workspace_id: item_ws_id,
+                    items: Vec::new(),
+                });
+                if bucket.label.is_none() && item.folder_label.is_some() {
+                    bucket.label = item.folder_label.clone();
+                }
+                if bucket.workspace_path.is_none() && item.cwd.is_some() {
+                    bucket.workspace_path = item.cwd.clone();
+                }
+                bucket.items.push(item);
+            }
+
+            if buckets.is_empty() {
+                return Vec::new();
             }
 
             // Count distinct folder keys sharing the same display label across endpoints.
             let mut label_counts = BTreeMap::<String, usize>::new();
-            for (folder_key, (label, _)) in &buckets {
+            for (folder_key, bucket) in &buckets {
                 if !matches!(folder_key.identity, SidebarFolderIdentity::None) {
-                    let display = label.clone().unwrap_or_else(|| "Unassigned".to_owned());
+                    let display = bucket
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| "Unassigned".to_owned());
                     *label_counts.entry(display).or_insert(0) += 1;
                 }
             }
 
-            let mut groups: Vec<(SidebarFolderKey, String, i64, Vec<SidebarSessionItem>)> = buckets
+            struct ProjectedFolderGroup {
+                key: SidebarFolderKey,
+                label: String,
+                workspace_path: Option<String>,
+                workspace_id: Option<String>,
+                max_updated: i64,
+                items: Vec<SidebarSessionItem>,
+            }
+            let mut groups: Vec<ProjectedFolderGroup> = buckets
                 .into_iter()
-                .map(|(folder_key, (label, mut group_items))| {
-                    sort_items(&mut group_items, preferences.sort);
-                    let max_updated = group_items
+                .map(|(folder_key, mut bucket)| {
+                    sort_items(&mut bucket.items, preferences.sort);
+                    let max_updated = bucket
+                        .items
                         .iter()
                         .map(|i| i.updated_at_ms)
                         .max()
                         .unwrap_or(0);
                     let base_label = match &folder_key.identity {
                         SidebarFolderIdentity::None => "Unassigned".to_owned(),
-                        _ => label.unwrap_or_else(|| "Unassigned".to_owned()),
+                        _ => bucket.label.unwrap_or_else(|| "Unassigned".to_owned()),
                     };
                     let display_label = if multi_endpoint
                         && !matches!(folder_key.identity, SidebarFolderIdentity::None)
@@ -572,40 +752,52 @@ fn build_active_groups(
                     } else {
                         base_label
                     };
-                    (folder_key, display_label, max_updated, group_items)
+                    ProjectedFolderGroup {
+                        key: folder_key,
+                        label: display_label,
+                        workspace_path: bucket.workspace_path,
+                        workspace_id: bucket.workspace_id,
+                        max_updated,
+                        items: bucket.items,
+                    }
                 })
                 .collect();
 
-            groups.sort_by(|(ka, la, ua, _), (kb, lb, ub, _)| {
-                let a_unassigned = matches!(ka.identity, SidebarFolderIdentity::None);
-                let b_unassigned = matches!(kb.identity, SidebarFolderIdentity::None);
+            groups.sort_by(|a, b| {
+                let a_unassigned = matches!(a.key.identity, SidebarFolderIdentity::None);
+                let b_unassigned = matches!(b.key.identity, SidebarFolderIdentity::None);
                 a_unassigned
                     .cmp(&b_unassigned)
                     .then_with(|| match preferences.sort {
-                        SidebarSort::RecentActivity => ub
-                            .cmp(ua)
-                            .then_with(|| la.to_lowercase().cmp(&lb.to_lowercase())),
-                        SidebarSort::TitleAscending => la
+                        SidebarSort::RecentActivity => b
+                            .max_updated
+                            .cmp(&a.max_updated)
+                            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase())),
+                        SidebarSort::TitleAscending => a
+                            .label
                             .to_lowercase()
-                            .cmp(&lb.to_lowercase())
-                            .then_with(|| la.cmp(lb)),
-                        SidebarSort::TitleDescending => lb
+                            .cmp(&b.label.to_lowercase())
+                            .then_with(|| a.label.cmp(&b.label)),
+                        SidebarSort::TitleDescending => b
+                            .label
                             .to_lowercase()
-                            .cmp(&la.to_lowercase())
-                            .then_with(|| lb.cmp(la)),
+                            .cmp(&a.label.to_lowercase())
+                            .then_with(|| b.label.cmp(&a.label)),
                     })
-                    .then_with(|| ka.cmp(kb))
+                    .then_with(|| a.key.cmp(&b.key))
             });
 
             groups
                 .into_iter()
-                .map(|(folder_key, label, _, items)| {
-                    let key = SidebarGroupKey::Folder(folder_key);
+                .map(|g| {
+                    let key = SidebarGroupKey::Folder(g.key);
                     SidebarGroup {
                         collapsed: preferences.is_group_collapsed(&key),
                         key,
-                        label,
-                        items,
+                        label: g.label,
+                        workspace_path: g.workspace_path,
+                        workspace_id: g.workspace_id,
+                        items: g.items,
                     }
                 })
                 .collect()
@@ -635,6 +827,8 @@ fn build_active_groups(
                         collapsed: preferences.is_group_collapsed(&key),
                         key,
                         label: time_bucket_label(bucket).to_owned(),
+                        workspace_path: None,
+                        workspace_id: None,
                         items: group_items,
                     });
                 }
@@ -667,6 +861,8 @@ fn build_active_groups(
                         collapsed: preferences.is_group_collapsed(&key),
                         key,
                         label: activity_bucket_label(bucket).to_owned(),
+                        workspace_path: None,
+                        workspace_id: None,
                         items: group_items,
                     });
                 }
@@ -705,6 +901,8 @@ fn build_active_groups(
                         collapsed: preferences.is_group_collapsed(&key),
                         key,
                         label,
+                        workspace_path: None,
+                        workspace_id: None,
                         items,
                     }
                 })
@@ -1013,5 +1211,62 @@ mod tests {
         assert_eq!(flat_proj.groups.len(), 1);
         assert_eq!(flat_proj.groups[0].key, SidebarGroupKey::All);
         assert_eq!(flat_proj.groups[0].items.len(), 2);
+    }
+
+    #[test]
+    fn projects_registered_empty_workspaces_in_folder_mode_and_filters_on_search() {
+        let store = make_store("kernel");
+        let sources = [SidebarEndpointSource {
+            endpoint_id: "kernel",
+            endpoint_label: "Native Kernel",
+            harness_kind: "native",
+            store: &store,
+            application_archived: &BTreeSet::new(),
+        }];
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "kernel".to_owned(),
+            vec![
+                SidebarWorkspaceEntry {
+                    workspace_id: "ws-empty".to_owned(),
+                    label: "Empty Alpha".to_owned(),
+                    path: Some("/tmp/empty-alpha".to_owned()),
+                    is_remote: false,
+                },
+                SidebarWorkspaceEntry {
+                    workspace_id: "ws-other".to_owned(),
+                    label: "Empty Beta".to_owned(),
+                    path: Some("/tmp/empty-beta".to_owned()),
+                    is_remote: false,
+                },
+            ],
+        );
+        let prefs = SidebarPreferences::default();
+        let all_proj = project_sidebar_with_workspaces(
+            &sources,
+            &registered,
+            &BTreeSet::new(),
+            &prefs,
+            "",
+            1_760_000_000_000,
+        );
+        assert_eq!(all_proj.groups.len(), 2);
+        assert!(all_proj.groups.iter().all(|g| g.items.is_empty()));
+        assert_eq!(all_proj.groups[0].workspace_id.as_deref(), Some("ws-empty"));
+        assert_eq!(
+            all_proj.groups[0].workspace_path.as_deref(),
+            Some("/tmp/empty-alpha")
+        );
+
+        let filtered = project_sidebar_with_workspaces(
+            &sources,
+            &registered,
+            &BTreeSet::new(),
+            &prefs,
+            "beta",
+            1_760_000_000_000,
+        );
+        assert_eq!(filtered.groups.len(), 1);
+        assert_eq!(filtered.groups[0].label, "Empty Beta");
     }
 }

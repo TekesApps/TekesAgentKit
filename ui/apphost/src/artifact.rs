@@ -51,9 +51,12 @@ impl ArtifactViewerAdapter {
         if let Some(path) = workbench.artifact_target(&self.instance_id) {
             return Some(path);
         }
+        let current_ws_id = workbench.active_workspace_id();
         if !self.loaded_once {
             self.loaded_once = true;
-            if let Some(req) = workbench.pop_pending_artifact() {
+            if let Some(req) = workbench.pop_pending_artifact()
+                && current_ws_id.as_deref() == Some(req.workspace_id.as_str())
+            {
                 workbench.set_artifact_target(&self.instance_id, req.path.clone());
                 return Some(req.path);
             }
