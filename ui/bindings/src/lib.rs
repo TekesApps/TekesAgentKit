@@ -17,8 +17,8 @@ pub use fixture_sep::{
 pub use fixture_wse::{DeterministicWorkspaceEndpoint, ReadOnlyFsWorkspaceEndpoint};
 pub use run::{
     AVAILABLE_EFFORTS, AVAILABLE_HARNESSES, AVAILABLE_MODELS, AVAILABLE_PRESETS,
-    ApprovalModeOption, ModelCatalogEntry, RunWorkbenchBinding, SidebarFilterMode,
-    SidebarSessionRow,
+    ApprovalModeOption, DraftProjectTarget, HostDirectoryEntry, ModelCatalogEntry,
+    RunWorkbenchBinding, SidebarFilterMode, SidebarSessionRow,
 };
 pub use settings::{
     HarnessSettingField, HarnessSettingKind, HarnessSettingsBinding, HarnessSettingsState,
@@ -29,6 +29,7 @@ pub use tasks_sidechat::{
     ChildRunBinding, ChildRunStatus, ChildRunViewSnapshot, QueuedPromptItem, SideChatAccess,
     SideChatBinding, SideChatViewSnapshot, TaskRowEntry, project_queued_prompts, project_tasks,
 };
+pub use tekes_agent_presentation::SidebarWorkspaceEntry;
 pub use workspace::{
     ChangesSnapshot, ChangesViewMode, LoadedArtifact, LoadedArtifactContent, WorkspaceBinding,
     WorkspaceChangedItem, WorkspaceTreeItem, sha256_prefixed,

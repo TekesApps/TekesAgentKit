@@ -482,7 +482,7 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                 if let Some(run) = workbench.run_binding() {
                     let snapshot = run.run_snapshot();
                     let intents = composer.handle_actions(host, &snapshot, &records);
-                    apply_composer_intents(&run, intents);
+                    apply_composer_intents(workbench, &run, intents);
                 }
             }
             MountedSurface::AgentRun(transcript, composer) => {
@@ -491,7 +491,7 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                     let t_intents = transcript.handle_actions(host, &snapshot, &records);
                     apply_transcript_intents(workbench, &run, &snapshot, t_intents);
                     let c_intents = composer.handle_actions(host, &snapshot, &records);
-                    apply_composer_intents(&run, c_intents);
+                    apply_composer_intents(workbench, &run, c_intents);
                 }
             }
             MountedSurface::Sidebar(sidebar) => {
@@ -507,9 +507,20 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                             workbench.select_session(address);
                         }
                         SidebarIntent::CreateSession => {
-                            if let Some(run) = workbench.run_binding() {
-                                run.create_session("/fixture/tekes-agentkit");
-                            }
+                            workbench.begin_new_thread_for_active_project();
+                        }
+                        SidebarIntent::OpenProject => {
+                            let _ = workbench.open_local_project(false);
+                        }
+                        SidebarIntent::SelectWorkspace {
+                            endpoint_id, path, ..
+                        } => {
+                            let _ = workbench.activate_project(&endpoint_id, &path, false);
+                        }
+                        SidebarIntent::CreateThreadInWorkspace {
+                            endpoint_id, path, ..
+                        } => {
+                            workbench.begin_new_thread_in_project(&endpoint_id, &path, false);
                         }
                         SidebarIntent::SearchChanged(q) => {
                             if let Some(sb) = &sidebar_binding {
@@ -791,6 +802,7 @@ fn apply_transcript_intents(
 }
 
 fn apply_composer_intents(
+    workbench: &SharedAgentWorkbench,
     run: &tekes_agent_ui_bindings::RunWorkbenchBinding,
     intents: Vec<ComposerIntent>,
 ) {
@@ -825,6 +837,16 @@ fn apply_composer_intents(
                 epoch,
             } => {
                 let _ = run.remove_queued_prompt_at_epoch(epoch, &session_id, &item_id);
+            }
+            ComposerIntent::SelectDraftProject {
+                endpoint_id,
+                workspace_id,
+            } => workbench.retarget_draft_project(&endpoint_id, &workspace_id),
+            ComposerIntent::OpenLocalProjectForDraft => {
+                let _ = workbench.open_local_project(true);
+            }
+            ComposerIntent::OpenHostFolderForDraft => {
+                let _ = workbench.open_host_folder_for_draft();
             }
         }
     }

@@ -574,31 +574,8 @@ impl SessionEndpoint for NativeSessionEndpoint {
             "invalid unary request",
         )?;
         require(payload.is_object(), "unary payload must be object")?;
-        if method == "session.create" && payload.get("execution").is_none() {
-            let cwd = string(&payload, "cwd")?.to_owned();
-            payload
-                .as_object_mut()
-                .expect("payload object")
-                .remove("cwd");
-            payload["execution"] = json!({"cwd":cwd,"read_roots":[],"writable_roots":[],"toolchain_roots":[],"network":false,"allowed_tools":[],"mcp":[]});
-        }
-        if method == "session.create"
-            && let Some(preset) = payload
-                .as_object_mut()
-                .and_then(|object| object.remove("agentPreset"))
-        {
-            require(
-                payload.get("identityProfile").is_none()
-                    && payload.get("preset").is_none()
-                    && preset.is_string(),
-                "conflicting identity profile or structured preset",
-            )?;
-            payload["identityProfile"] = preset;
-        }
-        if method == "session.create" && payload.get("preset").is_some() {
-            let request: NativePresetCreateRequest = serde_json::from_value(payload.clone())?;
-            request.validate()?;
-            payload = serde_json::to_value(request)?;
+        if method == "session.create" {
+            normalize_kernel_create_payload(&mut payload)?;
         }
         if method == "commands/run" {
             if let Some(id) = payload
@@ -672,5 +649,92 @@ impl SessionEndpoint for NativeSessionEndpoint {
     async fn close(&self) {
         self.lifetime.send_replace(true);
         let _ = self.commands.send(Command::Shutdown);
+    }
+}
+
+fn normalize_kernel_create_payload(payload: &mut Value) -> Result<()> {
+    if let Some(map) = payload.as_object_mut() {
+        // Kernel v4 `session.create` accepts `execution` (+ optional identity/preset/sessionId)
+        // and rejects unknown `workspaceId` / top-level `cwd`.
+        map.remove("workspaceId");
+    }
+    if payload.get("execution").is_none() {
+        let cwd = string(payload, "cwd")?.to_owned();
+        if let Some(map) = payload.as_object_mut() {
+            map.remove("cwd");
+        }
+        payload["execution"] = json!({
+            "cwd": cwd,
+            "read_roots": [],
+            "writable_roots": [],
+            "toolchain_roots": [],
+            "network": false,
+            "allowed_tools": [],
+            "mcp": []
+        });
+    } else if let Some(map) = payload.as_object_mut() {
+        map.remove("cwd");
+    }
+    if let Some(preset) = payload
+        .as_object_mut()
+        .and_then(|object| object.remove("agentPreset"))
+    {
+        require(
+            payload.get("identityProfile").is_none()
+                && payload.get("preset").is_none()
+                && preset.is_string(),
+            "conflicting identity profile or structured preset",
+        )?;
+        payload["identityProfile"] = preset;
+    }
+    if payload.get("preset").is_some() {
+        let request: NativePresetCreateRequest = serde_json::from_value(payload.clone())?;
+        request.validate()?;
+        *payload = serde_json::to_value(request)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod create_payload_tests {
+    use super::normalize_kernel_create_payload;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_kernel_create_strips_workspace_id_and_preserves_explicit_execution() {
+        let mut payload = json!({
+            "cwd": "/tmp/project-b",
+            "workspaceId": "ws-b",
+            "execution": {
+                "cwd": "/tmp/project-b",
+                "read_roots": ["/tmp/project-b"],
+                "writable_roots": ["/tmp/project-b"],
+                "toolchain_roots": ["/bin"],
+                "network": false,
+                "allowed_tools": ["read", "write"],
+                "mcp": []
+            }
+        });
+        normalize_kernel_create_payload(&mut payload).unwrap();
+        assert!(payload.get("workspaceId").is_none());
+        assert!(payload.get("cwd").is_none());
+        assert_eq!(payload["execution"]["cwd"], json!("/tmp/project-b"));
+        assert_eq!(
+            payload["execution"]["allowed_tools"],
+            json!(["read", "write"])
+        );
+    }
+
+    #[test]
+    fn normalize_kernel_create_synthesizes_execution_from_cwd_and_strips_workspace_id() {
+        let mut payload = json!({
+            "cwd": "/tmp/project-a",
+            "workspaceId": "ws-a"
+        });
+        normalize_kernel_create_payload(&mut payload).unwrap();
+        assert!(payload.get("workspaceId").is_none());
+        assert!(payload.get("cwd").is_none());
+        assert_eq!(payload["execution"]["cwd"], json!("/tmp/project-a"));
+        assert_eq!(payload["execution"]["allowed_tools"], json!([]));
     }
 }

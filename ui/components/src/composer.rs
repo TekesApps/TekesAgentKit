@@ -514,6 +514,24 @@ impl Component for ComposerInputRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftProjectOption {
+    pub endpoint_id: String,
+    pub workspace_id: String,
+    pub label: String,
+    pub path: String,
+    pub is_remote: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftProjectBarModel {
+    pub active_label: String,
+    pub active_path: String,
+    pub options: Vec<DraftProjectOption>,
+    pub supports_host_folder_picker: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComposerIntent {
     EditText {
         destination: ComposerDestination,
@@ -543,6 +561,12 @@ pub enum ComposerIntent {
         session_id: String,
         epoch: u64,
     },
+    SelectDraftProject {
+        endpoint_id: String,
+        workspace_id: String,
+    },
+    OpenLocalProjectForDraft,
+    OpenHostFolderForDraft,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -569,6 +593,7 @@ pub struct ComposerSurface {
     chip_targets: BTreeMap<ComponentId, ChipTarget>,
     active_queued: Option<QueuedStripItem>,
     last_queued_sig: String,
+    last_draft_bar_sig: String,
 }
 
 impl Default for ComposerSurface {
@@ -588,6 +613,7 @@ impl ComposerSurface {
             chip_targets: BTreeMap::new(),
             active_queued: None,
             last_queued_sig: String::new(),
+            last_draft_bar_sig: String::new(),
         }
     }
 
@@ -645,9 +671,14 @@ impl ComposerSurface {
             Insets::new(6.0, 10.0, 6.0, 10.0),
         );
 
+        let draft_project_slot = Content::new(
+            COMPOSER_DRAFT_PROJECT_SLOT_ID,
+            StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
+        );
+
         let column_body = Content::new(
             ComponentId(426),
-            StackContent::vertical(0.0, vec![queued_slot, card]),
+            StackContent::vertical(0.0, vec![queued_slot, draft_project_slot, card]),
         );
         let centered = CenteredColumn::content(
             COMPOSER_CENTER_COLUMN_ID,
@@ -757,15 +788,115 @@ impl ComposerSurface {
         }
     }
 
+    fn sync_draft_project_bar(
+        &mut self,
+        host: &mut ContentHost,
+        draft_projects: Option<&DraftProjectBarModel>,
+    ) {
+        let sig = match draft_projects {
+            Some(bar) => {
+                let mut s = format!(
+                    "show:{}:{}:{}:",
+                    bar.active_label, bar.active_path, bar.supports_host_folder_picker
+                );
+                for opt in &bar.options {
+                    s.push_str(&format!(
+                        "{}|{}|{}|{}|",
+                        opt.endpoint_id, opt.workspace_id, opt.label, opt.selected
+                    ));
+                }
+                s
+            }
+            None => "hidden".to_owned(),
+        };
+        if sig == self.last_draft_bar_sig {
+            return;
+        }
+        self.last_draft_bar_sig = sig;
+
+        let Some(bar) = draft_projects else {
+            replace_stack_children(host, COMPOSER_DRAFT_PROJECT_SLOT_ID, Vec::new());
+            return;
+        };
+
+        let mut entries: Vec<MenuEntry> = bar
+            .options
+            .iter()
+            .map(|opt| MenuEntry::Item {
+                value: format!("project:{}\x1f{}", opt.endpoint_id, opt.workspace_id),
+                label: opt.label.clone(),
+                checked: Some(opt.selected),
+                disabled: false,
+            })
+            .collect();
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        entries.push(MenuEntry::Item {
+            value: "action:open_local".to_owned(),
+            label: "Open Local Folder…".to_owned(),
+            checked: None,
+            disabled: false,
+        });
+        if bar.supports_host_folder_picker {
+            entries.push(MenuEntry::Item {
+                value: "action:open_host".to_owned(),
+                label: "Browse Host Folder…".to_owned(),
+                checked: None,
+                disabled: false,
+            });
+        }
+
+        let trigger = if bar.active_label.trim().is_empty() {
+            "Choose project ▾".to_owned()
+        } else {
+            format!("{} ▾", bar.active_label)
+        };
+        let mut menu = MenuContent::new(trigger, Vec::<String>::new());
+        let _ = menu.set_entries(entries);
+        menu.set_trigger_variant(ButtonVariant::Panel);
+        menu.set_trigger_transparent_chrome(true);
+        menu.set_trigger_help(Some("Choose project".to_owned()));
+
+        let row = Content::new(
+            COMPOSER_DRAFT_PROJECT_ROW_ID,
+            StackContent::horizontal(
+                Spacing::Micro.value(),
+                vec![
+                    Content::new(COMPOSER_DRAFT_PROJECT_LABEL_ID, secondary_text("Project:")),
+                    Content::new(COMPOSER_DRAFT_PROJECT_MENU_ID, menu),
+                ],
+            ),
+        );
+        replace_stack_children(host, COMPOSER_DRAFT_PROJECT_SLOT_ID, vec![row]);
+    }
+
     pub fn sync(
         &mut self,
         host: &mut ContentHost,
         snapshot: &RunSnapshot,
+        width_mode: ResponsiveWidthMode,
+    ) {
+        self.sync_with_draft_projects(host, snapshot, None, width_mode);
+    }
+
+    pub fn sync_with_draft_projects(
+        &mut self,
+        host: &mut ContentHost,
+        snapshot: &RunSnapshot,
+        draft_projects: Option<&DraftProjectBarModel>,
         _width_mode: ResponsiveWidthMode,
     ) {
         self.sync_queued_strip(host, snapshot);
 
         let destination = snapshot.selection.as_ref().map(|s| s.destination.clone());
+        self.sync_draft_project_bar(
+            host,
+            destination
+                .as_ref()
+                .filter(|d| matches!(d, ComposerDestination::NewThread { .. }))
+                .and(draft_projects),
+        );
         let is_composing = Self::composing(host);
         if self.selected != destination && !is_composing {
             host.focus(None, false);
@@ -949,6 +1080,25 @@ impl ComposerSurface {
             .unwrap_or(0);
 
         for record in records {
+            if let Some(ContentActionPayload::MenuSelection(sel)) = &record.payload
+                && record.action.target == COMPOSER_DRAFT_PROJECT_MENU_ID
+            {
+                if let Some(value) = sel.value_path().and_then(|p| p.last()) {
+                    if let Some(rest) = value.strip_prefix("project:")
+                        && let Some((endpoint_id, workspace_id)) = rest.split_once('\x1f')
+                    {
+                        out.push(ComposerIntent::SelectDraftProject {
+                            endpoint_id: endpoint_id.to_owned(),
+                            workspace_id: workspace_id.to_owned(),
+                        });
+                    } else if value == "action:open_local" {
+                        out.push(ComposerIntent::OpenLocalProjectForDraft);
+                    } else if value == "action:open_host" {
+                        out.push(ComposerIntent::OpenHostFolderForDraft);
+                    }
+                }
+                continue;
+            }
             if let Some(chip) = self.chip_targets.get(&record.action.target)
                 && matches!(record.action.kind, ContentActionKind::Activate)
                 && let Some(dest) = &self.selected

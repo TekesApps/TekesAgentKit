@@ -167,36 +167,55 @@ impl ArtifactViewerSurface {
         }
 
         let sig = match &model.kind {
-            ArtifactViewKind::Empty => "empty".to_owned(),
-            ArtifactViewKind::Loading => format!("loading:{}", model.path),
+            ArtifactViewKind::Empty => format!("empty:{}", model.workspace_id),
+            ArtifactViewKind::Loading => format!("loading:{}:{}", model.workspace_id, model.path),
             ArtifactViewKind::CodeText { text, language } => {
                 format!(
-                    "code:{}:{}:{language}:{}",
+                    "code:{}:{}:{}:{language}:{}:{text}",
+                    model.workspace_id,
                     model.path,
                     model.revision,
                     text.len()
                 )
             }
             ArtifactViewKind::Markdown(md) => {
-                format!("md:{}:{}:{}", model.path, model.revision, md.len())
+                format!(
+                    "md:{}:{}:{}:{}:{md}",
+                    model.workspace_id,
+                    model.path,
+                    model.revision,
+                    md.len()
+                )
             }
             ArtifactViewKind::Image { width, height } => {
-                format!("img:{}:{}:{width}x{height}", model.path, model.revision)
+                format!(
+                    "img:{}:{}:{}:{width}x{height}",
+                    model.workspace_id, model.path, model.revision
+                )
             }
             ArtifactViewKind::Binary { size } => {
-                format!("bin:{}:{}:{size}", model.path, model.revision)
+                format!(
+                    "bin:{}:{}:{}:{size}",
+                    model.workspace_id, model.path, model.revision
+                )
             }
             ArtifactViewKind::Truncated { size, preview_text } => {
                 format!(
-                    "trunc:{}:{}:{size}:{}",
+                    "trunc:{}:{}:{}:{size}:{}:{preview_text}",
+                    model.workspace_id,
                     model.path,
                     model.revision,
                     preview_text.len()
                 )
             }
-            ArtifactViewKind::Error(err) => format!("err:{}:{err}", model.path),
+            ArtifactViewKind::Error(err) => {
+                format!("err:{}:{}:{err}", model.workspace_id, model.path)
+            }
             ArtifactViewKind::CustomHandled { summary_label } => {
-                format!("custom:{}:{}:{summary_label}", model.path, model.revision)
+                format!(
+                    "custom:{}:{}:{}:{summary_label}",
+                    model.workspace_id, model.path, model.revision
+                )
             }
         };
 

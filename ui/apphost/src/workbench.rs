@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tekes_agent_contract::{ArtifactSelectionReference, SessionAddress};
+use tekes_agent_presentation::SidebarWorkspaceEntry;
 use tekes_agent_ui_bindings::{
     ArtifactOpenRequest, ChildRunBinding, ChildRunOpenRequest, ComposerQuoteRequest,
-    HarnessSettingsBinding, RunWorkbenchBinding, SideChatBinding, SideChatOpenRequest,
-    SidebarWorkbenchBinding, UiWakeNotifier, WorkbenchCommand, WorkspaceBinding,
+    DraftProjectTarget, HarnessSettingsBinding, RunWorkbenchBinding, SideChatBinding,
+    SideChatOpenRequest, SidebarWorkbenchBinding, UiWakeNotifier, WorkbenchCommand,
+    WorkspaceBinding,
 };
 use tekes_ui_app_host::navigation;
 use tekes_ui_platform_macos::{WakeResult, WindowWake};
@@ -42,16 +44,37 @@ impl UiWakeNotifier for AppHostWakeHub {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveProjectContext {
+    pub endpoint_id: String,
+    pub workspace_id: String,
+    pub cwd: String,
+    pub label: String,
+    pub is_remote: bool,
+}
+
+type WorkspaceResolverFn = Rc<dyn Fn(&str, &str, bool) -> anyhow::Result<Arc<WorkspaceBinding>>>;
+type LocalFolderPickerFn = Rc<dyn Fn(Option<&str>) -> Option<String>>;
+type HostFolderPickerFn = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
+type ProjectChangedHookFn = Rc<dyn Fn(&ActiveProjectContext)>;
+
 struct WorkbenchInner {
     revision: u64,
     active_session: Option<SessionAddress>,
     active_workspace_id: Option<String>,
+    active_project: Option<ActiveProjectContext>,
+    known_projects: BTreeMap<(String, String), ActiveProjectContext>,
+    workspace_cache: BTreeMap<(String, String), Arc<WorkspaceBinding>>,
+    workspace_resolver: Option<WorkspaceResolverFn>,
+    local_folder_picker: Option<LocalFolderPickerFn>,
+    host_folder_picker: Option<HostFolderPickerFn>,
+    project_changed_hook: Option<ProjectChangedHookFn>,
     active_endpoint_id: Option<String>,
     run_bindings: BTreeMap<String, Arc<RunWorkbenchBinding>>,
     run_order: Vec<String>,
     sidebar: Option<Arc<SidebarWorkbenchBinding>>,
     workspace: Option<Arc<WorkspaceBinding>>,
-    artifact_targets: BTreeMap<String, String>,
+    artifact_targets: BTreeMap<(String, String), String>,
     latest_quote: Option<ArtifactSelectionReference>,
     pending_navigation: VecDeque<navigation::Entry>,
     next_navigation_seq: u64,
@@ -107,6 +130,13 @@ impl SharedAgentWorkbench {
                 revision: 1,
                 active_session: None,
                 active_workspace_id: Some("ws-main".to_owned()),
+                active_project: None,
+                known_projects: BTreeMap::new(),
+                workspace_cache: BTreeMap::new(),
+                workspace_resolver: None,
+                local_folder_picker: None,
+                host_folder_picker: None,
+                project_changed_hook: None,
                 active_endpoint_id: None,
                 run_bindings: BTreeMap::new(),
                 run_order: Vec::new(),
@@ -260,12 +290,19 @@ impl SharedAgentWorkbench {
 
     pub fn set_artifact_target(&self, instance_id: impl Into<String>, path: impl Into<String>) {
         let path = path.into();
+        let instance_id = instance_id.into();
         {
             let mut inner = self.inner.borrow_mut();
+            let ws_id = inner
+                .active_workspace_id
+                .clone()
+                .unwrap_or_else(|| "ws-main".to_owned());
             inner
                 .artifact_targets
-                .insert(instance_id.into(), path.clone());
-            inner.artifact_targets.insert("default".to_owned(), path);
+                .insert((ws_id.clone(), instance_id), path.clone());
+            inner
+                .artifact_targets
+                .insert((ws_id, "default".to_owned()), path);
             inner.revision = inner.revision.saturating_add(1);
         }
         self.notify_wakes();
@@ -273,10 +310,14 @@ impl SharedAgentWorkbench {
 
     pub fn artifact_target(&self, instance_id: &str) -> Option<String> {
         let inner = self.inner.borrow();
+        let ws_id = inner
+            .active_workspace_id
+            .clone()
+            .unwrap_or_else(|| "ws-main".to_owned());
         inner
             .artifact_targets
-            .get(instance_id)
-            .or_else(|| inner.artifact_targets.get("default"))
+            .get(&(ws_id.clone(), instance_id.to_owned()))
+            .or_else(|| inner.artifact_targets.get(&(ws_id, "default".to_owned())))
             .cloned()
     }
 
@@ -406,23 +447,51 @@ impl SharedAgentWorkbench {
             self.last_observed_sidebar_revision.set(sidebar_rev);
             self.last_observed_ws_revision.set(ws_rev);
             self.last_observed_aux_revision.set(aux_rev);
-            let mut inner = self.inner.borrow_mut();
-            inner.revision = inner.revision.saturating_add(1);
-            if bg_changed
-                && let Some(note) = self
-                    .background_note
-                    .lock()
-                    .expect("background note lock")
-                    .clone()
-            {
-                inner
-                    .background_text_updates
-                    .insert("background_status".to_owned(), note);
+            let desired_project: Option<(String, String)> = {
+                let mut inner = self.inner.borrow_mut();
+                inner.revision = inner.revision.saturating_add(1);
+                if bg_changed
+                    && let Some(note) = self
+                        .background_note
+                        .lock()
+                        .expect("background note lock")
+                        .clone()
+                {
+                    inner
+                        .background_text_updates
+                        .insert("background_status".to_owned(), note);
+                }
+                if let Some(ref run) = active_run {
+                    if let Some(scope_addr) = run.active_session_address() {
+                        inner.active_session = Some(scope_addr.clone());
+                        run.session_cwd(&scope_addr.session_id).and_then(|cwd| {
+                            let canonical = Self::canonicalize_project_cwd(&cwd, false);
+                            let needs_switch = inner.active_project.as_ref().is_none_or(|p| {
+                                p.endpoint_id != scope_addr.endpoint_id || p.cwd != canonical
+                            });
+                            needs_switch.then_some((scope_addr.endpoint_id, canonical))
+                        })
+                    } else if run.is_new_thread_draft() {
+                        inner.active_session = None;
+                        run.active_draft_target().and_then(|draft| {
+                            let canonical =
+                                Self::canonicalize_project_cwd(&draft.cwd, draft.is_remote);
+                            let needs_switch = inner.active_project.as_ref().is_none_or(|p| {
+                                p.endpoint_id != draft.endpoint_id || p.cwd != canonical
+                            });
+                            needs_switch.then_some((draft.endpoint_id, canonical))
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((ep, cwd)) = desired_project {
+                let _ = self.activate_project(&ep, &cwd, false);
             }
-            if let Some(scope_addr) = active_run.as_ref().and_then(|r| r.active_session_address()) {
-                inner.active_session = Some(scope_addr);
-            }
-            return inner.revision;
+            return self.inner.borrow().revision;
         }
         self.inner.borrow().revision
     }
@@ -522,7 +591,401 @@ impl SharedAgentWorkbench {
             inner.active_endpoint_id = Some(address.endpoint_id.clone());
         }
         target_run.select_session(&address.session_id);
-        self.set_active_session(address);
+        let session_cwd = target_run.session_cwd(&address.session_id);
+        self.set_active_session(address.clone());
+        if let Some(cwd) = session_cwd {
+            let _ = self.activate_project(&address.endpoint_id, &cwd, false);
+        }
+    }
+
+    pub fn set_workspace_resolver<F>(&self, resolver: F)
+    where
+        F: Fn(&str, &str, bool) -> anyhow::Result<Arc<WorkspaceBinding>> + 'static,
+    {
+        self.inner.borrow_mut().workspace_resolver = Some(Rc::new(resolver));
+    }
+
+    pub fn set_local_folder_picker<F>(&self, picker: F)
+    where
+        F: Fn(Option<&str>) -> Option<String> + 'static,
+    {
+        self.inner.borrow_mut().local_folder_picker = Some(Rc::new(picker));
+    }
+
+    pub fn set_host_folder_picker<F>(&self, picker: F)
+    where
+        F: Fn(&str, Option<&str>) -> Option<String> + 'static,
+    {
+        self.inner.borrow_mut().host_folder_picker = Some(Rc::new(picker));
+    }
+
+    pub fn set_project_changed_hook<F>(&self, hook: F)
+    where
+        F: Fn(&ActiveProjectContext) + 'static,
+    {
+        self.inner.borrow_mut().project_changed_hook = Some(Rc::new(hook));
+    }
+
+    fn canonicalize_project_cwd(cwd: &str, is_remote: bool) -> String {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if !is_remote && let Ok(canon) = std::fs::canonicalize(trimmed) {
+            return canon.to_string_lossy().into_owned();
+        }
+        let no_trailing = trimmed.trim_end_matches('/');
+        if no_trailing.is_empty() && trimmed.starts_with('/') {
+            "/".to_owned()
+        } else {
+            no_trailing.to_owned()
+        }
+    }
+
+    fn project_label_for(cwd: &str) -> String {
+        std::path::Path::new(cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cwd)
+            .to_owned()
+    }
+
+    fn workspace_id_for(endpoint_id: &str, canonical_cwd: &str) -> String {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in endpoint_id
+            .as_bytes()
+            .iter()
+            .chain(std::iter::once(&0xffu8))
+            .chain(canonical_cwd.as_bytes().iter())
+        {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let slug: String = Self::project_label_for(canonical_cwd)
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let slug = if slug.is_empty() { "project" } else { slug };
+        format!("ws-{slug}-{:08x}", (hash & 0xffff_ffff) as u32)
+    }
+
+    fn extract_summary_cwd(summary: &serde_json::Value) -> Option<String> {
+        [
+            summary.get("cwd").and_then(serde_json::Value::as_str),
+            summary
+                .get("workspace")
+                .and_then(|w| w.get("cwd"))
+                .and_then(serde_json::Value::as_str),
+            summary
+                .get("execution")
+                .and_then(|e| e.get("cwd"))
+                .and_then(serde_json::Value::as_str),
+            summary
+                .get("workspacePath")
+                .and_then(serde_json::Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+    }
+
+    fn make_project_context(endpoint_id: &str, cwd: &str, is_remote: bool) -> ActiveProjectContext {
+        let canonical = Self::canonicalize_project_cwd(cwd, is_remote);
+        ActiveProjectContext {
+            endpoint_id: endpoint_id.to_owned(),
+            workspace_id: Self::workspace_id_for(endpoint_id, &canonical),
+            label: Self::project_label_for(&canonical),
+            cwd: canonical,
+            is_remote,
+        }
+    }
+
+    pub fn active_project(&self) -> Option<ActiveProjectContext> {
+        self.inner.borrow().active_project.clone()
+    }
+
+    pub fn known_projects(&self) -> Vec<ActiveProjectContext> {
+        let (mut known, runs) = {
+            let inner = self.inner.borrow();
+            let runs = inner
+                .run_order
+                .iter()
+                .filter_map(|id| inner.run_bindings.get(id).cloned())
+                .collect::<Vec<_>>();
+            (inner.known_projects.clone(), runs)
+        };
+        for run in runs {
+            let endpoint_id = run.endpoint_id();
+            let snap = run.effective_sidebar_snapshot();
+            for proj in snap.sessions.values() {
+                if let Some(raw_cwd) = proj.summary.as_ref().and_then(Self::extract_summary_cwd) {
+                    let ctx = Self::make_project_context(&endpoint_id, &raw_cwd, false);
+                    if !ctx.cwd.is_empty() {
+                        known
+                            .entry((ctx.endpoint_id.clone(), ctx.cwd.clone()))
+                            .or_insert(ctx);
+                    }
+                }
+            }
+        }
+        known.into_values().collect()
+    }
+
+    pub fn register_open_project(
+        &self,
+        endpoint_id: &str,
+        cwd: &str,
+        is_remote: bool,
+    ) -> ActiveProjectContext {
+        let ctx = Self::make_project_context(endpoint_id, cwd, is_remote);
+        if ctx.cwd.is_empty() {
+            return ctx;
+        }
+        let sidebar_opt = {
+            let mut inner = self.inner.borrow_mut();
+            inner
+                .known_projects
+                .entry((ctx.endpoint_id.clone(), ctx.cwd.clone()))
+                .or_insert_with(|| ctx.clone());
+            inner.revision = inner.revision.saturating_add(1);
+            inner.sidebar.clone()
+        };
+        if let Some(sb) = sidebar_opt {
+            sb.register_workspace(
+                endpoint_id.to_owned(),
+                SidebarWorkspaceEntry {
+                    workspace_id: ctx.workspace_id.clone(),
+                    label: ctx.label.clone(),
+                    path: Some(ctx.cwd.clone()),
+                    is_remote,
+                },
+            );
+        }
+        self.notify_wakes();
+        ctx
+    }
+
+    pub fn activate_project(
+        &self,
+        endpoint_id: &str,
+        cwd: &str,
+        is_remote: bool,
+    ) -> Option<ActiveProjectContext> {
+        let ctx = self.register_open_project(endpoint_id, cwd, is_remote);
+        if ctx.cwd.is_empty() {
+            return None;
+        }
+        let key = (ctx.endpoint_id.clone(), ctx.cwd.clone());
+        let (cached_ws, resolver, run_opt) = {
+            let inner = self.inner.borrow();
+            (
+                inner.workspace_cache.get(&key).cloned(),
+                inner.workspace_resolver.clone(),
+                inner.run_bindings.get(endpoint_id).cloned(),
+            )
+        };
+        let resolved_ws = cached_ws.or_else(|| {
+            resolver
+                .as_ref()
+                .and_then(|resolve| resolve(&ctx.endpoint_id, &ctx.cwd, is_remote).ok())
+        });
+        let hook_opt = {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_endpoint_id = Some(ctx.endpoint_id.clone());
+            inner.active_project = Some(ctx.clone());
+            if let Some(ws) = resolved_ws {
+                let ws_rev = ws.ui_revision();
+                let ws_id = ws.workspace_id();
+                inner.workspace_cache.insert(key, Arc::clone(&ws));
+                inner.active_workspace_id = Some(ws_id);
+                inner.workspace = Some(ws);
+                self.last_observed_ws_revision.set(ws_rev);
+            } else {
+                inner.active_workspace_id = Some(ctx.workspace_id.clone());
+            }
+            inner.revision = inner.revision.saturating_add(1);
+            inner.project_changed_hook.clone()
+        };
+        if let Some(run) = run_opt {
+            run.set_default_cwd(ctx.cwd.clone());
+        }
+        if let Some(hook) = hook_opt {
+            hook(&ctx);
+        }
+        self.notify_wakes();
+        Some(ctx)
+    }
+
+    pub fn begin_new_thread_for_active_project(&self) {
+        let Some(run) = self.run_binding() else {
+            return;
+        };
+        let active = self.active_project();
+        let (endpoint_id, cwd, is_remote) = match active {
+            Some(ctx) if ctx.endpoint_id == run.endpoint_id() => {
+                (ctx.endpoint_id, ctx.cwd, ctx.is_remote)
+            }
+            _ => (
+                run.endpoint_id(),
+                run.active_cwd().unwrap_or_else(|| run.default_cwd()),
+                false,
+            ),
+        };
+        self.begin_new_thread_in_project(&endpoint_id, &cwd, is_remote);
+    }
+
+    pub fn begin_new_thread_in_project(&self, endpoint_id: &str, cwd: &str, is_remote: bool) {
+        let Some(run) = self
+            .run_binding_for(endpoint_id)
+            .or_else(|| self.run_binding())
+        else {
+            return;
+        };
+        let resolved_ep = run.endpoint_id();
+        let ctx = self
+            .activate_project(&resolved_ep, cwd, is_remote)
+            .unwrap_or_else(|| ActiveProjectContext {
+                endpoint_id: resolved_ep.clone(),
+                workspace_id: Self::workspace_id_for(&resolved_ep, cwd),
+                cwd: cwd.to_owned(),
+                label: Self::project_label_for(cwd),
+                is_remote,
+            });
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_endpoint_id = Some(resolved_ep.clone());
+            inner.active_session = None;
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        run.begin_new_thread_draft(DraftProjectTarget {
+            endpoint_id: ctx.endpoint_id,
+            workspace_id: ctx.workspace_id,
+            cwd: ctx.cwd,
+            label: ctx.label,
+            is_remote: ctx.is_remote,
+        });
+        self.notify_wakes();
+    }
+
+    pub fn retarget_draft_project(&self, endpoint_id: &str, workspace_id: &str) {
+        let target_ctx = self
+            .known_projects()
+            .into_iter()
+            .find(|p| p.endpoint_id == endpoint_id && p.workspace_id == workspace_id);
+        let Some(ctx) = target_ctx else {
+            return;
+        };
+        let prev_run = self.run_binding();
+        let Some(next_run) = self.run_binding_for(&ctx.endpoint_id) else {
+            return;
+        };
+        let target = DraftProjectTarget {
+            endpoint_id: ctx.endpoint_id.clone(),
+            workspace_id: ctx.workspace_id.clone(),
+            cwd: ctx.cwd.clone(),
+            label: ctx.label.clone(),
+            is_remote: ctx.is_remote,
+        };
+        let _ = self.activate_project(&ctx.endpoint_id, &ctx.cwd, ctx.is_remote);
+        match prev_run {
+            Some(ref old_run) if old_run.endpoint_id() == next_run.endpoint_id() => {
+                next_run.retarget_new_thread_draft(target);
+            }
+            Some(old_run) => {
+                let prev_dest = old_run.current_destination();
+                let saved_draft = old_run.draft_snapshot();
+                next_run.begin_new_thread_draft(target);
+                let next_dest = tekes_agent_presentation::ComposerDestination::NewThread {
+                    endpoint_id: ctx.endpoint_id.clone(),
+                    workspace_id: ctx.workspace_id.clone(),
+                };
+                if !saved_draft.text.is_empty()
+                    || !saved_draft.artifacts.is_empty()
+                    || !saved_draft.annotations.is_empty()
+                    || !saved_draft.settings.is_empty()
+                {
+                    next_run.apply_draft_snapshot(&next_dest, saved_draft);
+                }
+                if let Some(old_dest) = prev_dest
+                    && matches!(
+                        old_dest,
+                        tekes_agent_presentation::ComposerDestination::NewThread { .. }
+                    )
+                {
+                    old_run.controller().forget_destination(&old_dest);
+                }
+            }
+            None => {
+                next_run.begin_new_thread_draft(target);
+            }
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_endpoint_id = Some(ctx.endpoint_id);
+            inner.active_session = None;
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        self.notify_wakes();
+    }
+
+    pub fn open_local_project(&self, for_draft: bool) -> Option<ActiveProjectContext> {
+        let (picker, initial_dir, endpoint_id, currently_in_draft) = {
+            let inner = self.inner.borrow();
+            let run = Self::active_run_from_inner(&inner);
+            (
+                inner.local_folder_picker.clone(),
+                inner.active_project.as_ref().map(|p| p.cwd.clone()),
+                run.as_ref()
+                    .map(|r| r.endpoint_id())
+                    .or_else(|| inner.active_endpoint_id.clone())
+                    .unwrap_or_default(),
+                run.as_ref().is_some_and(|r| r.is_new_thread_draft()),
+            )
+        };
+        let picker = picker?;
+        let chosen = picker(initial_dir.as_deref())?;
+        if endpoint_id.is_empty() {
+            return None;
+        }
+        let ctx = self.activate_project(&endpoint_id, &chosen, false)?;
+        if for_draft || currently_in_draft {
+            self.retarget_draft_project(&ctx.endpoint_id, &ctx.workspace_id);
+        }
+        Some(ctx)
+    }
+
+    pub fn open_host_folder_for_draft(&self) -> Option<ActiveProjectContext> {
+        let (picker, initial_dir, endpoint_id) = {
+            let inner = self.inner.borrow();
+            let run = Self::active_run_from_inner(&inner);
+            (
+                inner.host_folder_picker.clone(),
+                inner.active_project.as_ref().map(|p| p.cwd.clone()),
+                run.as_ref()
+                    .map(|r| r.endpoint_id())
+                    .or_else(|| inner.active_endpoint_id.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        let picker = picker?;
+        if endpoint_id.is_empty() {
+            return None;
+        }
+        let chosen = picker(&endpoint_id, initial_dir.as_deref())?;
+        let ctx = self.activate_project(&endpoint_id, &chosen, true)?;
+        self.retarget_draft_project(&ctx.endpoint_id, &ctx.workspace_id);
+        Some(ctx)
     }
 
     pub fn set_active_session(&self, address: SessionAddress) {

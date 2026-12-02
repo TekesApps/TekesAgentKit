@@ -10,7 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tekes_agent_contract::{SessionAddress, ThreadActionHost, ThreadActionRequest};
 use tekes_agent_presentation::{
     SidebarEndpointSource, SidebarGroupBy, SidebarGroupKey, SidebarPreferenceChange,
-    SidebarPreferences, SidebarProjection, SidebarSort, ThreadPreferences, project_sidebar,
+    SidebarPreferences, SidebarProjection, SidebarSort, SidebarWorkspaceEntry, ThreadPreferences,
+    project_sidebar_with_workspaces,
 };
 use tekes_agent_session::{ProjectionSubscription, SessionRuntime};
 use tokio::runtime::Handle;
@@ -27,6 +28,7 @@ struct SidebarEndpointEntry {
 struct SidebarBindingState {
     endpoints: Vec<SidebarEndpointEntry>,
     watchers: Vec<JoinHandle<()>>,
+    registered_workspaces: BTreeMap<String, Vec<SidebarWorkspaceEntry>>,
     search_query: String,
     fallback_preferences: SidebarPreferences,
     fallback_pins: BTreeSet<SessionAddress>,
@@ -81,6 +83,7 @@ impl SidebarWorkbenchBinding {
         let state = Arc::new(Mutex::new(SidebarBindingState {
             endpoints: Vec::new(),
             watchers: Vec::new(),
+            registered_workspaces: BTreeMap::new(),
             search_query: String::new(),
             fallback_preferences: SidebarPreferences::default(),
             fallback_pins: BTreeSet::new(),
@@ -526,11 +529,61 @@ impl SidebarWorkbenchBinding {
         self.bump();
     }
 
+    pub fn register_workspace(&self, endpoint_id: impl Into<String>, entry: SidebarWorkspaceEntry) {
+        let endpoint_id = endpoint_id.into();
+        let norm_new_path = entry
+            .path
+            .as_deref()
+            .map(str::trim)
+            .map(|p| p.trim_end_matches('/').to_owned());
+        {
+            let mut guard = self.state.lock().expect("sidebar state lock");
+            let entries = guard.registered_workspaces.entry(endpoint_id).or_default();
+            if let Some(existing) = entries.iter_mut().find(|existing| {
+                existing.workspace_id == entry.workspace_id
+                    || (norm_new_path.is_some()
+                        && existing
+                            .path
+                            .as_deref()
+                            .map(str::trim)
+                            .map(|p| p.trim_end_matches('/').to_owned())
+                            == norm_new_path)
+            }) {
+                if existing == &entry {
+                    return;
+                }
+                *existing = entry;
+            } else {
+                entries.push(entry);
+            }
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        self.wake.wake();
+    }
+
+    pub fn registered_workspaces(&self, endpoint_id: &str) -> Vec<SidebarWorkspaceEntry> {
+        self.state
+            .lock()
+            .expect("sidebar state lock")
+            .registered_workspaces
+            .get(endpoint_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn projection(&self) -> SidebarProjection {
-        let (endpoints, query, fallback_prefs, fallback_pins, fallback_archived) = {
+        let (
+            endpoints,
+            registered_workspaces,
+            query,
+            fallback_prefs,
+            fallback_pins,
+            fallback_archived,
+        ) = {
             let guard = self.state.lock().expect("sidebar state lock");
             (
                 guard.endpoints.clone(),
+                guard.registered_workspaces.clone(),
                 guard.search_query.clone(),
                 guard.fallback_preferences.clone(),
                 guard.fallback_pins.clone(),
@@ -595,8 +648,9 @@ impl SidebarWorkbenchBinding {
             })
             .collect();
 
-        project_sidebar(
+        project_sidebar_with_workspaces(
             &sources,
+            &registered_workspaces,
             &pinned_addresses,
             &preferences,
             &query,
