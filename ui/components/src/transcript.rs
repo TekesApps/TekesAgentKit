@@ -16,8 +16,9 @@ use tekes_agent_presentation::{
     TranscriptToolRowWording,
 };
 use tekes_ui_controls::{
-    ButtonFramePolicy, ButtonTextRenderer, ButtonVariant, ReadingAnchorUpdate, ReadingController,
-    ReadingDocumentVersion, ScrollArea, TextRangeMapping, TextSurface, TextSurfacePresentation,
+    ButtonFramePolicy, ButtonTextAlign, ButtonTextRenderer, ButtonVariant, ReadingAnchorUpdate,
+    ReadingController, ReadingDocumentVersion, ScrollArea, ScrollRevealOptions, TextRangeMapping,
+    TextSurface, TextSurfacePresentation,
     composition::{
         AccessibilityAction, Button, Component, ComponentId, Content, ContentActionKind,
         ContentActionPayload, ContentActionRecord, ContentEvent, ContentHost, ContentResponse,
@@ -40,6 +41,16 @@ pub enum TranscriptIntent {
         choice_index: usize,
     },
     OpenLink(String),
+    OpenToolArtifact {
+        path: String,
+    },
+    OpenToolSubagent {
+        call_id: String,
+        title: String,
+    },
+    JumpToTurn {
+        turn_key: String,
+    },
     Reconnect,
     CopyLatest,
     FeedbackLatest {
@@ -253,11 +264,20 @@ struct ActionableChoiceBinding {
     choice_index: usize,
 }
 
+#[derive(Clone, Debug)]
+enum TranscriptToolTarget {
+    Artifact(String),
+    Subagent { call_id: String, title: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TurnToolModel {
+    tool_id: String,
     icon_name: String,
     header: String,
     running: bool,
+    artifact_path: Option<String>,
+    is_subagent: bool,
     detail_sections: Vec<(String, String)>,
 }
 
@@ -342,6 +362,8 @@ pub struct TranscriptSurface {
     turn_rich_ids: BTreeMap<String, ComponentId>,
     mounted_rich_ids: Vec<ComponentId>,
     activity_toggle_targets: BTreeMap<ComponentId, String>,
+    tool_action_targets: BTreeMap<ComponentId, TranscriptToolTarget>,
+    turn_tool_action_ids: BTreeMap<String, Vec<ComponentId>>,
     expanded_activity_turns: BTreeSet<String>,
     search_query: String,
     search_open: bool,
@@ -350,6 +372,8 @@ pub struct TranscriptSurface {
     last_has_earlier: bool,
     last_following: bool,
     session_error: Option<String>,
+    navigation_notice: Option<String>,
+    last_revealed_turn_key: Option<String>,
     choice_bindings: BTreeMap<ComponentId, ActionableChoiceBinding>,
     rendered_actionables_sig: String,
 }
@@ -377,6 +401,8 @@ impl TranscriptSurface {
             turn_rich_ids: BTreeMap::new(),
             mounted_rich_ids: Vec::new(),
             activity_toggle_targets: BTreeMap::new(),
+            tool_action_targets: BTreeMap::new(),
+            turn_tool_action_ids: BTreeMap::new(),
             expanded_activity_turns: BTreeSet::new(),
             search_query: String::new(),
             search_open: false,
@@ -385,6 +411,8 @@ impl TranscriptSurface {
             last_has_earlier: false,
             last_following: true,
             session_error: None,
+            navigation_notice: None,
+            last_revealed_turn_key: None,
             choice_bindings: BTreeMap::new(),
             rendered_actionables_sig: String::new(),
         }
@@ -392,6 +420,14 @@ impl TranscriptSurface {
 
     pub fn set_session_error(&mut self, error: Option<String>) {
         self.session_error = error;
+    }
+
+    pub fn set_navigation_notice(&mut self, notice: Option<String>) {
+        self.navigation_notice = notice;
+    }
+
+    pub fn navigation_notice(&self) -> Option<&str> {
+        self.navigation_notice.as_deref()
     }
 
     pub fn build_content() -> Content {
@@ -501,6 +537,11 @@ impl TranscriptSurface {
         if let Some(toggle_id) = self.turn_toggle_ids.remove(turn_key) {
             self.activity_toggle_targets.remove(&toggle_id);
         }
+        if let Some(tool_ids) = self.turn_tool_action_ids.remove(turn_key) {
+            for id in tool_ids {
+                self.tool_action_targets.remove(&id);
+            }
+        }
         self.turn_rich_ids.remove(turn_key);
     }
 
@@ -565,17 +606,53 @@ impl TranscriptSurface {
                     ));
                 }
                 for tool in &turn.tools {
-                    let row_id = ComponentId(self.next_tool_id);
-                    let icon_id = ComponentId(self.next_tool_id + 1);
-                    let text_id = ComponentId(self.next_tool_id + 2);
-                    self.next_tool_id = self.next_tool_id.saturating_add(4);
-                    detail_children.push(secondary_icon_row(
-                        row_id,
-                        icon_id,
-                        text_id,
-                        &tool.icon_name,
-                        tool.header.clone(),
-                    ));
+                    let action_target = if let Some(path) = &tool.artifact_path {
+                        Some(TranscriptToolTarget::Artifact(path.clone()))
+                    } else if tool.is_subagent {
+                        Some(TranscriptToolTarget::Subagent {
+                            call_id: tool.tool_id.clone(),
+                            title: tool.header.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(target) = action_target {
+                        let btn_id = ComponentId(self.next_tool_id);
+                        let row_id = ComponentId(self.next_tool_id + 1);
+                        let icon_id = ComponentId(self.next_tool_id + 2);
+                        let text_id = ComponentId(self.next_tool_id + 3);
+                        self.next_tool_id = self.next_tool_id.saturating_add(4);
+                        let row_content = secondary_icon_row(
+                            row_id,
+                            icon_id,
+                            text_id,
+                            &tool.icon_name,
+                            tool.header.clone(),
+                        );
+                        let mut btn = Button::new(row_content)
+                            .with_accessible_name(&tool.header)
+                            .with_frame_policy(ButtonFramePolicy::Exact);
+                        btn.set_variant(ButtonVariant::Quiet);
+                        btn.set_transparent_chrome(true);
+                        self.tool_action_targets.insert(btn_id, target);
+                        self.turn_tool_action_ids
+                            .entry(turn.turn_key.clone())
+                            .or_default()
+                            .push(btn_id);
+                        detail_children.push(Content::new(btn_id, btn));
+                    } else {
+                        let row_id = ComponentId(self.next_tool_id);
+                        let icon_id = ComponentId(self.next_tool_id + 1);
+                        let text_id = ComponentId(self.next_tool_id + 2);
+                        self.next_tool_id = self.next_tool_id.saturating_add(4);
+                        detail_children.push(secondary_icon_row(
+                            row_id,
+                            icon_id,
+                            text_id,
+                            &tool.icon_name,
+                            tool.header.clone(),
+                        ));
+                    }
                     if !tool.detail_sections.is_empty() {
                         let mut sec_rows = Vec::new();
                         for (title, body) in &tool.detail_sections {
@@ -659,7 +736,10 @@ impl TranscriptSurface {
             ConnectionPhase::Connecting | ConnectionPhase::Connected => None,
         };
         let has_earlier = snapshot.transcript.has_more_before;
-        let sig = format!("{notice_text:?}:{:?}:{has_earlier}", self.session_error);
+        let sig = format!(
+            "{notice_text:?}:{:?}:{:?}:{has_earlier}",
+            self.session_error, self.navigation_notice
+        );
         if sig == self.last_notice_sig {
             return;
         }
@@ -667,6 +747,13 @@ impl TranscriptSurface {
         self.last_has_earlier = has_earlier;
 
         let mut children = Vec::new();
+        if let Some(msg) = &self.navigation_notice {
+            children.push(card_panel(
+                TRANSCRIPT_NAV_NOTICE_PANEL_ID,
+                Content::new(TRANSCRIPT_NAV_NOTICE_TEXT_ID, secondary_text(msg.clone())),
+                Insets::new(8.0, 12.0, 8.0, 12.0),
+            ));
+        }
         if let Some(msg) = notice_text {
             let mut reconnect_btn = Button::new("Reconnect");
             reconnect_btn.set_variant(ButtonVariant::Panel);
@@ -1011,6 +1098,20 @@ impl TranscriptSurface {
                     toggled_turn = true;
                     continue;
                 }
+                if let Some(tool_target) = self.tool_action_targets.get(&record.action.target) {
+                    match tool_target {
+                        TranscriptToolTarget::Artifact(path) => {
+                            out.push(TranscriptIntent::OpenToolArtifact { path: path.clone() });
+                        }
+                        TranscriptToolTarget::Subagent { call_id, title } => {
+                            out.push(TranscriptIntent::OpenToolSubagent {
+                                call_id: call_id.clone(),
+                                title: title.clone(),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 match record.action.target {
                     id if id == TRANSCRIPT_EARLIER_BTN_ID => {
                         if let Some(tekes_agent_presentation::ComposerDestination::Run { scope }) =
@@ -1126,6 +1227,73 @@ impl TranscriptSurface {
 
     pub fn mounted_turn_keys(&self) -> &[String] {
         &self.mounted_turn_order
+    }
+
+    pub fn tool_action_ids_for_turn_key(&self, turn_key: &str) -> Vec<ComponentId> {
+        self.turn_tool_action_ids
+            .get(turn_key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn last_revealed_turn_key(&self) -> Option<&str> {
+        self.last_revealed_turn_key.as_deref()
+    }
+
+    pub fn reveal_turn_key(&mut self, host: &mut ContentHost, turn_key: &str) -> bool {
+        self.try_reveal_turn_key(host, turn_key).is_ok()
+    }
+
+    pub fn try_reveal_turn_key(
+        &mut self,
+        host: &mut ContentHost,
+        turn_key: &str,
+    ) -> std::result::Result<(), String> {
+        if !self.mounted_turn_order.iter().any(|k| k == turn_key) {
+            return Err(format!("turn `{turn_key}` not in mounted_turn_order"));
+        }
+        let Some(&slot) = self.turn_key_to_slot.get(turn_key) else {
+            return Err(format!("turn `{turn_key}` missing slot"));
+        };
+        let Some(doc_ver) = self.doc_version.as_ref().cloned() else {
+            return Err("missing doc_version".to_owned());
+        };
+        let item_id = ComponentId(TRANSCRIPT_TURN_BASE + slot * 32);
+        let mut text = RevealTextAdapter;
+        host.reveal_scroll_reading_item(
+            TRANSCRIPT_SCROLL_ID,
+            &doc_ver,
+            item_id,
+            ScrollRevealOptions {
+                animated: false,
+                ..Default::default()
+            },
+            &mut text,
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        Self::stop_following(host);
+        self.sync_jump_pill(host);
+        self.last_revealed_turn_key = Some(turn_key.to_owned());
+        Ok(())
+    }
+}
+
+struct RevealTextAdapter;
+
+impl ButtonTextRenderer for RevealTextAdapter {
+    fn measure(&mut self, _text: &str, _role: proposal::TextRole, _max_width: f32) -> Size {
+        Size::new(0.0, 0.0)
+    }
+
+    fn draw(
+        &mut self,
+        _scene: &mut Scene,
+        _text: &str,
+        _role: proposal::TextRole,
+        _rect: Rect,
+        _align: ButtonTextAlign,
+        _ink: tekes_ui_tokens::Rgba,
+    ) {
     }
 }
 
@@ -1325,10 +1493,15 @@ fn collect_turn_models(snapshot: &RunSnapshot, search_query: &str) -> Vec<TurnRe
                     }
                 })
                 .collect();
+            let artifact_path = tool.artifact_path();
+            let is_subagent = matches!(tool.name.as_str(), "subagent" | "subagents");
             tools.push(TurnToolModel {
+                tool_id: tool.id.clone(),
                 icon_name: tool_icon_name(&tool.name).to_owned(),
                 header: header.text,
                 running: details.running,
+                artifact_path,
+                is_subagent,
                 detail_sections,
             });
         }

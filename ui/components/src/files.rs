@@ -83,8 +83,9 @@ impl WorkspaceFilesSurface {
         .with_flexible_child(FILES_HEADER_ID)
         .into_content_with_distribution(FILES_HEADER_ROW_ID, MainAxisDistribution::SpaceBetween);
 
-        let tree = TreeContent::new("Workspace tree", TreeDatasetKey(1), Vec::new())
+        let mut tree = TreeContent::new("Workspace tree", TreeDatasetKey(1), Vec::new())
             .expect("empty TreeContent valid");
+        tree.set_activate_on_click(true);
         let tree_scroll =
             ScrollContent::new(ScrollArea::default(), Content::new(FILES_TREE_ID, tree))
                 .scrollbar(true);

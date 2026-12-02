@@ -29,6 +29,8 @@ pub trait ArtifactViewerProvider: Send + Sync {
 
 struct ArtifactViewerAdapter {
     instance_id: String,
+    bound_key: Option<String>,
+    skip_first_sync: bool,
     surface: ArtifactViewerSurface,
     provider: Option<Arc<dyn ArtifactViewerProvider>>,
     loaded_once: bool,
@@ -38,13 +40,30 @@ impl ArtifactViewerAdapter {
     fn new(
         instance_id: impl Into<String>,
         provider: Option<Arc<dyn ArtifactViewerProvider>>,
+        skip_first_sync: bool,
     ) -> Self {
         Self {
             instance_id: instance_id.into(),
+            bound_key: None,
+            skip_first_sync,
             surface: ArtifactViewerSurface::new(),
             provider,
             loaded_once: false,
         }
+    }
+
+    fn resolve_target(
+        &mut self,
+        workbench: &SharedAgentWorkbench,
+    ) -> Option<(Arc<WorkspaceBinding>, Option<String>)> {
+        if let Some(key) = &self.bound_key {
+            let req = workbench.artifact_request_for_key(key)?;
+            let ws = workbench.workspace_binding_for(&req.workspace_id)?;
+            return Some((ws, Some(req.path)));
+        }
+        let ws = workbench.workspace_binding()?;
+        let path = self.resolve_target_path(workbench);
+        Some((ws, path))
     }
 
     fn resolve_target_path(&mut self, workbench: &SharedAgentWorkbench) -> Option<String> {
@@ -263,9 +282,10 @@ impl ResourceAwareArtifactAdapter {
     fn new(
         instance_id: impl Into<String>,
         provider: Option<Arc<dyn ArtifactViewerProvider>>,
+        skip_first_sync: bool,
     ) -> Self {
         Self {
-            inner: ArtifactViewerAdapter::new(instance_id, provider),
+            inner: ArtifactViewerAdapter::new(instance_id, provider, skip_first_sync),
             last_image_artifact: None,
         }
     }
@@ -278,8 +298,11 @@ impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
-        if let Some(ws) = workbench.workspace_binding() {
-            let target_path = self.inner.resolve_target_path(workbench);
+        if self.inner.skip_first_sync {
+            self.inner.skip_first_sync = false;
+            return;
+        }
+        if let Some((ws, target_path)) = self.inner.resolve_target(workbench) {
             if let Some(p) = &target_path {
                 let art = ws
                     .get_artifact(p)
@@ -305,7 +328,72 @@ impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
         workbench: &SharedAgentWorkbench,
         records: Vec<ContentActionRecord>,
     ) {
-        self.inner.handle_actions(host, workbench, records);
+        if let Some((ws, target_path)) = self.inner.resolve_target(workbench) {
+            let (model, _) = self
+                .inner
+                .build_model(workbench, &ws, target_path.as_deref());
+            for intent in self.inner.surface.handle_actions(host, &model, &records) {
+                match intent {
+                    ArtifactIntent::QuoteSelection {
+                        path,
+                        revision,
+                        utf16_start,
+                        utf16_len,
+                        field_text,
+                    } => {
+                        let digest = ws.get_artifact(&path).map(|a| a.digest).unwrap_or_default();
+                        if let Ok(reference) = ArtifactSelectionReference::capture(
+                            format!("{}:{path}", ws.workspace_id()),
+                            path.clone(),
+                            "file".to_owned(),
+                            vec!["content".into()],
+                            revision,
+                            digest,
+                            &field_text,
+                            Utf16SelectionRange {
+                                location: utf16_start,
+                                length: utf16_len,
+                            },
+                            32,
+                            32,
+                        ) {
+                            workbench.set_latest_quote(reference.clone());
+                            let req = ComposerQuoteRequest {
+                                destination: workbench
+                                    .run_binding()
+                                    .and_then(|r| r.current_destination()),
+                                reference,
+                                comment: format!("引用文件 {path} 选区"),
+                            };
+                            if let Some(run) = workbench.run_binding() {
+                                run.apply_quote(req);
+                            } else {
+                                workbench.enqueue_command(WorkbenchCommand::QuoteToComposer(req));
+                            }
+                        }
+                    }
+                    ArtifactIntent::AttachFile(path) => {
+                        if let Some(run) = workbench.run_binding() {
+                            run.attach_file_path(None, path);
+                        } else {
+                            workbench.enqueue_command(WorkbenchCommand::AttachFileToComposer {
+                                destination: None,
+                                path,
+                            });
+                        }
+                    }
+                    ArtifactIntent::Reload(path) => {
+                        ws.load_artifact_blocking(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_container_key(&mut self, dedup_key: &str, _workbench: &SharedAgentWorkbench) {
+        self.inner.bound_key = Some(dedup_key.to_owned());
+        self.inner.skip_first_sync = false;
+        self.last_image_artifact = None;
     }
 
     fn prepare_resources(
@@ -352,13 +440,14 @@ impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
 pub struct ArtifactViewerContainer;
 
 impl ArtifactViewerContainer {
-    pub fn build(
+    fn build_inner(
         instance_id: impl Into<String>,
         workbench: SharedAgentWorkbench,
         provider: Option<Arc<dyn ArtifactViewerProvider>>,
+        skip_first_sync: bool,
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
-        let adapter = ResourceAwareArtifactAdapter::new(id.clone(), provider);
+        let adapter = ResourceAwareArtifactAdapter::new(id.clone(), provider, skip_first_sync);
         let container = ManagedAgentContainer::build_local(
             id,
             ARTIFACT_SHELL_ID,
@@ -368,6 +457,14 @@ impl ArtifactViewerContainer {
             false,
         )?;
         Ok(container.title("Artifact").switcher_icon("tekes-file-code"))
+    }
+
+    pub fn build(
+        instance_id: impl Into<String>,
+        workbench: SharedAgentWorkbench,
+        provider: Option<Arc<dyn ArtifactViewerProvider>>,
+    ) -> Result<LocalContainer> {
+        Self::build_inner(instance_id, workbench, provider, false)
     }
 
     /// Registers a `ContainerMultiplicity::Multiple` factory for dynamic artifact tabs/inspectors.
@@ -382,8 +479,141 @@ impl ArtifactViewerContainer {
             factory_id,
             "Artifact",
             ContainerMultiplicity::Multiple,
-            move |instance_id| Self::build(instance_id, workbench.clone(), provider.clone()),
+            move |instance_id| {
+                Self::build_inner(instance_id, workbench.clone(), provider.clone(), true)
+            },
         )
         .switcher_icon("tekes-file-code")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tekes_agent_components_ui::{ARTIFACT_CODE_EDITOR_ID, ARTIFACT_HEADER_ID};
+    use tekes_agent_contract::WorkspaceServiceEndpoint;
+    use tekes_agent_ui_bindings::{
+        ArtifactOpenRequest, ReadOnlyFsWorkspaceEndpoint, UiWakeNotifier,
+    };
+    use tekes_ui_app_host::ContainerContent;
+    use tekes_ui_controls::composition::{TextContent, TextFieldContent};
+
+    #[derive(Default)]
+    struct TestWake;
+    impl UiWakeNotifier for TestWake {
+        fn wake(&self) {}
+    }
+
+    #[test]
+    fn factory_artifact_viewers_bind_deterministically_by_dedup_key_without_stale_bleed() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tekes-agentkit-art-key-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.rs"), "pub fn alpha() -> i32 { 111 }\n").unwrap();
+        std::fs::write(dir.join("beta.rs"), "pub fn beta() -> i32 { 222 }\n").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ep = Arc::new(ReadOnlyFsWorkspaceEndpoint::open("ws-test", &dir).unwrap())
+            as Arc<dyn WorkspaceServiceEndpoint>;
+        let ws = WorkspaceBinding::new("ws-test", ep, rt.handle().clone(), Arc::new(TestWake));
+        ws.refresh_all_blocking().unwrap();
+
+        let wb = SharedAgentWorkbench::new();
+        wb.attach_workspace_binding(Arc::clone(&ws));
+
+        wb.open_artifact(ArtifactOpenRequest {
+            workspace_id: "ws-test".to_owned(),
+            path: "alpha.rs".to_owned(),
+            revision: None,
+            line_hint: None,
+            source_scope: None,
+        });
+        wb.open_artifact(ArtifactOpenRequest {
+            workspace_id: "ws-test".to_owned(),
+            path: "beta.rs".to_owned(),
+            revision: None,
+            line_hint: None,
+            source_scope: None,
+        });
+        let k1 = match wb.pop_container_open_request().unwrap() {
+            tekes_ui_app_host::ContainerOpenRequest::OpenOrCreate {
+                dedup_key: Some(k), ..
+            } => k,
+            other => panic!("unexpected open request: {other:?}"),
+        };
+        let k2 = match wb.pop_container_open_request().unwrap() {
+            tekes_ui_app_host::ContainerOpenRequest::OpenOrCreate {
+                dedup_key: Some(k), ..
+            } => k,
+            other => panic!("unexpected open request: {other:?}"),
+        };
+
+        let mut c1 = ManagedAgentContainer::build_source(
+            ARTIFACT_SHELL_ID,
+            ArtifactViewerSurface::build_content(),
+            wb.clone(),
+            ResourceAwareArtifactAdapter::new("v1", None, true),
+            false,
+        )
+        .unwrap();
+        let mut c2 = ManagedAgentContainer::build_source(
+            ARTIFACT_SHELL_ID,
+            ArtifactViewerSurface::build_content(),
+            wb.clone(),
+            ResourceAwareArtifactAdapter::new("v2", None, true),
+            false,
+        )
+        .unwrap();
+
+        c1.on_container_key(&k1);
+        c2.on_container_key(&k2);
+        c1.prepare_for_render();
+        c2.prepare_for_render();
+
+        c1.with_host(&mut |h| {
+            let hdr = h
+                .get(ARTIFACT_HEADER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text()
+                .to_owned();
+            let code = h
+                .get(ARTIFACT_CODE_EDITOR_ID)
+                .unwrap()
+                .component::<TextFieldContent>()
+                .unwrap()
+                .text()
+                .to_owned();
+            assert!(hdr.contains("alpha.rs"), "got `{hdr}`");
+            assert!(code.contains("111"), "got `{code}`");
+            assert!(!code.contains("222"), "leaked beta into alpha");
+        });
+        c2.with_host(&mut |h| {
+            let hdr = h
+                .get(ARTIFACT_HEADER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text()
+                .to_owned();
+            let code = h
+                .get(ARTIFACT_CODE_EDITOR_ID)
+                .unwrap()
+                .component::<TextFieldContent>()
+                .unwrap()
+                .text()
+                .to_owned();
+            assert!(hdr.contains("beta.rs"), "got `{hdr}`");
+            assert!(code.contains("222"), "got `{code}`");
+            assert!(!code.contains("111"), "leaked alpha into beta");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

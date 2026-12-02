@@ -13,7 +13,9 @@ use tekes_agent_ui_bindings::{
     SideChatOpenRequest, SidebarWorkbenchBinding, UiWakeNotifier, WorkbenchCommand,
     WorkspaceBinding,
 };
-use tekes_ui_app_host::navigation;
+use tekes_ui_app_host::{
+    ContainerOpenRequest, NavigationActivation, NavigationActivationKind, navigation,
+};
 use tekes_ui_platform_macos::{WakeResult, WindowWake};
 
 /// Thread-safe registry of active `WindowWake` handles; safe to clone into Tokio tasks.
@@ -77,6 +79,13 @@ struct WorkbenchInner {
     artifact_targets: BTreeMap<(String, String), String>,
     latest_quote: Option<ArtifactSelectionReference>,
     pending_navigation: VecDeque<navigation::Entry>,
+    pending_container_opens: VecDeque<ContainerOpenRequest>,
+    open_artifact_requests: BTreeMap<String, ArtifactOpenRequest>,
+    open_child_run_requests: BTreeMap<String, ChildRunOpenRequest>,
+    open_sidechat_requests: BTreeMap<String, SideChatOpenRequest>,
+    navigation_notice: Option<String>,
+    pending_turn_reveal: Option<(SessionAddress, String)>,
+    last_revealed_turn: Option<(SessionAddress, String)>,
     next_navigation_seq: u64,
     seen_navigation_ids: BTreeSet<String>,
     pending_commands: VecDeque<WorkbenchCommand>,
@@ -145,6 +154,13 @@ impl SharedAgentWorkbench {
                 artifact_targets: BTreeMap::new(),
                 latest_quote: None,
                 pending_navigation: VecDeque::new(),
+                pending_container_opens: VecDeque::new(),
+                open_artifact_requests: BTreeMap::new(),
+                open_child_run_requests: BTreeMap::new(),
+                open_sidechat_requests: BTreeMap::new(),
+                navigation_notice: None,
+                pending_turn_reveal: None,
+                last_revealed_turn: None,
                 next_navigation_seq: 1,
                 seen_navigation_ids: BTreeSet::new(),
                 pending_commands: VecDeque::new(),
@@ -286,6 +302,23 @@ impl SharedAgentWorkbench {
 
     pub fn workspace_binding(&self) -> Option<Arc<WorkspaceBinding>> {
         self.inner.borrow().workspace.clone()
+    }
+
+    pub fn workspace_binding_for(&self, workspace_id: &str) -> Option<Arc<WorkspaceBinding>> {
+        let inner = self.inner.borrow();
+        if let Some(ws) = inner.workspace.as_ref()
+            && ws.workspace_id() == workspace_id
+        {
+            return Some(Arc::clone(ws));
+        }
+        if let Some(ws) = inner
+            .workspace_cache
+            .values()
+            .find(|ws| ws.workspace_id() == workspace_id)
+        {
+            return Some(Arc::clone(ws));
+        }
+        inner.workspace.clone()
     }
 
     pub fn set_artifact_target(&self, instance_id: impl Into<String>, path: impl Into<String>) {
@@ -463,7 +496,26 @@ impl SharedAgentWorkbench {
                 }
                 if let Some(ref run) = active_run {
                     if let Some(scope_addr) = run.active_session_address() {
-                        inner.active_session = Some(scope_addr.clone());
+                        let changed = inner.active_session.as_ref() != Some(&scope_addr);
+                        if changed {
+                            inner.active_session = Some(scope_addr.clone());
+                            inner.navigation_notice = None;
+                            let nav_id = Self::allocate_unique_nav_id(
+                                &mut inner,
+                                format!(
+                                    "visit:{}:{}",
+                                    scope_addr.endpoint_id, scope_addr.session_id
+                                ),
+                            );
+                            inner.pending_navigation.push_back(navigation::Entry {
+                                id: nav_id,
+                                route: "agent-session".to_owned(),
+                                params: serde_json::json!({
+                                    "endpointId": scope_addr.endpoint_id,
+                                    "sessionId": scope_addr.session_id,
+                                }),
+                            });
+                        }
                         run.session_cwd(&scope_addr.session_id).and_then(|cwd| {
                             let canonical = Self::canonicalize_project_cwd(&cwd, false);
                             let needs_switch = inner.active_project.as_ref().is_none_or(|p| {
@@ -589,6 +641,8 @@ impl SharedAgentWorkbench {
         {
             let mut inner = self.inner.borrow_mut();
             inner.active_endpoint_id = Some(address.endpoint_id.clone());
+            inner.navigation_notice = None;
+            inner.pending_turn_reveal = None;
         }
         target_run.select_session(&address.session_id);
         let session_cwd = target_run.session_cwd(&address.session_id);
@@ -596,6 +650,239 @@ impl SharedAgentWorkbench {
         if let Some(cwd) = session_cwd {
             let _ = self.activate_project(&address.endpoint_id, &cwd, false);
         }
+    }
+
+    fn select_session_without_history(&self, address: SessionAddress) -> bool {
+        let Some(target_run) = self.run_binding_for(&address.endpoint_id) else {
+            return false;
+        };
+        if !target_run.has_session(&address.session_id) {
+            return false;
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_endpoint_id = Some(address.endpoint_id.clone());
+            inner.active_session = Some(address.clone());
+            inner.navigation_notice = None;
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        target_run.select_session(&address.session_id);
+        if let Some(cwd) = target_run.session_cwd(&address.session_id) {
+            let _ = self.activate_project(&address.endpoint_id, &cwd, false);
+        }
+        self.notify_wakes();
+        true
+    }
+
+    pub fn seed_initial_session(&self, address: SessionAddress) -> navigation::Entry {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.run_bindings.contains_key(&address.endpoint_id) {
+                inner.active_endpoint_id = Some(address.endpoint_id.clone());
+            }
+            inner.active_session = Some(address.clone());
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        navigation::Entry {
+            id: format!("visit-0:{}:{}", address.endpoint_id, address.session_id),
+            route: "agent-session".to_owned(),
+            params: serde_json::json!({
+                "endpointId": address.endpoint_id,
+                "sessionId": address.session_id,
+            }),
+        }
+    }
+
+    pub fn navigate_to_turn(&self, address: SessionAddress, turn_key: impl Into<String>) {
+        let turn_key = turn_key.into();
+        let Some(target_run) = self.run_binding_for(&address.endpoint_id) else {
+            return;
+        };
+        if target_run.is_harness_archived(&address.session_id)
+            || !target_run.has_session(&address.session_id)
+        {
+            self.set_navigation_notice(Some(format!(
+                "Target session is unavailable or archived ({})",
+                address.session_id
+            )));
+            return;
+        }
+        if self.active_session().as_ref() != Some(&address) {
+            let _ = self.select_session_without_history(address.clone());
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.navigation_notice = None;
+            inner.pending_turn_reveal = Some((address.clone(), turn_key.clone()));
+            let nav_id = Self::allocate_unique_nav_id(
+                &mut inner,
+                format!(
+                    "turn:{}:{}:{}",
+                    address.endpoint_id, address.session_id, turn_key
+                ),
+            );
+            inner.pending_navigation.push_back(navigation::Entry {
+                id: nav_id,
+                route: "agent-session".to_owned(),
+                params: serde_json::json!({
+                    "endpointId": address.endpoint_id,
+                    "sessionId": address.session_id,
+                    "turnKey": turn_key,
+                }),
+            });
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        self.notify_wakes();
+    }
+
+    pub fn apply_navigation_activation(&self, activation: &NavigationActivation) -> bool {
+        let Some(session_id) = activation
+            .entry
+            .params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        let endpoint_id = activation
+            .entry
+            .params
+            .get("endpointId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.run_binding().map(|r| r.endpoint_id()))
+            .unwrap_or_default();
+        if endpoint_id.is_empty() {
+            return false;
+        }
+        let turn_key = activation
+            .entry
+            .params
+            .get("turnKey")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let target = SessionAddress {
+            endpoint_id,
+            session_id,
+        };
+
+        match activation.kind {
+            NavigationActivationKind::Restore => {
+                if let Some(current) = self.active_session() {
+                    if current != target {
+                        let nav_id =
+                            format!("visit:{}:{}", current.endpoint_id, current.session_id);
+                        self.enqueue_navigation(navigation::Entry {
+                            id: nav_id,
+                            route: "agent-session".to_owned(),
+                            params: serde_json::json!({
+                                "endpointId": current.endpoint_id,
+                                "sessionId": current.session_id,
+                            }),
+                        });
+                    }
+                    return true;
+                }
+                if !self.select_session_without_history(target.clone()) {
+                    return false;
+                }
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.pending_turn_reveal = turn_key.map(|k| (target, k));
+                    inner.revision = inner.revision.saturating_add(1);
+                }
+                self.notify_wakes();
+                true
+            }
+            NavigationActivationKind::Push => {
+                if self.active_session().as_ref() == Some(&target) {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.navigation_notice = None;
+                    if let Some(k) = turn_key {
+                        inner.pending_turn_reveal = Some((target, k));
+                        inner.revision = inner.revision.saturating_add(1);
+                        drop(inner);
+                        self.notify_wakes();
+                    }
+                    return true;
+                }
+                if !self.select_session_without_history(target.clone()) {
+                    return false;
+                }
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.pending_turn_reveal = turn_key.map(|k| (target, k));
+                    inner.revision = inner.revision.saturating_add(1);
+                }
+                self.notify_wakes();
+                true
+            }
+            NavigationActivationKind::Back | NavigationActivationKind::Forward => {
+                let valid = self
+                    .run_binding_for(&target.endpoint_id)
+                    .is_some_and(|r| r.has_session(&target.session_id));
+                if !valid {
+                    self.set_navigation_notice(Some(format!(
+                        "Target session is unavailable or archived ({})",
+                        target.session_id
+                    )));
+                    return false;
+                }
+                if !self.select_session_without_history(target.clone()) {
+                    return false;
+                }
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.pending_turn_reveal = turn_key.map(|k| (target, k));
+                    inner.revision = inner.revision.saturating_add(1);
+                }
+                self.notify_wakes();
+                true
+            }
+        }
+    }
+
+    pub fn navigation_notice(&self) -> Option<String> {
+        self.inner.borrow().navigation_notice.clone()
+    }
+
+    pub fn set_navigation_notice(&self, notice: Option<String>) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.navigation_notice == notice {
+                return;
+            }
+            inner.navigation_notice = notice;
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        self.notify_wakes();
+    }
+
+    pub fn pending_turn_reveal(&self) -> Option<(SessionAddress, String)> {
+        self.inner.borrow().pending_turn_reveal.clone()
+    }
+
+    pub fn mark_turn_revealed(&self, turn_key: &str) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some((addr, pending_key)) = &inner.pending_turn_reveal
+            && pending_key == turn_key
+        {
+            let addr = addr.clone();
+            inner.last_revealed_turn = Some((addr, turn_key.to_owned()));
+            inner.pending_turn_reveal = None;
+            inner.revision = inner.revision.saturating_add(1);
+        }
+    }
+
+    pub fn last_revealed_turn(&self) -> Option<(SessionAddress, String)> {
+        self.inner.borrow().last_revealed_turn.clone()
     }
 
     pub fn set_workspace_resolver<F>(&self, resolver: F)
@@ -1048,6 +1335,205 @@ impl SharedAgentWorkbench {
 
     pub fn pop_navigation(&self) -> Option<navigation::Entry> {
         self.inner.borrow_mut().pending_navigation.pop_front()
+    }
+
+    pub fn pop_container_open_request(&self) -> Option<ContainerOpenRequest> {
+        self.inner.borrow_mut().pending_container_opens.pop_front()
+    }
+
+    pub fn enqueue_container_open(&self, request: ContainerOpenRequest) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.pending_container_opens.push_back(request);
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        self.notify_wakes();
+    }
+
+    pub fn open_artifact(&self, req: ArtifactOpenRequest) {
+        if let Some(ws) = self.workspace_binding_for(&req.workspace_id) {
+            let _ = ws.load_artifact_blocking(&req.path);
+        }
+        let dedup_key = format!("artifact:{}:{}", req.workspace_id, req.path);
+        let title = req
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&req.path)
+            .to_owned();
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner
+                .open_artifact_requests
+                .insert(dedup_key.clone(), req.clone());
+            inner.pending_artifacts.push_back(req.clone());
+            inner
+                .pending_commands
+                .push_back(WorkbenchCommand::OpenArtifact(req));
+            inner
+                .pending_container_opens
+                .push_back(ContainerOpenRequest::OpenOrCreate {
+                    factory_id: "artifact-viewer".to_owned(),
+                    dedup_key: Some(dedup_key),
+                    title: Some(title),
+                });
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        self.notify_wakes();
+    }
+
+    pub fn artifact_request_for_key(&self, dedup_key: &str) -> Option<ArtifactOpenRequest> {
+        self.inner
+            .borrow()
+            .open_artifact_requests
+            .get(dedup_key)
+            .cloned()
+    }
+
+    pub fn open_child_run(&self, req: ChildRunOpenRequest) {
+        let dedup_key = format!(
+            "child-run:{}:{}",
+            req.scope.endpoint_id, req.child_session_id
+        );
+        let title = if req.title.trim().is_empty() {
+            "Subagent".to_owned()
+        } else {
+            req.title.clone()
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner
+                .open_child_run_requests
+                .insert(dedup_key.clone(), req.clone());
+            inner.pending_child_runs.push_back(req.clone());
+            inner
+                .pending_commands
+                .push_back(WorkbenchCommand::OpenChildRun(req));
+            inner
+                .pending_container_opens
+                .push_back(ContainerOpenRequest::OpenOrCreate {
+                    factory_id: "child-run".to_owned(),
+                    dedup_key: Some(dedup_key),
+                    title: Some(title),
+                });
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        self.notify_wakes();
+    }
+
+    pub fn child_run_request_for_key(&self, dedup_key: &str) -> Option<ChildRunOpenRequest> {
+        self.inner
+            .borrow()
+            .open_child_run_requests
+            .get(dedup_key)
+            .cloned()
+    }
+
+    pub fn open_sidechat(&self, req: SideChatOpenRequest) {
+        let dedup_key = format!("sidechat:{}", req.sidechat_id);
+        let title = if req.title.trim().is_empty() {
+            "SideChat".to_owned()
+        } else {
+            req.title.clone()
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner
+                .open_sidechat_requests
+                .insert(dedup_key.clone(), req.clone());
+            inner.pending_sidechats.push_back(req.clone());
+            inner
+                .pending_commands
+                .push_back(WorkbenchCommand::OpenSideChat(req));
+            inner
+                .pending_container_opens
+                .push_back(ContainerOpenRequest::OpenOrCreate {
+                    factory_id: "sidechat".to_owned(),
+                    dedup_key: Some(dedup_key),
+                    title: Some(title),
+                });
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        self.notify_wakes();
+    }
+
+    pub fn sidechat_request_for_key(&self, dedup_key: &str) -> Option<SideChatOpenRequest> {
+        self.inner
+            .borrow()
+            .open_sidechat_requests
+            .get(dedup_key)
+            .cloned()
+    }
+
+    pub fn open_tasks_panel(&self) {
+        self.enqueue_container_open(ContainerOpenRequest::OpenOrCreate {
+            factory_id: "tasks-queue".to_owned(),
+            dedup_key: Some("tasks-queue".to_owned()),
+            title: Some("Tasks & Queue".to_owned()),
+        });
+    }
+
+    pub fn open_transcript_link(
+        &self,
+        link: &str,
+        source_scope: Option<tekes_agent_presentation::RunScope>,
+    ) {
+        let effective_scope =
+            source_scope.or_else(|| self.run_binding().and_then(|r| r.current_scope()));
+        let workspace_id = self
+            .active_workspace_id()
+            .unwrap_or_else(|| "ws-main".to_owned());
+        if let Some(path) = link
+            .strip_prefix("doc:")
+            .or_else(|| link.strip_prefix("file:"))
+            .or_else(|| link.strip_prefix("artifact:"))
+        {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                self.open_artifact(ArtifactOpenRequest {
+                    workspace_id,
+                    path: trimmed.to_owned(),
+                    revision: None,
+                    line_hint: None,
+                    source_scope: effective_scope,
+                });
+            }
+        } else if let Some(turn_key) = link.strip_prefix("turn:") {
+            let trimmed = turn_key.trim();
+            let addr = effective_scope
+                .as_ref()
+                .map(|s| s.address())
+                .or_else(|| self.active_session());
+            if !trimmed.is_empty()
+                && let Some(addr) = addr
+            {
+                self.navigate_to_turn(addr, trimmed);
+            }
+        } else if let Some(rest) = link.strip_prefix("session:") {
+            let (session_part, turn_part) = rest
+                .split_once('#')
+                .map_or((rest.trim(), None), |(s, t)| (s.trim(), Some(t.trim())));
+            let endpoint_id = effective_scope
+                .as_ref()
+                .map(|s| s.endpoint_id.clone())
+                .or_else(|| self.active_session().map(|a| a.endpoint_id))
+                .or_else(|| self.run_binding().map(|r| r.endpoint_id()))
+                .unwrap_or_default();
+            if !session_part.is_empty() && !endpoint_id.is_empty() {
+                let addr = SessionAddress {
+                    endpoint_id,
+                    session_id: session_part.to_owned(),
+                };
+                if let Some(turn_key) = turn_part.filter(|t| !t.is_empty()) {
+                    self.navigate_to_turn(addr, turn_key);
+                } else {
+                    self.select_session(addr);
+                }
+            }
+        } else if link == "tasks:" || link.starts_with("tasks:") {
+            self.open_tasks_panel();
+        }
     }
 
     pub fn enqueue_command(&self, command: WorkbenchCommand) {

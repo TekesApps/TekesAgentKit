@@ -791,8 +791,42 @@ fn apply_transcript_intents(
                 }
             }
             TranscriptIntent::Reconnect => run.reconnect(),
-            TranscriptIntent::OpenLink(_)
-            | TranscriptIntent::CopyLatest
+            TranscriptIntent::OpenLink(link) => {
+                workbench.open_transcript_link(&link, run.current_scope());
+            }
+            TranscriptIntent::OpenToolArtifact { path } => {
+                workbench.open_artifact(tekes_agent_ui_bindings::ArtifactOpenRequest {
+                    workspace_id: workbench
+                        .active_workspace_id()
+                        .unwrap_or_else(|| "ws-main".to_owned()),
+                    path,
+                    revision: None,
+                    line_hint: None,
+                    source_scope: run.current_scope(),
+                });
+            }
+            TranscriptIntent::OpenToolSubagent { call_id, title } => {
+                if let Some(facts) = run.summary_facts_for(snapshot)
+                    && let Some(child_id) = facts
+                        .subagents
+                        .into_iter()
+                        .find(|s| s.id == call_id)
+                        .and_then(|s| s.session_id)
+                {
+                    workbench.open_child_run(tekes_agent_ui_bindings::ChildRunOpenRequest {
+                        scope: facts.scope,
+                        task_id: call_id,
+                        child_session_id: child_id,
+                        title,
+                    });
+                }
+            }
+            TranscriptIntent::JumpToTurn { turn_key } => {
+                if let Some(addr) = workbench.active_session() {
+                    workbench.navigate_to_turn(addr, turn_key);
+                }
+            }
+            TranscriptIntent::CopyLatest
             | TranscriptIntent::FeedbackLatest { .. }
             | TranscriptIntent::ForkLatest => {
                 workbench.bump_revision();

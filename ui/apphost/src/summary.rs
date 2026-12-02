@@ -5,9 +5,7 @@ use anyhow::Result;
 use tekes_agent_components_ui::{
     ResponsiveWidthMode, SUMMARY_SHELL_ID, SummaryIntent, SummarySurface,
 };
-use tekes_agent_ui_bindings::{
-    ArtifactOpenRequest, ChildRunOpenRequest, SideChatOpenRequest, WorkbenchCommand,
-};
+use tekes_agent_ui_bindings::{ArtifactOpenRequest, ChildRunOpenRequest, SideChatOpenRequest};
 use tekes_ui_app_host::{ContainerPresentation, LocalContainer};
 use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
 
@@ -49,40 +47,37 @@ impl AgentContainerAdapter for SummaryAdapter {
         for intent in self.surface.handle_actions(host, &records) {
             match intent {
                 SummaryIntent::OpenArtifact { scope, path } => {
-                    workbench.enqueue_command(WorkbenchCommand::OpenArtifact(
-                        ArtifactOpenRequest {
-                            workspace_id: workbench
-                                .active_workspace_id()
-                                .unwrap_or_else(|| "ws-main".to_owned()),
-                            path,
-                            revision: None,
-                            line_hint: None,
-                            source_scope: Some(scope),
-                        },
-                    ));
+                    workbench.open_artifact(ArtifactOpenRequest {
+                        workspace_id: workbench
+                            .active_workspace_id()
+                            .unwrap_or_else(|| "ws-main".to_owned()),
+                        path,
+                        revision: None,
+                        line_hint: None,
+                        source_scope: Some(scope),
+                    });
                 }
                 SummaryIntent::OpenSubagent {
                     parent,
                     child_id,
                     title,
                 } => {
-                    workbench.enqueue_command(WorkbenchCommand::OpenChildRun(
-                        ChildRunOpenRequest {
-                            scope: parent,
-                            task_id: child_id.clone(),
-                            child_session_id: child_id,
-                            title,
-                        },
-                    ));
+                    workbench.open_child_run(ChildRunOpenRequest {
+                        scope: parent,
+                        task_id: child_id.clone(),
+                        child_session_id: child_id,
+                        title,
+                    });
                 }
                 SummaryIntent::OpenSideChat { parent, title } => {
-                    workbench.enqueue_command(WorkbenchCommand::OpenSideChat(
-                        SideChatOpenRequest {
-                            parent_scope: parent,
-                            sidechat_id: format!("sidechat-{}", uuid_stub()),
-                            title,
-                        },
-                    ));
+                    workbench.open_sidechat(SideChatOpenRequest {
+                        parent_scope: parent,
+                        sidechat_id: format!("sidechat-{}", uuid_stub()),
+                        title,
+                    });
+                }
+                SummaryIntent::OpenTasksPanel => {
+                    workbench.open_tasks_panel();
                 }
             }
         }

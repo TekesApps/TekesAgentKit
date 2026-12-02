@@ -7,11 +7,11 @@ use crate::ui_helpers::{caption_text, heading_text, icon_row, secondary_text};
 use std::collections::BTreeMap;
 use tekes_agent_presentation::{RunScope, SummaryAction, SummaryFacts};
 use tekes_ui_controls::{
-    ScrollArea,
+    ButtonFramePolicy, ButtonVariant, ScrollArea,
     composition::{
-        ComponentId, Content, ContentActionPayload, ContentActionRecord, ContentHost,
-        ListDisplayUpdate, ListIntentKind, ListRowDisplay, ScrollContent, SelectableListContent,
-        StackContent, TextContent,
+        Button, ComponentId, Content, ContentActionKind, ContentActionPayload, ContentActionRecord,
+        ContentHost, ListDisplayUpdate, ListIntentKind, ListRowDisplay, ScrollContent,
+        SelectableListContent, StackContent, TextContent,
     },
     extended::{KeyedListItem, KeyedListSnapshot, ListBudget, ListDatasetKey, ListItemKey},
 };
@@ -30,6 +30,17 @@ pub enum SummaryIntent {
     },
     OpenSideChat {
         parent: RunScope,
+        title: String,
+    },
+    OpenTasksPanel,
+}
+
+#[derive(Clone, Debug)]
+enum SummaryTaskTarget {
+    TasksPanel,
+    Subagent {
+        parent: RunScope,
+        child_id: String,
         title: String,
     },
 }
@@ -52,6 +63,7 @@ pub struct SummarySurface {
     next_key: u64,
     key_map: BTreeMap<String, ListItemKey>,
     targets: BTreeMap<ListItemKey, SummaryTarget>,
+    task_targets: BTreeMap<ComponentId, SummaryTaskTarget>,
     selected_key: Option<ListItemKey>,
     last_list_sig: String,
     last_tasks_sig: String,
@@ -72,6 +84,7 @@ impl SummarySurface {
             next_key: 1,
             key_map: BTreeMap::new(),
             targets: BTreeMap::new(),
+            task_targets: BTreeMap::new(),
             selected_key: None,
             last_list_sig: String::new(),
             last_tasks_sig: String::new(),
@@ -117,6 +130,7 @@ impl SummarySurface {
         .expect("empty summary list");
         nav_list.set_navigation_layout(true);
         nav_list.set_navigation_selection_fill_only(true);
+        nav_list.set_activate_on_click(true);
 
         let host_sections = Content::new(
             SUMMARY_HOST_SECTIONS_ID,
@@ -196,23 +210,45 @@ impl SummarySurface {
     fn sync_tasks_section(&mut self, host: &mut ContentHost, facts: Option<&SummaryFacts>) {
         let mut sig = String::new();
         let mut rows = Vec::new();
+        let mut next_task_targets = BTreeMap::new();
         if let Some(f) = facts {
             for (idx, t) in f.tasks.iter().enumerate() {
                 let status = t.canonical_status();
-                sig.push_str(&format!("{}:{}:{}|", idx, status, t.name));
+                let indep = t.independent_run();
+                let indep_id = indep
+                    .as_ref()
+                    .map(|scope| scope.session_id.as_str())
+                    .unwrap_or_default();
+                sig.push_str(&format!("{}:{}:{}:{}|", idx, status, t.name, indep_id));
                 let icon_name = match status {
                     "completed" => "tekes-goal-completed",
                     "failed" => "tekes-error",
                     _ => "tekes-pending-task",
                 };
-                let base = SUMMARY_TASK_ROW_BASE + (idx as u64) * 4;
-                rows.push(icon_row(
-                    ComponentId(base),
+                let base = SUMMARY_TASK_ROW_BASE + (idx as u64) * 8;
+                let btn_id = ComponentId(base);
+                let row_content = icon_row(
                     ComponentId(base + 1),
                     ComponentId(base + 2),
+                    ComponentId(base + 3),
                     icon_name,
                     &t.name,
-                ));
+                );
+                let mut btn = Button::new(row_content)
+                    .with_accessible_name(&t.name)
+                    .with_frame_policy(ButtonFramePolicy::Exact);
+                btn.set_variant(ButtonVariant::Quiet);
+                btn.set_transparent_chrome(true);
+                rows.push(Content::new(btn_id, btn));
+                let target = match indep {
+                    Some(child_scope) => SummaryTaskTarget::Subagent {
+                        parent: f.scope.clone(),
+                        child_id: child_scope.session_id,
+                        title: t.name.clone(),
+                    },
+                    None => SummaryTaskTarget::TasksPanel,
+                };
+                next_task_targets.insert(btn_id, target);
             }
         }
         if rows.is_empty() {
@@ -224,8 +260,13 @@ impl SummarySurface {
         }
         if sig != self.last_tasks_sig {
             self.last_tasks_sig = sig;
+            self.task_targets = next_task_targets;
             replace_stack_children(host, SUMMARY_TASKS_STACK_ID, rows);
         }
+    }
+
+    pub fn task_button_ids(&self) -> Vec<ComponentId> {
+        self.task_targets.keys().copied().collect()
     }
 
     fn sync_nav_list(&mut self, host: &mut ContentHost, facts: Option<&SummaryFacts>) {
@@ -378,6 +419,23 @@ impl SummarySurface {
     ) -> Vec<SummaryIntent> {
         let mut out = Vec::new();
         for record in records {
+            if matches!(record.action.kind, ContentActionKind::Activate)
+                && let Some(target) = self.task_targets.get(&record.action.target)
+            {
+                match target {
+                    SummaryTaskTarget::TasksPanel => out.push(SummaryIntent::OpenTasksPanel),
+                    SummaryTaskTarget::Subagent {
+                        parent,
+                        child_id,
+                        title,
+                    } => out.push(SummaryIntent::OpenSubagent {
+                        parent: parent.clone(),
+                        child_id: child_id.clone(),
+                        title: title.clone(),
+                    }),
+                }
+                continue;
+            }
             if let Some(ContentActionPayload::ListIntent(list)) = &record.payload
                 && record.action.target == SUMMARY_LIST_ID
             {

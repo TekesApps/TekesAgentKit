@@ -6,8 +6,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use tekes_agent_components_ui::{AgentContainerShell, ResponsiveWidthMode};
 use tekes_ui_app_host::{
-    ContainerContent, ContainerRenderContext, LocalContainer, LocalToolbarAction, LocalToolbarItem,
-    navigation,
+    ContainerContent, ContainerOpenRequest, ContainerRenderContext, LocalContainer,
+    LocalToolbarAction, LocalToolbarItem, NavigationActivation, navigation,
 };
 use tekes_ui_controls::composition::{ComponentId, Content, ContentActionRecord, ContentHost};
 use tekes_ui_platform_macos::WindowWake;
@@ -30,6 +30,17 @@ pub trait ResourceContextOps {
     ) -> Result<()> {
         Ok(())
     }
+
+    fn handle_navigation_entry(
+        &mut self,
+        _host: &mut ContentHost,
+        _workbench: &SharedAgentWorkbench,
+        _activation: &NavigationActivation,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn handle_container_key(&mut self, _dedup_key: &str, _workbench: &SharedAgentWorkbench) {}
 }
 
 /// Default no-op GPU resource handler for pure vector/text containers.
@@ -109,6 +120,17 @@ pub trait AgentContainerAdapter {
     ) -> Result<()> {
         Ok(())
     }
+
+    fn handle_navigation_entry(
+        &mut self,
+        _host: &mut ContentHost,
+        _workbench: &SharedAgentWorkbench,
+        _activation: &NavigationActivation,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn handle_container_key(&mut self, _dedup_key: &str, _workbench: &SharedAgentWorkbench) {}
 }
 
 /// Manages one persistent `ContentHost` inside `AppHost` without rebuilding on `focus <-> others` swaps,
@@ -304,5 +326,24 @@ impl<A: AgentContainerAdapter + 'static> ContainerContent for ManagedAgentContai
         self.adapter
             .borrow_mut()
             .handle_toolbar_action(&mut self.host, &self.workbench, action)
+    }
+
+    fn on_navigation_entry(&mut self, activation: &NavigationActivation) -> Result<()> {
+        self.adapter.borrow_mut().handle_navigation_entry(
+            &mut self.host,
+            &self.workbench,
+            activation,
+        )
+    }
+
+    fn take_container_open_request(&mut self) -> Option<ContainerOpenRequest> {
+        self.workbench.pop_container_open_request()
+    }
+
+    fn on_container_key(&mut self, dedup_key: &str) {
+        self.adapter
+            .borrow_mut()
+            .handle_container_key(dedup_key, &self.workbench);
+        self.last_applied_revision = 0;
     }
 }

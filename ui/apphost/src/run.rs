@@ -9,10 +9,10 @@ use tekes_agent_components_ui::{
     TranscriptIntent, TranscriptSurface,
 };
 use tekes_agent_presentation::{ActionablePrompt, ComposerDestination};
-use tekes_agent_ui_bindings::{AVAILABLE_HARNESSES, ArtifactOpenRequest, WorkbenchCommand};
+use tekes_agent_ui_bindings::{AVAILABLE_HARNESSES, ArtifactOpenRequest, ChildRunOpenRequest};
 use tekes_ui_app_host::{
     LocalContainer, LocalToolbarAction, LocalToolbarGroup, LocalToolbarGroupOverflow,
-    LocalToolbarItem, LocalToolbarMenu, LocalToolbarTone,
+    LocalToolbarItem, LocalToolbarMenu, LocalToolbarTone, NavigationActivation,
 };
 use tekes_ui_controls::composition::{
     Content, ContentActionRecord, ContentHost, MenuEntry, StackContent,
@@ -47,6 +47,27 @@ impl AgentRunAdapter {
 
     fn catalog_index(catalog: &[&str], name: &str) -> usize {
         catalog.iter().position(|item| *item == name).unwrap_or(0)
+    }
+
+    fn try_apply_pending_turn_reveal(
+        &mut self,
+        host: &mut ContentHost,
+        workbench: &SharedAgentWorkbench,
+    ) {
+        if self.composer_only {
+            return;
+        }
+        let Some((addr, turn_key)) = workbench.pending_turn_reveal() else {
+            return;
+        };
+        if workbench.active_session().as_ref() != Some(&addr) {
+            return;
+        }
+        if self.transcript.reveal_turn_key(host, &turn_key) {
+            workbench.mark_turn_revealed(&turn_key);
+        } else {
+            workbench.notify_wakes();
+        }
     }
 }
 
@@ -91,9 +112,12 @@ impl AgentContainerAdapter for AgentRunAdapter {
             let active_session = run.current_scope().map(|scope| scope.session_id);
             let session_error = run.error_for_session(active_session.as_deref());
             self.transcript.set_session_error(session_error);
+            self.transcript
+                .set_navigation_notice(workbench.navigation_notice());
             let actionables: Vec<ActionablePrompt> = run.actionables_for(&snapshot);
             self.transcript
                 .sync(host, &snapshot, &actionables, width_mode);
+            self.try_apply_pending_turn_reveal(host, workbench);
         }
         if !self.transcript_only {
             let draft_bar = if run.is_new_thread_draft() {
@@ -182,20 +206,11 @@ impl AgentContainerAdapter for AgentRunAdapter {
             return;
         };
         for intent in self.transcript.drain_link_actions(host) {
-            if let TranscriptIntent::OpenLink(link) = intent
-                && let Some(path) = link.strip_prefix("doc:")
-            {
-                workbench.enqueue_command(WorkbenchCommand::OpenArtifact(ArtifactOpenRequest {
-                    workspace_id: workbench
-                        .active_workspace_id()
-                        .unwrap_or_else(|| "ws-main".to_owned()),
-                    path: path.to_owned(),
-                    revision: None,
-                    line_hint: None,
-                    source_scope: run.current_scope(),
-                }));
+            if let TranscriptIntent::OpenLink(link) = intent {
+                workbench.open_transcript_link(&link, run.current_scope());
             }
         }
+        self.try_apply_pending_turn_reveal(host, workbench);
     }
 
     fn handle_actions(
@@ -232,18 +247,43 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         }
                     }
                     TranscriptIntent::OpenLink(link) => {
-                        if let Some(path) = link.strip_prefix("doc:") {
-                            workbench.enqueue_command(WorkbenchCommand::OpenArtifact(
-                                ArtifactOpenRequest {
-                                    workspace_id: workbench
-                                        .active_workspace_id()
-                                        .unwrap_or_else(|| "ws-main".to_owned()),
-                                    path: path.to_owned(),
-                                    revision: None,
-                                    line_hint: None,
-                                    source_scope: run.current_scope(),
-                                },
-                            ));
+                        workbench.open_transcript_link(&link, run.current_scope());
+                    }
+                    TranscriptIntent::OpenToolArtifact { path } => {
+                        workbench.open_artifact(ArtifactOpenRequest {
+                            workspace_id: workbench
+                                .active_workspace_id()
+                                .unwrap_or_else(|| "ws-main".to_owned()),
+                            path,
+                            revision: None,
+                            line_hint: None,
+                            source_scope: run.current_scope(),
+                        });
+                    }
+                    TranscriptIntent::OpenToolSubagent { call_id, title } => {
+                        let resolved = run.summary_facts_for(&snapshot).and_then(|facts| {
+                            facts
+                                .subagents
+                                .into_iter()
+                                .find(|s| s.id == call_id)
+                                .and_then(|s| s.session_id.map(|cid| (facts.scope, cid)))
+                        });
+                        if let Some((scope, child_session_id)) = resolved {
+                            workbench.open_child_run(ChildRunOpenRequest {
+                                scope,
+                                task_id: call_id,
+                                child_session_id,
+                                title,
+                            });
+                        } else {
+                            workbench.set_navigation_notice(Some(format!(
+                                "Subagent session is unavailable ({title})"
+                            )));
+                        }
+                    }
+                    TranscriptIntent::JumpToTurn { turn_key } => {
+                        if let Some(addr) = workbench.active_session() {
+                            workbench.navigate_to_turn(addr, turn_key);
                         }
                     }
                     TranscriptIntent::Reconnect => run.reconnect(),
@@ -328,6 +368,16 @@ impl AgentContainerAdapter for AgentRunAdapter {
         }
         Ok(AgentRunContainer::handle_toolbar_action(workbench, action))
     }
+
+    fn handle_navigation_entry(
+        &mut self,
+        _host: &mut ContentHost,
+        workbench: &SharedAgentWorkbench,
+        activation: &NavigationActivation,
+    ) -> Result<()> {
+        workbench.apply_navigation_activation(activation);
+        Ok(())
+    }
 }
 
 pub struct AgentRunContainer;
@@ -351,7 +401,7 @@ impl AgentRunContainer {
             root,
             workbench,
             AgentRunAdapter::new(true, false, false),
-            false,
+            true,
         )?;
         Ok(container
             .title("Conversation")
