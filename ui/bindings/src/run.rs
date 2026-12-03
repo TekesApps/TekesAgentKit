@@ -909,6 +909,24 @@ impl RunWorkbenchBinding {
         present && !runtime_archived && !self.is_harness_archived(session_id)
     }
 
+    /// Whether the currently selected session has cached message history in runtime memory
+    /// (live journal or hydrated offline mirror). Defaults to `true` for non-session drafts.
+    pub fn selected_history_cached(&self) -> bool {
+        let Some(scope) = self.current_scope() else {
+            return true;
+        };
+        self.runtime.inspect(|store| {
+            store
+                .sessions
+                .get(&scope.session_id)
+                .is_some_and(|session| session.has_cached_history())
+        })
+    }
+
+    pub fn connection_state(&self) -> ConnectionState {
+        self.runtime.inspect(|store| store.connection.clone())
+    }
+
     pub fn cancel_archived_search(&self) {
         let mut guard = self.ui.lock().expect("run ui lock");
         guard.archived_search_gen = guard.archived_search_gen.saturating_add(1);
@@ -1120,7 +1138,8 @@ impl RunWorkbenchBinding {
     pub fn ui_revision(&self) -> u64 {
         let run_rev = self.controller.snapshot().revision;
         let ui_rev = self.ui.lock().expect("run ui lock").revision;
-        run_rev.saturating_add(ui_rev)
+        let rt_rev = self.runtime.inspect_with_revision(|rev, _| rev);
+        run_rev.wrapping_add(ui_rev).wrapping_add(rt_rev)
     }
 
     fn bump_ui(&self) {

@@ -373,6 +373,8 @@ pub struct TranscriptSurface {
     last_following: bool,
     session_error: Option<String>,
     navigation_notice: Option<String>,
+    history_cached: bool,
+    can_reconnect: bool,
     last_revealed_turn_key: Option<String>,
     choice_bindings: BTreeMap<ComponentId, ActionableChoiceBinding>,
     rendered_actionables_sig: String,
@@ -412,6 +414,8 @@ impl TranscriptSurface {
             last_following: true,
             session_error: None,
             navigation_notice: None,
+            history_cached: true,
+            can_reconnect: true,
             last_revealed_turn_key: None,
             choice_bindings: BTreeMap::new(),
             rendered_actionables_sig: String::new(),
@@ -424,6 +428,14 @@ impl TranscriptSurface {
 
     pub fn set_navigation_notice(&mut self, notice: Option<String>) {
         self.navigation_notice = notice;
+    }
+
+    pub fn set_history_cached(&mut self, cached: bool) {
+        self.history_cached = cached;
+    }
+
+    pub fn set_can_reconnect(&mut self, can: bool) {
+        self.can_reconnect = can;
     }
 
     pub fn navigation_notice(&self) -> Option<&str> {
@@ -728,17 +740,53 @@ impl TranscriptSurface {
     }
 
     fn sync_header_slot(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot) {
-        let notice_text = match snapshot.connection.phase {
-            ConnectionPhase::Failed => Some("Connection lost. Messages could not be synced."),
-            ConnectionPhase::Degraded => Some("Connection degraded (read-only)."),
-            ConnectionPhase::Reconnecting => Some("Reconnecting to runtime…"),
-            ConnectionPhase::Stopped => Some("Session connection stopped."),
-            ConnectionPhase::Connecting | ConnectionPhase::Connected => None,
+        let has_run_selection = matches!(
+            snapshot.selection.as_ref().map(|s| &s.destination),
+            Some(tekes_agent_presentation::ComposerDestination::Run { .. })
+        );
+        let notice_text: Option<String> = match snapshot.connection.phase {
+            ConnectionPhase::Connected => None,
+            ConnectionPhase::Connecting => {
+                if has_run_selection && snapshot.connection.history_is_stale {
+                    Some(
+                        if self.history_cached {
+                            "Connecting to endpoint… Viewing cached history (read-only)."
+                        } else {
+                            "Connecting to endpoint…"
+                        }
+                        .to_owned(),
+                    )
+                } else {
+                    None
+                }
+            }
+            ConnectionPhase::Reconnecting => {
+                Some("Reconnecting to runtime… Viewing cached history (read-only).".to_owned())
+            }
+            ConnectionPhase::Failed => {
+                if !self.can_reconnect && !has_run_selection {
+                    snapshot.connection.message.clone()
+                } else if self.history_cached && has_run_selection {
+                    Some("Endpoint offline (read-only) — viewing cached history.".to_owned())
+                } else {
+                    Some("Endpoint offline (read-only).".to_owned())
+                }
+            }
+            ConnectionPhase::Degraded => Some("Connection degraded (read-only).".to_owned()),
+            ConnectionPhase::Stopped => Some("Session connection stopped (read-only).".to_owned()),
         };
+        let is_uncached_offline = has_run_selection
+            && !self.history_cached
+            && snapshot.connection.phase != ConnectionPhase::Connected;
         let has_earlier = snapshot.transcript.has_more_before;
+        let connected = snapshot.connection.phase == ConnectionPhase::Connected;
         let sig = format!(
-            "{notice_text:?}:{:?}:{:?}:{has_earlier}",
-            self.session_error, self.navigation_notice
+            "{notice_text:?}:{:?}:{:?}:{has_earlier}:{}:{}:{}",
+            self.session_error,
+            self.navigation_notice,
+            is_uncached_offline,
+            self.can_reconnect,
+            connected
         );
         if sig == self.last_notice_sig {
             return;
@@ -755,23 +803,35 @@ impl TranscriptSurface {
             ));
         }
         if let Some(msg) = notice_text {
-            let mut reconnect_btn = Button::new("Reconnect");
-            reconnect_btn.set_variant(ButtonVariant::Panel);
-            let row = StackContent::horizontal(
-                Spacing::Tight.value(),
-                vec![
-                    Content::new(TRANSCRIPT_NOTICE_TEXT_ID, secondary_text(msg)),
-                    Content::new(TRANSCRIPT_RECONNECT_BTN_ID, reconnect_btn),
-                ],
-            )
-            .with_flexible_child(TRANSCRIPT_NOTICE_TEXT_ID)
-            .into_content_with_distribution(
-                TRANSCRIPT_NOTICE_SLOT_ID,
-                MainAxisDistribution::SpaceBetween,
-            );
+            let mut row_children =
+                vec![Content::new(TRANSCRIPT_NOTICE_TEXT_ID, secondary_text(msg))];
+            if self.can_reconnect {
+                let mut reconnect_btn = Button::new("Reconnect");
+                reconnect_btn.set_variant(ButtonVariant::Panel);
+                row_children.push(Content::new(TRANSCRIPT_RECONNECT_BTN_ID, reconnect_btn));
+            }
+            let row = StackContent::horizontal(Spacing::Tight.value(), row_children)
+                .with_flexible_child(TRANSCRIPT_NOTICE_TEXT_ID)
+                .into_content_with_distribution(
+                    TRANSCRIPT_NOTICE_SLOT_ID,
+                    MainAxisDistribution::SpaceBetween,
+                );
             children.push(card_panel(
                 TRANSCRIPT_NOTICE_PANEL_ID,
                 row,
+                Insets::new(8.0, 12.0, 8.0, 12.0),
+            ));
+        }
+
+        if is_uncached_offline {
+            children.push(card_panel(
+                TRANSCRIPT_UNCACHED_PANEL_ID,
+                Content::new(
+                    TRANSCRIPT_UNCACHED_TEXT_ID,
+                    secondary_text(
+                        "Messages for this session are not cached locally. Reconnect to load history.",
+                    ),
+                ),
                 Insets::new(8.0, 12.0, 8.0, 12.0),
             ));
         }
@@ -785,17 +845,24 @@ impl TranscriptSurface {
         }
 
         if has_earlier {
-            let mut earlier_btn = Button::new("↑ Load earlier messages");
-            earlier_btn.set_variant(ButtonVariant::Quiet);
-            earlier_btn.set_transparent_chrome(true);
-            let row = StackContent::horizontal(
-                0.0,
-                vec![Content::new(TRANSCRIPT_EARLIER_BTN_ID, earlier_btn)],
-            )
-            .into_content_with_distribution(
-                TRANSCRIPT_EARLIER_ROW_ID,
-                MainAxisDistribution::Center,
-            );
+            let row_child = if connected {
+                let mut earlier_btn = Button::new("↑ Load earlier messages");
+                earlier_btn.set_variant(ButtonVariant::Quiet);
+                earlier_btn.set_transparent_chrome(true);
+                Content::new(TRANSCRIPT_EARLIER_BTN_ID, earlier_btn)
+            } else {
+                Content::new(
+                    TRANSCRIPT_OFFLINE_EARLIER_ID,
+                    secondary_text(
+                        "Earlier messages are not cached locally — reconnect to load more.",
+                    ),
+                )
+            };
+            let row = StackContent::horizontal(0.0, vec![row_child])
+                .into_content_with_distribution(
+                    TRANSCRIPT_EARLIER_ROW_ID,
+                    MainAxisDistribution::Center,
+                );
             children.push(row);
         }
 

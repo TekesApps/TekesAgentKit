@@ -6,13 +6,15 @@ use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tekes_agent_components_ui::{
-    ResponsiveWidthMode, SIDEBAR_SHELL_ID, SidebarIntent, SidebarSurface, SidebarViewModel,
+    ResponsiveWidthMode, SIDEBAR_SHELL_ID, SidebarConnectionStatus, SidebarIntent, SidebarSurface,
+    SidebarViewModel,
 };
 use tekes_agent_contract::SessionAddress;
 use tekes_agent_presentation::{
     SidebarEndpointSource, SidebarPreferences, SidebarProjection, SidebarWorkspaceEntry,
     project_sidebar_with_workspaces,
 };
+use tekes_agent_session::ConnectionState;
 use tekes_ui_app_host::LocalContainer;
 use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
 
@@ -136,6 +138,29 @@ impl AgentContainerAdapter for SidebarAdapter {
         } else {
             return;
         };
+        let active_run = workbench.run_binding();
+        let all_runs = workbench.run_bindings();
+        let offline_status = active_run
+            .into_iter()
+            .chain(all_runs)
+            .filter(|run| run.endpoint_id() != "unconfigured")
+            .find_map(|run| match run.connection_state() {
+                ConnectionState::Ready => None,
+                ConnectionState::Connecting => Some(SidebarConnectionStatus {
+                    endpoint_id: run.endpoint_id(),
+                    message: format!("Connecting to {}…", run.endpoint_label()),
+                    can_reconnect: true,
+                }),
+                ConnectionState::Failed(_) | ConnectionState::Stopped => {
+                    Some(SidebarConnectionStatus {
+                        endpoint_id: run.endpoint_id(),
+                        message: format!("{} offline (read-only)", run.endpoint_label()),
+                        can_reconnect: true,
+                    })
+                }
+            });
+        self.surface
+            .sync_connection_status(host, offline_status.as_ref());
         self.surface.sync(host, &view_model, width_mode);
     }
 
@@ -274,6 +299,21 @@ impl AgentContainerAdapter for SidebarAdapter {
                         sb.unarchive_session(&address);
                     } else if let Some(run) = workbench.run_binding_for(&address.endpoint_id) {
                         run.unarchive_session(&address.session_id);
+                    }
+                }
+                SidebarIntent::ReconnectEndpoint(endpoint_id) => {
+                    if !endpoint_id.is_empty()
+                        && let Some(run) = workbench.run_binding_for(&endpoint_id)
+                    {
+                        run.reconnect();
+                    } else {
+                        for run in workbench.run_bindings() {
+                            if run.endpoint_id() != "unconfigured"
+                                && run.connection_state() != ConnectionState::Ready
+                            {
+                                run.reconnect();
+                            }
+                        }
                     }
                 }
                 SidebarIntent::OpenSettings => {
