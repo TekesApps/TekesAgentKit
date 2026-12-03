@@ -62,7 +62,7 @@ pub enum SessionPresetLayer {
         defaults: Option<Box<SessionPresetDefaults>>,
     },
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPresetDescription {
     pub format: u64,
@@ -74,13 +74,13 @@ pub struct SessionPresetDescription {
     #[serde(default)]
     pub selectable_tools: Vec<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPresetBase {
     pub id: String,
     pub identity: Option<String>,
     pub rules: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPresetKernelLayer {
     pub kind: String,
     pub id: String,
@@ -89,7 +89,7 @@ pub struct SessionPresetKernelLayer {
     pub identity: Option<String>,
     pub duty: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPresetLimits {
     pub max_layers: usize,

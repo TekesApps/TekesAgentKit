@@ -524,11 +524,29 @@ pub struct DraftProjectOption {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftSessionPresetOption {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftSessionPresetBarModel {
+    pub active_label: String,
+    pub selected_id: Option<String>,
+    pub options: Vec<DraftSessionPresetOption>,
+    pub unavailable_or_error: Option<String>,
+    pub can_refresh: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftProjectBarModel {
     pub active_label: String,
     pub active_path: String,
     pub options: Vec<DraftProjectOption>,
     pub supports_host_folder_picker: bool,
+    pub session_preset: Option<DraftSessionPresetBarModel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -567,6 +585,10 @@ pub enum ComposerIntent {
     },
     OpenLocalProjectForDraft,
     OpenHostFolderForDraft,
+    SelectDraftSessionPreset {
+        preset_id: Option<String>,
+    },
+    RefreshSessionPresets,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -805,6 +827,18 @@ impl ComposerSurface {
                         opt.endpoint_id, opt.workspace_id, opt.label, opt.selected
                     ));
                 }
+                if let Some(pbar) = &bar.session_preset {
+                    s.push_str(&format!(
+                        ";preset:{}:{}:{:?}:{}:",
+                        pbar.active_label,
+                        pbar.selected_id.as_deref().unwrap_or(""),
+                        pbar.unavailable_or_error,
+                        pbar.can_refresh,
+                    ));
+                    for opt in &pbar.options {
+                        s.push_str(&format!("{}|{}|{}|", opt.id, opt.title, opt.selected));
+                    }
+                }
                 s
             }
             None => "hidden".to_owned(),
@@ -858,15 +892,76 @@ impl ComposerSurface {
         menu.set_trigger_transparent_chrome(true);
         menu.set_trigger_help(Some("Choose project".to_owned()));
 
+        let mut row_children = vec![
+            Content::new(COMPOSER_DRAFT_PROJECT_LABEL_ID, secondary_text("Project:")),
+            Content::new(COMPOSER_DRAFT_PROJECT_MENU_ID, menu),
+        ];
+        if let Some(pbar) = &bar.session_preset {
+            row_children.push(Content::new(
+                COMPOSER_DRAFT_PRESET_LABEL_ID,
+                secondary_text("Preset:"),
+            ));
+            if !pbar.options.is_empty() {
+                let mut preset_entries = vec![MenuEntry::Item {
+                    value: "preset:auto".to_owned(),
+                    label: "Auto".to_owned(),
+                    checked: Some(pbar.selected_id.is_none()),
+                    disabled: false,
+                }];
+                for opt in &pbar.options {
+                    preset_entries.push(MenuEntry::Item {
+                        value: format!("preset:id:{}", opt.id),
+                        label: opt.title.clone(),
+                        checked: Some(opt.selected),
+                        disabled: false,
+                    });
+                }
+                if pbar.can_refresh {
+                    preset_entries.push(MenuEntry::Separator);
+                    preset_entries.push(MenuEntry::Item {
+                        value: "action:refresh_presets".to_owned(),
+                        label: "Refresh Presets".to_owned(),
+                        checked: None,
+                        disabled: false,
+                    });
+                }
+                let preset_trigger = if pbar.active_label.trim().is_empty() {
+                    "Preset: Auto ▾".to_owned()
+                } else {
+                    format!("Preset: {} ▾", pbar.active_label)
+                };
+                let mut preset_menu = MenuContent::new(preset_trigger, Vec::<String>::new());
+                let _ = preset_menu.set_entries(preset_entries);
+                preset_menu.set_trigger_variant(ButtonVariant::Panel);
+                preset_menu.set_trigger_transparent_chrome(true);
+                preset_menu.set_trigger_help(Some("Choose session preset".to_owned()));
+                row_children.push(Content::new(COMPOSER_DRAFT_PRESET_MENU_ID, preset_menu));
+            }
+            if let Some(status) = pbar
+                .unavailable_or_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                row_children.push(Content::new(
+                    COMPOSER_DRAFT_PRESET_STATUS_ID,
+                    secondary_text(status),
+                ));
+            }
+            if pbar.options.is_empty() && pbar.can_refresh {
+                let mut refresh_btn = Button::new("Refresh Presets");
+                refresh_btn.set_variant(ButtonVariant::Panel);
+                refresh_btn.set_transparent_chrome(true);
+                row_children.push(Content::new(
+                    COMPOSER_DRAFT_PRESET_REFRESH_BTN_ID,
+                    refresh_btn,
+                ));
+            }
+        }
+
         let row = Content::new(
             COMPOSER_DRAFT_PROJECT_ROW_ID,
-            StackContent::horizontal(
-                Spacing::Micro.value(),
-                vec![
-                    Content::new(COMPOSER_DRAFT_PROJECT_LABEL_ID, secondary_text("Project:")),
-                    Content::new(COMPOSER_DRAFT_PROJECT_MENU_ID, menu),
-                ],
-            ),
+            StackContent::horizontal(Spacing::Micro.value(), row_children),
         );
         replace_stack_children(host, COMPOSER_DRAFT_PROJECT_SLOT_ID, vec![row]);
     }
@@ -1097,6 +1192,28 @@ impl ComposerSurface {
                         out.push(ComposerIntent::OpenHostFolderForDraft);
                     }
                 }
+                continue;
+            }
+            if let Some(ContentActionPayload::MenuSelection(sel)) = &record.payload
+                && record.action.target == COMPOSER_DRAFT_PRESET_MENU_ID
+            {
+                if let Some(value) = sel.value_path().and_then(|p| p.last()) {
+                    if value == "preset:auto" {
+                        out.push(ComposerIntent::SelectDraftSessionPreset { preset_id: None });
+                    } else if let Some(id) = value.strip_prefix("preset:id:") {
+                        out.push(ComposerIntent::SelectDraftSessionPreset {
+                            preset_id: Some(id.to_owned()),
+                        });
+                    } else if value == "action:refresh_presets" {
+                        out.push(ComposerIntent::RefreshSessionPresets);
+                    }
+                }
+                continue;
+            }
+            if record.action.target == COMPOSER_DRAFT_PRESET_REFRESH_BTN_ID
+                && matches!(record.action.kind, ContentActionKind::Activate)
+            {
+                out.push(ComposerIntent::RefreshSessionPresets);
                 continue;
             }
             if let Some(chip) = self.chip_targets.get(&record.action.target)

@@ -77,6 +77,8 @@ struct WorkbenchInner {
     host_poll_hook: Option<HostPollHookFn>,
     expand_thinking_default: bool,
     diff_context_lines: usize,
+    shows_session_preset_control: bool,
+    host_session_preset_entries: Vec<tekes_agent_ui_bindings::SessionPresetEntry>,
     active_endpoint_id: Option<String>,
     run_bindings: BTreeMap<String, Arc<RunWorkbenchBinding>>,
     run_order: Vec<String>,
@@ -157,6 +159,8 @@ impl SharedAgentWorkbench {
                 host_poll_hook: None,
                 expand_thinking_default: false,
                 diff_context_lines: 3,
+                shows_session_preset_control: false,
+                host_session_preset_entries: Vec::new(),
                 active_endpoint_id: None,
                 run_bindings: BTreeMap::new(),
                 run_order: Vec::new(),
@@ -225,7 +229,7 @@ impl SharedAgentWorkbench {
     pub fn attach_run_binding(&self, binding: Arc<RunWorkbenchBinding>) {
         let endpoint_id = binding.endpoint_id();
         let scope = binding.current_scope();
-        let (total_rev, sidebar_opt) = {
+        let (total_rev, sidebar_opt, show_presets, preset_entries) = {
             let mut inner = self.inner.borrow_mut();
             inner
                 .run_bindings
@@ -248,8 +252,15 @@ impl SharedAgentWorkbench {
                 .run_bindings
                 .values()
                 .fold(0u64, |acc, r| acc.wrapping_add(r.ui_revision()));
-            (total_rev, inner.sidebar.clone())
+            (
+                total_rev,
+                inner.sidebar.clone(),
+                inner.shows_session_preset_control,
+                inner.host_session_preset_entries.clone(),
+            )
         };
+        binding.set_shows_session_preset_control(show_presets);
+        binding.set_host_session_preset_entries(preset_entries);
         if let Some(sb) = sidebar_opt {
             sb.register_run_binding(binding);
         }
@@ -264,7 +275,7 @@ impl SharedAgentWorkbench {
     ) {
         let endpoint_id = binding.endpoint_id();
         let scope = binding.current_scope();
-        let (total_rev, sidebar_opt) = {
+        let (total_rev, sidebar_opt, show_presets, preset_entries) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(prev) = previous_endpoint_id
                 && prev != endpoint_id
@@ -286,8 +297,15 @@ impl SharedAgentWorkbench {
                 .run_bindings
                 .values()
                 .fold(0u64, |acc, r| acc.wrapping_add(r.ui_revision()));
-            (total_rev, inner.sidebar.clone())
+            (
+                total_rev,
+                inner.sidebar.clone(),
+                inner.shows_session_preset_control,
+                inner.host_session_preset_entries.clone(),
+            )
         };
+        binding.set_shows_session_preset_control(show_presets);
+        binding.set_host_session_preset_entries(preset_entries);
         if let Some(sb) = sidebar_opt {
             if let Some(prev) = previous_endpoint_id
                 && prev != endpoint_id
@@ -298,6 +316,49 @@ impl SharedAgentWorkbench {
         }
         self.last_observed_run_revision.set(total_rev);
         self.notify_wakes();
+    }
+
+    pub fn set_shows_session_preset_control(&self, enabled: bool) {
+        let bindings = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.shows_session_preset_control == enabled {
+                return;
+            }
+            inner.shows_session_preset_control = enabled;
+            inner.revision = inner.revision.saturating_add(1);
+            inner.run_bindings.values().cloned().collect::<Vec<_>>()
+        };
+        for b in bindings {
+            b.set_shows_session_preset_control(enabled);
+        }
+        self.notify_wakes();
+    }
+
+    pub fn shows_session_preset_control(&self) -> bool {
+        self.inner.borrow().shows_session_preset_control
+    }
+
+    pub fn set_host_session_preset_entries(
+        &self,
+        entries: Vec<tekes_agent_ui_bindings::SessionPresetEntry>,
+    ) {
+        let bindings = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.host_session_preset_entries == entries {
+                return;
+            }
+            inner.host_session_preset_entries = entries.clone();
+            inner.revision = inner.revision.saturating_add(1);
+            inner.run_bindings.values().cloned().collect::<Vec<_>>()
+        };
+        for b in bindings {
+            b.set_host_session_preset_entries(entries.clone());
+        }
+        self.notify_wakes();
+    }
+
+    pub fn host_session_preset_entries(&self) -> Vec<tekes_agent_ui_bindings::SessionPresetEntry> {
+        self.inner.borrow().host_session_preset_entries.clone()
     }
 
     pub fn set_expand_thinking_default(&self, expanded: bool) {
