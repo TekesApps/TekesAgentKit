@@ -59,6 +59,8 @@ type WorkspaceResolverFn = Rc<dyn Fn(&str, &str, bool) -> anyhow::Result<Arc<Wor
 type LocalFolderPickerFn = Rc<dyn Fn(Option<&str>) -> Option<String>>;
 type HostFolderPickerFn = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
 type ProjectChangedHookFn = Rc<dyn Fn(&ActiveProjectContext)>;
+type OpenSettingsHookFn = Rc<dyn Fn()>;
+type HostPollHookFn = Rc<dyn Fn(&SharedAgentWorkbench)>;
 
 struct WorkbenchInner {
     revision: u64,
@@ -71,6 +73,10 @@ struct WorkbenchInner {
     local_folder_picker: Option<LocalFolderPickerFn>,
     host_folder_picker: Option<HostFolderPickerFn>,
     project_changed_hook: Option<ProjectChangedHookFn>,
+    open_settings_hook: Option<OpenSettingsHookFn>,
+    host_poll_hook: Option<HostPollHookFn>,
+    expand_thinking_default: bool,
+    diff_context_lines: usize,
     active_endpoint_id: Option<String>,
     run_bindings: BTreeMap<String, Arc<RunWorkbenchBinding>>,
     run_order: Vec<String>,
@@ -112,6 +118,7 @@ pub struct SharedAgentWorkbench {
     last_observed_sidebar_revision: Rc<Cell<u64>>,
     last_observed_ws_revision: Rc<Cell<u64>>,
     last_observed_aux_revision: Rc<Cell<u64>>,
+    polling_host_hook: Rc<Cell<bool>>,
 }
 
 impl std::fmt::Debug for SharedAgentWorkbench {
@@ -146,6 +153,10 @@ impl SharedAgentWorkbench {
                 local_folder_picker: None,
                 host_folder_picker: None,
                 project_changed_hook: None,
+                open_settings_hook: None,
+                host_poll_hook: None,
+                expand_thinking_default: false,
+                diff_context_lines: 3,
                 active_endpoint_id: None,
                 run_bindings: BTreeMap::new(),
                 run_order: Vec::new(),
@@ -181,6 +192,7 @@ impl SharedAgentWorkbench {
             last_observed_sidebar_revision: Rc::new(Cell::new(0)),
             last_observed_ws_revision: Rc::new(Cell::new(0)),
             last_observed_aux_revision: Rc::new(Cell::new(0)),
+            polling_host_hook: Rc::new(Cell::new(false)),
         }
     }
 
@@ -243,6 +255,116 @@ impl SharedAgentWorkbench {
         }
         self.last_observed_run_revision.set(total_rev);
         self.notify_wakes();
+    }
+
+    pub fn replace_active_run_binding(
+        &self,
+        previous_endpoint_id: Option<&str>,
+        binding: Arc<RunWorkbenchBinding>,
+    ) {
+        let endpoint_id = binding.endpoint_id();
+        let scope = binding.current_scope();
+        let (total_rev, sidebar_opt) = {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(prev) = previous_endpoint_id
+                && prev != endpoint_id
+            {
+                inner.run_bindings.remove(prev);
+                inner.run_order.retain(|id| id != prev);
+            }
+            inner
+                .run_bindings
+                .insert(endpoint_id.clone(), Arc::clone(&binding));
+            if !inner.run_order.contains(&endpoint_id) {
+                inner.run_order.push(endpoint_id.clone());
+            }
+            inner.active_endpoint_id = Some(endpoint_id.clone());
+            inner.active_session = scope.map(|s| s.address());
+            inner.navigation_notice = None;
+            inner.revision = inner.revision.saturating_add(1);
+            let total_rev = inner
+                .run_bindings
+                .values()
+                .fold(0u64, |acc, r| acc.wrapping_add(r.ui_revision()));
+            (total_rev, inner.sidebar.clone())
+        };
+        if let Some(sb) = sidebar_opt {
+            if let Some(prev) = previous_endpoint_id
+                && prev != endpoint_id
+            {
+                sb.unregister_run_binding(prev);
+            }
+            sb.register_run_binding(binding);
+        }
+        self.last_observed_run_revision.set(total_rev);
+        self.notify_wakes();
+    }
+
+    pub fn set_expand_thinking_default(&self, expanded: bool) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.expand_thinking_default == expanded {
+                false
+            } else {
+                inner.expand_thinking_default = expanded;
+                inner.revision = inner.revision.saturating_add(1);
+                true
+            }
+        };
+        if changed {
+            self.notify_wakes();
+        }
+    }
+
+    pub fn expand_thinking_default(&self) -> bool {
+        self.inner.borrow().expand_thinking_default
+    }
+
+    pub fn set_diff_context_lines(&self, lines: usize) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.diff_context_lines == lines {
+                false
+            } else {
+                inner.diff_context_lines = lines;
+                inner.revision = inner.revision.saturating_add(1);
+                true
+            }
+        };
+        if changed {
+            self.notify_wakes();
+        }
+    }
+
+    pub fn diff_context_lines(&self) -> usize {
+        self.inner.borrow().diff_context_lines
+    }
+
+    pub fn set_open_settings_hook<F: Fn() + 'static>(&self, hook: F) {
+        self.inner.borrow_mut().open_settings_hook = Some(Rc::new(hook));
+    }
+
+    pub(crate) fn trigger_open_settings(&self) {
+        let hook = self.inner.borrow().open_settings_hook.clone();
+        if let Some(cb) = hook {
+            cb();
+        }
+    }
+
+    pub fn set_host_poll_hook<F: Fn(&SharedAgentWorkbench) + 'static>(&self, hook: F) {
+        self.inner.borrow_mut().host_poll_hook = Some(Rc::new(hook));
+    }
+
+    pub fn poll_host_updates(&self) {
+        if self.polling_host_hook.get() {
+            return;
+        }
+        let hook = self.inner.borrow().host_poll_hook.clone();
+        if let Some(cb) = hook {
+            self.polling_host_hook.set(true);
+            cb(self);
+            self.polling_host_hook.set(false);
+        }
     }
 
     pub fn run_binding(&self) -> Option<Arc<RunWorkbenchBinding>> {

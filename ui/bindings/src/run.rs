@@ -1504,7 +1504,18 @@ impl RunWorkbenchBinding {
             controls
                 .models_catalog
                 .iter()
-                .map(|m| m.id.clone())
+                .map(|m| {
+                    let duplicate_count = controls
+                        .models_catalog
+                        .iter()
+                        .filter(|other| other.id == m.id)
+                        .count();
+                    if duplicate_count > 1 && !m.provider.is_empty() {
+                        format!("{} · {}", m.id, m.provider)
+                    } else {
+                        m.id.clone()
+                    }
+                })
                 .collect()
         }
     }
@@ -2497,20 +2508,79 @@ impl RunWorkbenchBinding {
         }
     }
 
-    pub fn selected_model(&self) -> String {
+    pub fn selected_provider(&self) -> Option<String> {
         let active_sid = self.active_session_id();
         self.ui
             .lock()
             .expect("run ui lock")
             .controls_for_read(active_sid.as_deref())
-            .selected_model
+            .selected_provider
             .clone()
     }
 
+    pub fn selected_model(&self) -> String {
+        let active_sid = self.active_session_id();
+        let ui = self.ui.lock().expect("run ui lock");
+        let controls = ui.controls_for_read(active_sid.as_deref());
+        let model_id = controls.selected_model.clone();
+        if controls.models_catalog.is_empty() {
+            return model_id;
+        }
+        let duplicate_count = controls
+            .models_catalog
+            .iter()
+            .filter(|m| m.id == model_id)
+            .count();
+        if duplicate_count > 1
+            && let Some(provider) = controls.selected_provider.as_deref()
+            && !provider.is_empty()
+        {
+            return format!("{model_id} · {provider}");
+        }
+        model_id
+    }
+
+    pub fn select_provider_and_model(&self, provider: Option<&str>, model: &str) -> bool {
+        let target_idx = {
+            let active_sid = self.active_session_id();
+            let ui = self.ui.lock().expect("run ui lock");
+            let controls = ui.controls_for_read(active_sid.as_deref());
+            if controls.models_catalog.is_empty() {
+                AVAILABLE_MODELS.iter().position(|item| *item == model)
+            } else if let Some(pid) = provider.filter(|s| !s.is_empty()) {
+                controls
+                    .models_catalog
+                    .iter()
+                    .position(|m| m.provider == pid && m.id == model)
+                    .or_else(|| controls.models_catalog.iter().position(|m| m.id == model))
+            } else {
+                controls.models_catalog.iter().position(|m| m.id == model)
+            }
+        };
+        if let Some(idx) = target_idx {
+            self.set_model(idx);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_model(&self, index: usize) {
-        let models = self.available_models();
-        let Some(model) = models.get(index).cloned() else {
-            return;
+        let catalog_entry = {
+            let active_sid = self.active_session_id();
+            let ui = self.ui.lock().expect("run ui lock");
+            ui.controls_for_read(active_sid.as_deref())
+                .models_catalog
+                .get(index)
+                .cloned()
+        };
+        let model = if let Some(entry) = &catalog_entry {
+            entry.id.clone()
+        } else {
+            let Some(m) = AVAILABLE_MODELS.get(index).map(|s| (*s).to_owned()) else {
+                return;
+            };
+            m
         };
         let snap = self.controller.snapshot();
         let target_scope = snap.selection.as_ref().and_then(|t| match &t.destination {
@@ -2524,12 +2594,13 @@ impl RunWorkbenchBinding {
             let controls = guard.controls_for_mut(target_sid.as_deref());
             controls.selected_model = model.clone();
             controls.model_generation = controls.model_generation.saturating_add(1);
-            if let Some(entry) = controls
-                .models_catalog
-                .iter()
-                .find(|m| m.id == model)
-                .cloned()
-            {
+            if let Some(entry) = catalog_entry.or_else(|| {
+                controls
+                    .models_catalog
+                    .iter()
+                    .find(|m| m.id == model)
+                    .cloned()
+            }) {
                 controls.selected_provider = Some(entry.provider.clone());
                 if entry.efforts.is_empty() {
                     controls.selected_effort = "Default".to_owned();
