@@ -1,5 +1,7 @@
-//! Stateful UI projection binding over `WorkspaceServiceEndpoint` with `(workspace_id, revision)`
-//! fencing, DFS pre-order tree construction, decoded RGBA8 bitmap caching, and citation resolution.
+//! Stateful UI projection binding over `WorkspaceServiceEndpoint` with
+//! `(connection_id, workspace_id, browse_generation, revision)` fencing, on-demand directory
+//! browsing, search, honest failure classification, isolated child-process file transfers,
+//! and citation resolution.
 
 use crate::UiWakeNotifier;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -7,6 +9,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tekes_agent_contract::{
@@ -14,7 +17,14 @@ use tekes_agent_contract::{
     WorkspaceFileContent, WorkspaceFileListing, WorkspaceMethod, WorkspaceServiceCapabilities,
     WorkspaceServiceEndpoint, WorkspaceTurnChanges,
 };
+pub use tekes_agent_web::{
+    FileTransferError, FileTransferProcessManager, FileTransferReceipt, FileTransferRequest,
+    FileTransferSource, HTTPWorkspaceServiceEndpoint, SubprocessWorkspaceServiceEndpoint,
+    UnavailableWorkspaceServiceEndpoint,
+};
 use tokio::runtime::Handle;
+
+const BOUNDED_PREVIEW_BYTES: u64 = 262_144;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChangesViewMode {
@@ -29,6 +39,164 @@ pub struct WorkspaceTreeItem {
     pub parent_path: Option<String>,
     pub name: String,
     pub is_dir: bool,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceFilesStatus {
+    #[default]
+    Loading,
+    Ready {
+        truncated: bool,
+        is_search: bool,
+        total_entries: usize,
+    },
+    Empty {
+        is_search: bool,
+    },
+    PermissionDenied(String),
+    Disconnected(String),
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceFileTransferState {
+    #[default]
+    Idle,
+    InProgress {
+        transfer_id: String,
+    },
+    Completed(FileTransferReceipt),
+    Cancelled {
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// Host-supplied isolated file transfer builder matching a mounted `WorkspaceServiceEndpoint`.
+pub trait WorkspaceFileTransferProvider: Send + Sync {
+    fn manager(&self) -> Arc<FileTransferProcessManager>;
+
+    fn build_request(
+        &self,
+        workspace_id: &str,
+        path: &str,
+        maximum_bytes: u64,
+    ) -> std::result::Result<FileTransferRequest, FileTransferError>;
+}
+
+pub type LocalSessionFileResolver =
+    Arc<dyn Fn() -> Option<(String, Vec<(String, String)>, String)> + Send + Sync>;
+
+/// Target mode resolved by the desktop host for `ManagedFileTransferProvider`.
+#[derive(Clone)]
+pub enum ManagedTransferTarget {
+    HttpWorkspace {
+        base_url: String,
+        headers: Vec<(String, String)>,
+    },
+    Local {
+        helper_executable: PathBuf,
+        registered_root: PathBuf,
+        session_source: Option<LocalSessionFileResolver>,
+    },
+}
+
+impl std::fmt::Debug for ManagedTransferTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpWorkspace { base_url, .. } => f
+                .debug_struct("HttpWorkspace")
+                .field("base_url", base_url)
+                .finish_non_exhaustive(),
+            Self::Local {
+                helper_executable,
+                registered_root,
+                ..
+            } => f
+                .debug_struct("Local")
+                .field("helper_executable", helper_executable)
+                .field("registered_root", registered_root)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ManagedFileTransferProvider {
+    manager: Arc<FileTransferProcessManager>,
+    cache_root: PathBuf,
+    target: ManagedTransferTarget,
+}
+
+impl ManagedFileTransferProvider {
+    pub fn new(
+        manager: Arc<FileTransferProcessManager>,
+        cache_root: PathBuf,
+        target: ManagedTransferTarget,
+    ) -> Self {
+        Self {
+            manager,
+            cache_root,
+            target,
+        }
+    }
+}
+
+impl WorkspaceFileTransferProvider for ManagedFileTransferProvider {
+    fn manager(&self) -> Arc<FileTransferProcessManager> {
+        Arc::clone(&self.manager)
+    }
+
+    fn build_request(
+        &self,
+        workspace_id: &str,
+        path: &str,
+        maximum_bytes: u64,
+    ) -> std::result::Result<FileTransferRequest, FileTransferError> {
+        let source = match &self.target {
+            ManagedTransferTarget::HttpWorkspace { base_url, headers } => {
+                FileTransferSource::HttpWorkspaceFile {
+                    base_url: base_url.clone(),
+                    headers: headers.clone(),
+                    workspace_id: workspace_id.to_owned(),
+                    path: path.to_owned(),
+                }
+            }
+            ManagedTransferTarget::Local {
+                helper_executable,
+                registered_root,
+                session_source,
+            } => {
+                if let Some(resolver) = session_source
+                    && let Some((base_url, headers, session_id)) = resolver()
+                {
+                    FileTransferSource::HttpSessionFile {
+                        base_url,
+                        headers,
+                        session_id,
+                        path: path.to_owned(),
+                    }
+                } else {
+                    FileTransferSource::LocalWorkspaceSubprocess {
+                        helper_executable: helper_executable.clone(),
+                        registered_root: registered_root.clone(),
+                        workspace_id: workspace_id.to_owned(),
+                        path: path.to_owned(),
+                    }
+                }
+            }
+        };
+        Ok(FileTransferRequest {
+            source,
+            cache_root: self.cache_root.clone(),
+            maximum_bytes,
+            prefer_local: false,
+            timeout_secs: Some(120),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,9 +241,14 @@ pub struct LoadedArtifact {
 }
 
 struct WorkspaceUiState {
+    connection_id: String,
     workspace_id: String,
     revision_seq: u64,
+    browse_generation: u64,
     capabilities: Option<WorkspaceServiceCapabilities>,
+    current_dir: String,
+    show_hidden: bool,
+    files_status: WorkspaceFilesStatus,
     tree_items: Vec<WorkspaceTreeItem>,
     selected_file_path: Option<String>,
     file_search_query: String,
@@ -92,6 +265,8 @@ struct WorkspaceUiState {
     commit_message: String,
     last_commit_status: Option<String>,
     loaded_artifacts: BTreeMap<String, LoadedArtifact>,
+    transfer_provider: Option<Arc<dyn WorkspaceFileTransferProvider>>,
+    transfers: BTreeMap<String, WorkspaceFileTransferState>,
 }
 
 pub struct WorkspaceBinding {
@@ -104,8 +279,43 @@ pub struct WorkspaceBinding {
 impl std::fmt::Debug for WorkspaceBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkspaceBinding")
+            .field("connection_id", &self.connection_id())
             .field("workspace_id", &self.workspace_id())
             .finish_non_exhaustive()
+    }
+}
+
+fn classify_workspace_error(err: &tekes_agent_contract::Error) -> WorkspaceFilesStatus {
+    match err {
+        tekes_agent_contract::Error::Transport(msg) => {
+            WorkspaceFilesStatus::Disconnected(msg.clone())
+        }
+        tekes_agent_contract::Error::Timeout => {
+            WorkspaceFilesStatus::Disconnected("Workspace host timed out".into())
+        }
+        tekes_agent_contract::Error::Remote(val) => {
+            let code = val["code"].as_str().unwrap_or("");
+            let msg = val["message"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| err.to_string());
+            if matches!(
+                code,
+                "permission-denied"
+                    | "forbidden"
+                    | "unauthorized"
+                    | "path-outside-workspace"
+                    | "http-401"
+                    | "http-403"
+            ) {
+                WorkspaceFilesStatus::PermissionDenied(msg)
+            } else if matches!(code, "disconnected" | "offline") || code.starts_with("http-5") {
+                WorkspaceFilesStatus::Disconnected(msg)
+            } else {
+                WorkspaceFilesStatus::Error(msg)
+            }
+        }
+        other => WorkspaceFilesStatus::Error(other.to_string()),
     }
 }
 
@@ -116,14 +326,20 @@ impl WorkspaceBinding {
         handle: Handle,
         wake: Arc<dyn UiWakeNotifier>,
     ) -> Arc<Self> {
+        let conn_id = endpoint.connection_id().to_owned();
         Arc::new(Self {
             endpoint,
             handle,
             wake,
             state: Mutex::new(WorkspaceUiState {
+                connection_id: conn_id,
                 workspace_id: workspace_id.into(),
                 revision_seq: 1,
+                browse_generation: 1,
                 capabilities: None,
+                current_dir: String::new(),
+                show_hidden: false,
+                files_status: WorkspaceFilesStatus::Loading,
                 tree_items: Vec::new(),
                 selected_file_path: None,
                 file_search_query: String::new(),
@@ -140,16 +356,73 @@ impl WorkspaceBinding {
                 commit_message: String::new(),
                 last_commit_status: None,
                 loaded_artifacts: BTreeMap::new(),
+                transfer_provider: None,
+                transfers: BTreeMap::new(),
             }),
         })
+    }
+
+    pub fn connection_id(&self) -> String {
+        self.state.lock().expect("ws lock").connection_id.clone()
     }
 
     pub fn workspace_id(&self) -> String {
         self.state.lock().expect("ws lock").workspace_id.clone()
     }
 
+    pub fn current_dir(&self) -> String {
+        self.state.lock().expect("ws lock").current_dir.clone()
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.state.lock().expect("ws lock").show_hidden
+    }
+
+    pub fn files_status(&self) -> WorkspaceFilesStatus {
+        self.state.lock().expect("ws lock").files_status.clone()
+    }
+
+    pub fn file_search_query(&self) -> String {
+        self.state
+            .lock()
+            .expect("ws lock")
+            .file_search_query
+            .clone()
+    }
+
     pub fn ui_revision(&self) -> u64 {
         self.state.lock().expect("ws lock").revision_seq
+    }
+
+    pub fn set_file_transfer_provider(&self, provider: Arc<dyn WorkspaceFileTransferProvider>) {
+        self.state.lock().expect("ws lock").transfer_provider = Some(provider);
+        self.bump();
+    }
+
+    pub fn supports_file_transfer(&self) -> bool {
+        self.state
+            .lock()
+            .expect("ws lock")
+            .transfer_provider
+            .is_some()
+    }
+
+    pub fn file_transfer_state(&self, path: &str) -> WorkspaceFileTransferState {
+        self.state
+            .lock()
+            .expect("ws lock")
+            .transfers
+            .get(path)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn is_known_dir(&self, path: &str) -> bool {
+        let g = self.state.lock().expect("ws lock");
+        g.tree_items
+            .iter()
+            .chain(g.search_results.iter())
+            .any(|i| i.is_dir && i.path == path)
     }
 
     fn bump(&self) {
@@ -160,17 +433,181 @@ impl WorkspaceBinding {
         self.wake.wake();
     }
 
-    pub fn refresh_all_blocking(&self) -> tekes_agent_contract::Result<()> {
-        let ws_id = self.workspace_id();
+    pub fn set_show_hidden(&self, show: bool) {
+        {
+            let mut g = self.state.lock().expect("ws lock");
+            g.show_hidden = show;
+            g.revision_seq = g.revision_seq.saturating_add(1);
+        }
+        self.wake.wake();
+    }
+
+    pub fn toggle_show_hidden(&self) {
+        let next = !self.show_hidden();
+        self.set_show_hidden(next);
+    }
+
+    pub fn navigate_to_dir(&self, path: &str) -> tekes_agent_contract::Result<()> {
+        let clean = path.trim_matches('/').to_owned();
+        {
+            let mut g = self.state.lock().expect("ws lock");
+            g.file_search_query.clear();
+            g.search_results.clear();
+            g.current_dir = clean;
+            g.files_status = WorkspaceFilesStatus::Loading;
+            g.browse_generation = g.browse_generation.saturating_add(1);
+            g.revision_seq = g.revision_seq.saturating_add(1);
+        }
+        self.wake.wake();
+        self.browse_current_dir_blocking()
+    }
+
+    pub fn go_to_parent_dir(&self) -> tekes_agent_contract::Result<()> {
+        let parent = {
+            let cur = self.current_dir();
+            match cur.rsplit_once('/') {
+                Some((head, _)) => head.to_owned(),
+                None => String::new(),
+            }
+        };
+        self.navigate_to_dir(&parent)
+    }
+
+    pub fn browse_current_dir_blocking(&self) -> tekes_agent_contract::Result<()> {
+        let (conn_id, ws_id, dir_path, browse_gen) = {
+            let mut g = self.state.lock().expect("ws lock");
+            g.browse_generation = g.browse_generation.saturating_add(1);
+            (
+                g.connection_id.clone(),
+                g.workspace_id.clone(),
+                g.current_dir.clone(),
+                g.browse_generation,
+            )
+        };
         let endpoint = Arc::clone(&self.endpoint);
-        let caps_val = self.handle.block_on(endpoint.call(
+        let listing_res = self.handle.block_on(endpoint.call(
+            WorkspaceMethod::FilesList,
+            json!({ "workspaceId": ws_id, "path": dir_path, "limit": 2000 }),
+            &format!("wse-list-{browse_gen}"),
+        ));
+
+        match listing_res {
+            Err(err) => {
+                let status = classify_workspace_error(&err);
+                {
+                    let mut g = self.state.lock().expect("ws lock");
+                    if g.connection_id != conn_id
+                        || g.workspace_id != ws_id
+                        || g.browse_generation != browse_gen
+                    {
+                        return Ok(());
+                    }
+                    g.tree_items.clear();
+                    g.files_status = status;
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                self.wake.wake();
+                Err(err)
+            }
+            Ok(val) => {
+                let listing: WorkspaceFileListing = serde_json::from_value(val)?;
+                let mut items: Vec<WorkspaceTreeItem> = Vec::with_capacity(listing.entries.len());
+                for entry in listing.entries {
+                    if entry.name == ".git" {
+                        continue;
+                    }
+                    let is_dir = entry.kind == "directory";
+                    items.push(WorkspaceTreeItem {
+                        path: entry.path,
+                        parent_path: (!dir_path.is_empty()).then(|| dir_path.clone()),
+                        name: entry.name,
+                        is_dir,
+                        hidden: entry.hidden,
+                    });
+                }
+                items.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+                let total_entries = items.len();
+                let status = if total_entries == 0 {
+                    WorkspaceFilesStatus::Empty { is_search: false }
+                } else {
+                    WorkspaceFilesStatus::Ready {
+                        truncated: listing.truncated,
+                        is_search: false,
+                        total_entries,
+                    }
+                };
+                {
+                    let mut g = self.state.lock().expect("ws lock");
+                    if g.connection_id != conn_id
+                        || g.workspace_id != ws_id
+                        || g.browse_generation != browse_gen
+                    {
+                        return Ok(());
+                    }
+                    g.tree_items = items;
+                    g.files_status = status;
+                    if g.selected_file_path.is_none() {
+                        g.selected_file_path = g
+                            .tree_items
+                            .iter()
+                            .filter(|i| g.show_hidden || !i.hidden)
+                            .find(|i| !i.is_dir)
+                            .or_else(|| g.tree_items.iter().find(|i| g.show_hidden || !i.hidden))
+                            .map(|i| i.path.clone());
+                    }
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                self.wake.wake();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn refresh_all_blocking(&self) -> tekes_agent_contract::Result<()> {
+        let (conn_id, ws_id, search_q) = {
+            let g = self.state.lock().expect("ws lock");
+            (
+                g.connection_id.clone(),
+                g.workspace_id.clone(),
+                g.file_search_query.clone(),
+            )
+        };
+        let endpoint = Arc::clone(&self.endpoint);
+        let caps_res = self.handle.block_on(endpoint.call(
             WorkspaceMethod::Capabilities,
             json!({}),
             "wse-caps",
-        ))?;
-        let caps: WorkspaceServiceCapabilities = serde_json::from_value(caps_val)?;
+        ));
+        let caps: WorkspaceServiceCapabilities = match caps_res {
+            Ok(val) => serde_json::from_value(val)?,
+            Err(err) => {
+                let status = classify_workspace_error(&err);
+                {
+                    let mut g = self.state.lock().expect("ws lock");
+                    if g.connection_id == conn_id && g.workspace_id == ws_id {
+                        g.tree_items.clear();
+                        g.search_results.clear();
+                        g.files_status = status;
+                        g.revision_seq = g.revision_seq.saturating_add(1);
+                    }
+                }
+                self.wake.wake();
+                return Err(err);
+            }
+        };
 
-        let items = Self::collect_tree_preorder(&endpoint, &self.handle, &ws_id)?;
+        {
+            let mut g = self.state.lock().expect("ws lock");
+            if g.connection_id == conn_id && g.workspace_id == ws_id {
+                g.capabilities = Some(caps.clone());
+            }
+        }
+
+        if search_q.trim().is_empty() {
+            self.browse_current_dir_blocking()?;
+        } else {
+            self.set_file_search_query(search_q);
+        }
 
         let mut git_branch = "main".to_owned();
         let mut git_revision = "r1".to_owned();
@@ -201,14 +638,8 @@ impl WorkspaceBinding {
         let first_change = working_files.first().map(|f| f.path.clone());
         {
             let mut g = self.state.lock().expect("ws lock");
-            g.capabilities = Some(caps);
-            g.tree_items = items;
-            if g.selected_file_path.is_none() {
-                g.selected_file_path = g
-                    .tree_items
-                    .iter()
-                    .find(|i| !i.is_dir)
-                    .map(|i| i.path.clone());
+            if g.connection_id != conn_id || g.workspace_id != ws_id {
+                return Ok(());
             }
             g.git_branch = git_branch;
             g.git_revision = git_revision;
@@ -225,74 +656,8 @@ impl WorkspaceBinding {
         Ok(())
     }
 
-    fn collect_tree_preorder(
-        endpoint: &Arc<dyn WorkspaceServiceEndpoint>,
-        handle: &Handle,
-        ws_id: &str,
-    ) -> tekes_agent_contract::Result<Vec<WorkspaceTreeItem>> {
-        fn recurse(
-            endpoint: &Arc<dyn WorkspaceServiceEndpoint>,
-            handle: &Handle,
-            ws_id: &str,
-            dir_path: &str,
-            parent: Option<&str>,
-            out: &mut Vec<WorkspaceTreeItem>,
-            depth: usize,
-        ) -> tekes_agent_contract::Result<()> {
-            if depth > 6 {
-                return Ok(());
-            }
-            let listing_val = handle.block_on(endpoint.call(
-                WorkspaceMethod::FilesList,
-                json!({ "workspaceId": ws_id, "path": dir_path }),
-                "wse-list",
-            ))?;
-            let listing: WorkspaceFileListing = serde_json::from_value(listing_val)?;
-            for entry in listing.entries {
-                if entry.hidden && entry.name == ".git" {
-                    continue;
-                }
-                let is_dir = entry.kind == "directory";
-                out.push(WorkspaceTreeItem {
-                    path: entry.path.clone(),
-                    parent_path: parent.map(str::to_owned),
-                    name: entry.name.clone(),
-                    is_dir,
-                });
-                if is_dir {
-                    recurse(
-                        endpoint,
-                        handle,
-                        ws_id,
-                        &entry.path,
-                        Some(&entry.path),
-                        out,
-                        depth + 1,
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        let mut out = Vec::new();
-        recurse(endpoint, handle, ws_id, "", None, &mut out, 0)?;
-        Ok(out)
-    }
-
     pub fn refresh_async(&self, session_id_for_turn_changes: Option<String>) {
-        let endpoint = Arc::clone(&self.endpoint);
-        let ws_id = self.workspace_id();
-        let wake = Arc::clone(&self.wake);
-        let expected_rev = {
-            let g = self.state.lock().expect("ws lock");
-            g.git_revision.clone()
-        };
-        let _ = (
-            expected_rev,
-            wake,
-            endpoint,
-            ws_id,
-            session_id_for_turn_changes,
-        );
+        let _ = session_id_for_turn_changes;
         let _ = self.refresh_all_blocking();
     }
 
@@ -323,38 +688,104 @@ impl WorkspaceBinding {
     }
 
     pub fn set_file_search_query(&self, query: String) {
-        let ws_id = self.workspace_id();
-        let results = if query.trim().is_empty() {
-            Vec::new()
-        } else {
-            self.handle
-                .block_on(self.endpoint.call(
-                    WorkspaceMethod::FilesSearch,
-                    json!({ "workspaceId": ws_id, "query": query }),
-                    "wse-search",
-                ))
-                .ok()
-                .and_then(|v| serde_json::from_value::<WorkspaceFileListing>(v).ok())
-                .map(|l| {
-                    l.entries
-                        .into_iter()
-                        .map(|e| WorkspaceTreeItem {
-                            path: e.path,
-                            parent_path: None,
-                            name: e.name,
-                            is_dir: e.kind == "directory",
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        {
+        let (conn_id, ws_id, browse_gen) = {
             let mut g = self.state.lock().expect("ws lock");
-            g.file_search_query = query;
-            g.search_results = results;
-            g.revision_seq = g.revision_seq.saturating_add(1);
+            g.browse_generation = g.browse_generation.saturating_add(1);
+            (
+                g.connection_id.clone(),
+                g.workspace_id.clone(),
+                g.browse_generation,
+            )
+        };
+        if query.trim().is_empty() {
+            {
+                let mut g = self.state.lock().expect("ws lock");
+                if g.connection_id != conn_id
+                    || g.workspace_id != ws_id
+                    || g.browse_generation != browse_gen
+                {
+                    return;
+                }
+                g.file_search_query = String::new();
+                g.search_results.clear();
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            let _ = self.browse_current_dir_blocking();
+            return;
         }
-        self.wake.wake();
+
+        let res = self.handle.block_on(self.endpoint.call(
+            WorkspaceMethod::FilesSearch,
+            json!({ "workspaceId": ws_id, "query": query.trim() }),
+            &format!("wse-search-{browse_gen}"),
+        ));
+
+        match res {
+            Err(err) => {
+                let status = classify_workspace_error(&err);
+                {
+                    let mut g = self.state.lock().expect("ws lock");
+                    if g.connection_id != conn_id
+                        || g.workspace_id != ws_id
+                        || g.browse_generation != browse_gen
+                    {
+                        return;
+                    }
+                    g.file_search_query = query;
+                    g.search_results.clear();
+                    g.files_status = status;
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                self.wake.wake();
+            }
+            Ok(val) => {
+                let Ok(listing) = serde_json::from_value::<WorkspaceFileListing>(val) else {
+                    let mut g = self.state.lock().expect("ws lock");
+                    g.file_search_query = query;
+                    g.search_results.clear();
+                    g.files_status = WorkspaceFilesStatus::Error("Invalid search response".into());
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                    drop(g);
+                    self.wake.wake();
+                    return;
+                };
+                let results: Vec<WorkspaceTreeItem> = listing
+                    .entries
+                    .into_iter()
+                    .map(|e| WorkspaceTreeItem {
+                        path: e.path,
+                        parent_path: None,
+                        name: e.name,
+                        is_dir: e.kind == "directory",
+                        hidden: e.hidden,
+                    })
+                    .collect();
+                let total_entries = results.len();
+                let status = if total_entries == 0 {
+                    WorkspaceFilesStatus::Empty { is_search: true }
+                } else {
+                    WorkspaceFilesStatus::Ready {
+                        truncated: listing.truncated,
+                        is_search: true,
+                        total_entries,
+                    }
+                };
+                {
+                    let mut g = self.state.lock().expect("ws lock");
+                    if g.connection_id != conn_id
+                        || g.workspace_id != ws_id
+                        || g.browse_generation != browse_gen
+                    {
+                        return;
+                    }
+                    g.file_search_query = query;
+                    g.search_results = results;
+                    g.files_status = status;
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                self.wake.wake();
+            }
+        }
     }
 
     pub fn select_file(&self, path: Option<String>) {
@@ -372,10 +803,176 @@ impl WorkspaceBinding {
 
     pub fn visible_tree_items(&self) -> Vec<WorkspaceTreeItem> {
         let g = self.state.lock().expect("ws lock");
+        let show_hidden = g.show_hidden;
         if !g.file_search_query.trim().is_empty() {
-            g.search_results.clone()
+            g.search_results
+                .iter()
+                .filter(|i| show_hidden || !i.hidden)
+                .cloned()
+                .collect()
         } else {
-            g.tree_items.clone()
+            g.tree_items
+                .iter()
+                .filter(|i| show_hidden || !i.hidden)
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// Starts a bounded, isolated child-process file acquisition for `path`.
+    pub fn start_file_transfer(self: &Arc<Self>, path: &str, maximum_bytes: u64) -> Option<String> {
+        let (ws_id, provider_opt, prev_receipt) = {
+            let g = self.state.lock().expect("ws lock");
+            let prev = if let Some(WorkspaceFileTransferState::Completed(r)) = g.transfers.get(path)
+            {
+                Some(r.file_path.clone())
+            } else {
+                None
+            };
+            (g.workspace_id.clone(), g.transfer_provider.clone(), prev)
+        };
+        let Some(provider) = provider_opt else {
+            {
+                let mut g = self.state.lock().expect("ws lock");
+                g.transfers.insert(
+                    path.to_owned(),
+                    WorkspaceFileTransferState::Failed {
+                        message: "Full file transfer is unavailable for this workspace.".to_owned(),
+                    },
+                );
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            self.wake.wake();
+            return None;
+        };
+        if let Some(old_path) = prev_receipt {
+            provider.manager().release(&old_path);
+        }
+        let req = match provider.build_request(&ws_id, path, maximum_bytes) {
+            Ok(req) => req,
+            Err(err) => {
+                {
+                    let mut g = self.state.lock().expect("ws lock");
+                    g.transfers.insert(
+                        path.to_owned(),
+                        WorkspaceFileTransferState::Failed {
+                            message: err.to_string(),
+                        },
+                    );
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                self.wake.wake();
+                return None;
+            }
+        };
+
+        let transfer_id = format!("ft-{}", uuid::Uuid::new_v4().simple());
+        {
+            let mut g = self.state.lock().expect("ws lock");
+            g.transfers.insert(
+                path.to_owned(),
+                WorkspaceFileTransferState::InProgress {
+                    transfer_id: transfer_id.clone(),
+                },
+            );
+            g.revision_seq = g.revision_seq.saturating_add(1);
+        }
+        self.wake.wake();
+
+        let weak_self = Arc::downgrade(self);
+        let manager = provider.manager();
+        let path_owned = path.to_owned();
+        let tid = transfer_id.clone();
+        self.handle.spawn(async move {
+            let outcome = manager.acquire_with_id(&tid, req).await;
+            let Some(me) = weak_self.upgrade() else {
+                if let Ok(receipt) = outcome {
+                    manager.release(&receipt.file_path);
+                }
+                return;
+            };
+            {
+                let mut g = me.state.lock().expect("ws lock");
+                let is_current = matches!(
+                    g.transfers.get(&path_owned),
+                    Some(WorkspaceFileTransferState::InProgress { transfer_id: cur }) if cur == &tid
+                );
+                if !is_current {
+                    if let Ok(receipt) = outcome {
+                        manager.release(&receipt.file_path);
+                    }
+                    return;
+                }
+                let next_state = match outcome {
+                    Ok(receipt) => WorkspaceFileTransferState::Completed(receipt),
+                    Err(FileTransferError::Cancelled) => WorkspaceFileTransferState::Cancelled {
+                        message: "Download cancelled".to_owned(),
+                    },
+                    Err(err) => WorkspaceFileTransferState::Failed {
+                        message: err.to_string(),
+                    },
+                };
+                g.transfers.insert(path_owned, next_state);
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            me.wake.wake();
+        });
+
+        Some(transfer_id)
+    }
+
+    pub fn cancel_file_transfer(&self, path: &str) -> bool {
+        let (provider_opt, tid_opt) = {
+            let g = self.state.lock().expect("ws lock");
+            let tid = match g.transfers.get(path) {
+                Some(WorkspaceFileTransferState::InProgress { transfer_id }) => {
+                    Some(transfer_id.clone())
+                }
+                _ => None,
+            };
+            (g.transfer_provider.clone(), tid)
+        };
+        let (Some(provider), Some(tid)) = (provider_opt, tid_opt) else {
+            return false;
+        };
+        let cancelled = provider.manager().cancel(&tid);
+        if cancelled {
+            let mut g = self.state.lock().expect("ws lock");
+            if matches!(
+                g.transfers.get(path),
+                Some(WorkspaceFileTransferState::InProgress { transfer_id }) if transfer_id == &tid
+            ) {
+                g.transfers.insert(
+                    path.to_owned(),
+                    WorkspaceFileTransferState::Cancelled {
+                        message: "Download cancelled".to_owned(),
+                    },
+                );
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            drop(g);
+            self.wake.wake();
+        }
+        cancelled
+    }
+
+    pub fn release_file_transfer(&self, path: &str) -> bool {
+        let (provider_opt, file_path_opt) = {
+            let mut g = self.state.lock().expect("ws lock");
+            let fp = match g.transfers.remove(path) {
+                Some(WorkspaceFileTransferState::Completed(receipt)) => Some(receipt.file_path),
+                _ => None,
+            };
+            if fp.is_some() {
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            (g.transfer_provider.clone(), fp)
+        };
+        self.wake.wake();
+        if let (Some(provider), Some(fp)) = (provider_opt, file_path_opt) {
+            provider.manager().release(&fp)
+        } else {
+            false
         }
     }
 
@@ -426,7 +1023,6 @@ impl WorkspaceBinding {
             || g.selected_change_path.as_deref() != Some(path)
             || (!resp_rev.is_empty() && resp_rev != expected_rev && g.git_revision != resp_rev)
         {
-            // Stale read fenced out.
             return Ok(());
         }
         g.selected_diff_revision = resp_rev.to_owned();
@@ -438,7 +1034,6 @@ impl WorkspaceBinding {
         Ok(())
     }
 
-    /// Directly tests `(workspace_id, revision)` fencing by attempting to apply a diff payload from another revision.
     pub fn apply_diff_if_current(
         &self,
         workspace_id: &str,
@@ -509,7 +1104,7 @@ impl WorkspaceBinding {
             json!({
                 "workspaceId": ws_id,
                 "path": path,
-                "maxBytes": 262_144,
+                "maxBytes": BOUNDED_PREVIEW_BYTES,
             }),
             "wse-read-artifact",
         ));
@@ -712,6 +1307,27 @@ fn decode_artifact(file: &WorkspaceFileContent) -> LoadedArtifact {
                 language: lang,
             },
         };
+    }
+
+    if file.truncated {
+        let valid_end = match std::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(err) => err.valid_up_to(),
+        };
+        if valid_end > 0
+            && let Ok(text) = std::str::from_utf8(&bytes[..valid_end])
+        {
+            return LoadedArtifact {
+                workspace_id: file.workspace_id.clone(),
+                path: file.path.clone(),
+                revision: rev,
+                digest,
+                content: LoadedArtifactContent::Truncated {
+                    preview_text: text.to_owned(),
+                    size: file.size,
+                },
+            };
+        }
     }
 
     LoadedArtifact {

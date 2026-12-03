@@ -4,6 +4,7 @@ mod catalog;
 mod context_details;
 mod family;
 mod feedback;
+pub mod file_transfer;
 mod goals;
 mod harness_workspace;
 mod presets;
@@ -16,7 +17,12 @@ mod stdio;
 pub mod thread_search;
 mod workspace_registry;
 mod workspace_service;
+mod workspace_subprocess;
 use async_trait::async_trait;
+pub use file_transfer::{
+    FileTransferError, FileTransferProcessManager, FileTransferReceipt, FileTransferRequest,
+    FileTransferSource, run_file_transfer_worker_stdio,
+};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 pub use sidebar::*;
@@ -31,6 +37,9 @@ use tekes_agent_session::{ConnectionState, MemoryProjectionStore, SessionRuntime
 use tokio::sync::mpsc;
 pub use workspace_registry::WorkspaceRegistration;
 pub use workspace_service::HTTPWorkspaceServiceEndpoint;
+pub use workspace_subprocess::{
+    SubprocessWorkspaceServiceEndpoint, UnavailableWorkspaceServiceEndpoint,
+};
 
 // Connection history belongs to this observation, never to another endpoint/view.
 fn view_run_presentation(
