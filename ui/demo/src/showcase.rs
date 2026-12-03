@@ -644,10 +644,22 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                             FilesIntent::SelectFile(path) | FilesIntent::OpenFile(path) => {
                                 ws.select_file(Some(path));
                             }
+                            FilesIntent::NavigateDir(path) => {
+                                let _ = ws.navigate_to_dir(&path);
+                            }
+                            FilesIntent::GoToParentDir => {
+                                let _ = ws.go_to_parent_dir();
+                            }
+                            FilesIntent::ToggleHidden => {
+                                ws.toggle_show_hidden();
+                            }
                             FilesIntent::AttachFile(path) => {
                                 if let Some(run) = workbench.run_binding() {
                                     run.attach_file_path(None, path);
                                 }
+                            }
+                            FilesIntent::DownloadFile(path) => {
+                                ws.select_file(Some(path));
                             }
                             FilesIntent::SearchChanged(q) => ws.set_file_search_query(q),
                             FilesIntent::Refresh => {

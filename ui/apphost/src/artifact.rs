@@ -6,20 +6,23 @@ use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
 use std::sync::Arc;
 use tekes_agent_components_ui::{
-    ARTIFACT_SHELL_ID, ArtifactIntent, ArtifactViewKind, ArtifactViewModel, ArtifactViewerSurface,
-    ResponsiveWidthMode,
+    ARTIFACT_SHELL_ID, ArtifactIntent, ArtifactTransferStatus, ArtifactViewKind, ArtifactViewModel,
+    ArtifactViewerSurface, ResponsiveWidthMode,
 };
 use tekes_agent_contract::{
     ArtifactSelectionReference, ArtifactSelectionResolution, Utf16SelectionRange,
 };
 use tekes_agent_ui_bindings::{
-    ComposerQuoteRequest, LoadedArtifact, LoadedArtifactContent, WorkbenchCommand, WorkspaceBinding,
+    ComposerQuoteRequest, LoadedArtifact, LoadedArtifactContent, WorkbenchCommand,
+    WorkspaceBinding, WorkspaceFileTransferState,
 };
 use tekes_ui_app_host::{
     ContainerFactory, ContainerMultiplicity, ContainerRenderContext, LocalContainer,
 };
 use tekes_ui_controls::composition::{Content, ContentActionRecord, ContentHost, ImageLoadOutcome};
 use tekes_ui_scene::Size;
+
+const DEFAULT_MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Host-supplied custom viewer extension (e.g., CAD specs, schematics, waveform inspectors).
 pub trait ArtifactViewerProvider: Send + Sync {
@@ -82,7 +85,7 @@ impl ArtifactViewerAdapter {
         }
         workbench
             .workspace_binding()
-            .and_then(|ws| ws.selected_file())
+            .and_then(|ws| ws.selected_file().filter(|p| !ws.is_known_dir(p)))
     }
 
     fn build_model(
@@ -94,11 +97,13 @@ impl ArtifactViewerAdapter {
         let Some(path) = path else {
             return (
                 ArtifactViewModel {
+                    connection_id: ws.connection_id(),
                     workspace_id: ws.workspace_id(),
                     path: String::new(),
                     revision: String::new(),
                     quote_status_badge: None,
                     kind: ArtifactViewKind::Empty,
+                    transfer: ArtifactTransferStatus::None,
                 },
                 None,
             );
@@ -107,6 +112,34 @@ impl ArtifactViewerAdapter {
         let artifact = ws
             .get_artifact(path)
             .unwrap_or_else(|| ws.load_artifact_blocking(path));
+
+        let transfer = match ws.file_transfer_state(path) {
+            WorkspaceFileTransferState::Idle => {
+                if ws.supports_file_transfer()
+                    && matches!(
+                        artifact.content,
+                        LoadedArtifactContent::Truncated { .. }
+                            | LoadedArtifactContent::Binary { .. }
+                    )
+                {
+                    ArtifactTransferStatus::Available
+                } else {
+                    ArtifactTransferStatus::None
+                }
+            }
+            WorkspaceFileTransferState::InProgress { .. } => ArtifactTransferStatus::InProgress,
+            WorkspaceFileTransferState::Completed(receipt) => ArtifactTransferStatus::Completed {
+                file_path: receipt.file_path.display().to_string(),
+                size: receipt.size,
+                revision: receipt.revision,
+            },
+            WorkspaceFileTransferState::Cancelled { message } => {
+                ArtifactTransferStatus::Cancelled(message)
+            }
+            WorkspaceFileTransferState::Failed { message } => {
+                ArtifactTransferStatus::Failed(message)
+            }
+        };
 
         let quote_badge = workbench.latest_quote().and_then(|q| {
             if q.artifact_id == path {
@@ -127,11 +160,13 @@ impl ArtifactViewerAdapter {
         {
             return (
                 ArtifactViewModel {
+                    connection_id: ws.connection_id(),
                     workspace_id: artifact.workspace_id,
                     path: artifact.path,
                     revision: artifact.revision,
                     quote_status_badge: quote_badge,
                     kind: ArtifactViewKind::CustomHandled { summary_label },
+                    transfer: transfer.clone(),
                 },
                 Some(custom_content),
             );
@@ -155,11 +190,13 @@ impl ArtifactViewerAdapter {
 
         (
             ArtifactViewModel {
+                connection_id: ws.connection_id(),
                 workspace_id: artifact.workspace_id,
                 path: artifact.path,
                 revision: artifact.revision,
                 quote_status_badge: quote_badge,
                 kind,
+                transfer,
             },
             None,
         )
@@ -246,6 +283,15 @@ impl AgentContainerAdapter for ArtifactViewerAdapter {
                 }
                 ArtifactIntent::Reload(path) => {
                     ws.load_artifact_blocking(&path);
+                }
+                ArtifactIntent::DownloadFullFile(path) => {
+                    let _ = ws.start_file_transfer(&path, DEFAULT_MAX_TRANSFER_BYTES);
+                }
+                ArtifactIntent::CancelDownload(path) => {
+                    ws.cancel_file_transfer(&path);
+                }
+                ArtifactIntent::ReleaseTransfer(path) => {
+                    ws.release_file_transfer(&path);
                 }
             }
         }
@@ -384,6 +430,15 @@ impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
                     }
                     ArtifactIntent::Reload(path) => {
                         ws.load_artifact_blocking(&path);
+                    }
+                    ArtifactIntent::DownloadFullFile(path) => {
+                        let _ = ws.start_file_transfer(&path, DEFAULT_MAX_TRANSFER_BYTES);
+                    }
+                    ArtifactIntent::CancelDownload(path) => {
+                        ws.cancel_file_transfer(&path);
+                    }
+                    ArtifactIntent::ReleaseTransfer(path) => {
+                        ws.release_file_transfer(&path);
                     }
                 }
             }

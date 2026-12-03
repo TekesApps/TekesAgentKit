@@ -5820,14 +5820,14 @@ mod tests {
     #[test]
     fn reconcile_sidebar_overrides_is_noop_without_revision_bump_when_idle() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let runtime = rt.block_on(async {
+        let (runtime, lease) = rt.block_on(async {
             let runtime = Arc::new(SessionRuntime::spawn(
                 "idle-test",
                 Arc::new(IdleTestConnector),
             ));
             runtime.wait_ready(Duration::from_secs(2)).await.unwrap();
-            let _lease = runtime.acquire_history("a").await.unwrap();
-            runtime
+            let lease = runtime.acquire_history("a").await.unwrap();
+            (runtime, lease)
         });
         let controller =
             rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
@@ -5844,6 +5844,7 @@ mod tests {
         let rev_before = binding.ui_revision();
         reconcile_sidebar_overrides(&runtime, &binding.ui);
         assert_eq!(binding.ui_revision(), rev_before);
+        drop(lease);
         rt.block_on(runtime.stop()).unwrap();
     }
 

@@ -4,19 +4,35 @@
 
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
-use crate::ui_helpers::{icon_button, label_text, secondary_text};
+use crate::ui_helpers::{card_panel, icon_button, label_text, secondary_text};
 use std::ops::Range;
 use tekes_ui_controls::{
-    ScrollArea,
+    ButtonVariant, ScrollArea,
     composition::{
         Button, Content, ContentActionKind, ContentActionRecord, ContentHost, ImageContent,
         ImageLoadOutcome, ImageLoadRequest, ImageLoadStatus, ImageSemantics, RichContent,
         RichDocument, ScrollContent, SeparatorContent, StackContent, TextContent, TextFieldContent,
         TextViewport,
     },
+    layout::Insets,
 };
 use tekes_ui_scene::Size;
 use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ArtifactTransferStatus {
+    #[default]
+    None,
+    Available,
+    InProgress,
+    Completed {
+        file_path: String,
+        size: u64,
+        revision: String,
+    },
+    Cancelled(String),
+    Failed(String),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArtifactViewKind {
@@ -33,11 +49,13 @@ pub enum ArtifactViewKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArtifactViewModel {
+    pub connection_id: String,
     pub workspace_id: String,
     pub path: String,
     pub revision: String,
     pub quote_status_badge: Option<String>,
     pub kind: ArtifactViewKind,
+    pub transfer: ArtifactTransferStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +69,9 @@ pub enum ArtifactIntent {
     },
     AttachFile(String),
     Reload(String),
+    DownloadFullFile(String),
+    CancelDownload(String),
+    ReleaseTransfer(String),
 }
 
 pub struct ArtifactViewerSurface {
@@ -167,54 +188,85 @@ impl ArtifactViewerSurface {
         }
 
         let sig = match &model.kind {
-            ArtifactViewKind::Empty => format!("empty:{}", model.workspace_id),
-            ArtifactViewKind::Loading => format!("loading:{}:{}", model.workspace_id, model.path),
+            ArtifactViewKind::Empty => {
+                format!("empty:{}:{}", model.connection_id, model.workspace_id)
+            }
+            ArtifactViewKind::Loading => {
+                format!(
+                    "loading:{}:{}:{}:{:?}",
+                    model.connection_id, model.workspace_id, model.path, model.transfer
+                )
+            }
             ArtifactViewKind::CodeText { text, language } => {
                 format!(
-                    "code:{}:{}:{}:{language}:{}:{text}",
+                    "code:{}:{}:{}:{}:{language}:{}:{}:{:?}",
+                    model.connection_id,
                     model.workspace_id,
                     model.path,
                     model.revision,
-                    text.len()
+                    text.len(),
+                    text,
+                    model.transfer
                 )
             }
             ArtifactViewKind::Markdown(md) => {
                 format!(
-                    "md:{}:{}:{}:{}:{md}",
+                    "md:{}:{}:{}:{}:{}:{}:{:?}",
+                    model.connection_id,
                     model.workspace_id,
                     model.path,
                     model.revision,
-                    md.len()
+                    md.len(),
+                    md,
+                    model.transfer
                 )
             }
             ArtifactViewKind::Image { width, height } => {
                 format!(
-                    "img:{}:{}:{}:{width}x{height}",
-                    model.workspace_id, model.path, model.revision
+                    "img:{}:{}:{}:{}:{width}x{height}:{:?}",
+                    model.connection_id,
+                    model.workspace_id,
+                    model.path,
+                    model.revision,
+                    model.transfer
                 )
             }
             ArtifactViewKind::Binary { size } => {
                 format!(
-                    "bin:{}:{}:{}:{size}",
-                    model.workspace_id, model.path, model.revision
+                    "bin:{}:{}:{}:{}:{size}:{:?}",
+                    model.connection_id,
+                    model.workspace_id,
+                    model.path,
+                    model.revision,
+                    model.transfer
                 )
             }
             ArtifactViewKind::Truncated { size, preview_text } => {
                 format!(
-                    "trunc:{}:{}:{}:{size}:{}:{preview_text}",
+                    "trunc:{}:{}:{}:{}:{size}:{}:{}:{:?}",
+                    model.connection_id,
                     model.workspace_id,
                     model.path,
                     model.revision,
-                    preview_text.len()
+                    preview_text.len(),
+                    preview_text,
+                    model.transfer
                 )
             }
             ArtifactViewKind::Error(err) => {
-                format!("err:{}:{}:{err}", model.workspace_id, model.path)
+                format!(
+                    "err:{}:{}:{}:{err}:{:?}",
+                    model.connection_id, model.workspace_id, model.path, model.transfer
+                )
             }
             ArtifactViewKind::CustomHandled { summary_label } => {
                 format!(
-                    "custom:{}:{}:{}:{summary_label}",
-                    model.workspace_id, model.path, model.revision
+                    "custom:{}:{}:{}:{}:{summary_label}:{:?}",
+                    model.connection_id,
+                    model.workspace_id,
+                    model.path,
+                    model.revision,
+                    model.transfer
                 )
             }
         };
@@ -231,7 +283,7 @@ impl ArtifactViewerSurface {
                 );
                 replace_stack_children(host, ARTIFACT_BODY_SLOT_ID, vec![scroll]);
             } else {
-                let body_children = match &model.kind {
+                let mut body_children = match &model.kind {
                     ArtifactViewKind::Empty => vec![Content::new(
                         ARTIFACT_DIAG_TEXT_ID,
                         secondary_text("Select a file from Files or Summary to preview."),
@@ -311,6 +363,10 @@ impl ArtifactViewerSurface {
                         )]
                     }
                 };
+                if !model.path.is_empty() && model.transfer != ArtifactTransferStatus::None {
+                    let bar = build_transfer_bar(&model.transfer);
+                    body_children.insert(0, bar);
+                }
                 replace_stack_children(host, ARTIFACT_BODY_SLOT_ID, body_children);
             }
         }
@@ -427,9 +483,82 @@ impl ArtifactViewerSurface {
                 id if id == ARTIFACT_RELOAD_BTN_ID && !model.path.is_empty() => {
                     out.push(ArtifactIntent::Reload(model.path.clone()));
                 }
+                id if id == ARTIFACT_TRANSFER_PRIMARY_BTN_ID && !model.path.is_empty() => {
+                    if matches!(model.transfer, ArtifactTransferStatus::InProgress) {
+                        out.push(ArtifactIntent::CancelDownload(model.path.clone()));
+                    } else {
+                        out.push(ArtifactIntent::DownloadFullFile(model.path.clone()));
+                    }
+                }
+                id if id == ARTIFACT_TRANSFER_SECONDARY_BTN_ID && !model.path.is_empty() => {
+                    out.push(ArtifactIntent::ReleaseTransfer(model.path.clone()));
+                }
                 _ => {}
             }
         }
         out
     }
+}
+
+fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
+    let mut row_children = Vec::new();
+    match status {
+        ArtifactTransferStatus::None | ArtifactTransferStatus::Available => {
+            row_children.push(Content::new(
+                ARTIFACT_TRANSFER_TEXT_ID,
+                secondary_text(
+                    "Bounded preview shown — download complete file via isolated worker",
+                ),
+            ));
+            let mut btn = Button::new("Download Full File");
+            btn.set_variant(ButtonVariant::Panel);
+            row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, btn));
+        }
+        ArtifactTransferStatus::InProgress => {
+            row_children.push(Content::new(
+                ARTIFACT_TRANSFER_TEXT_ID,
+                secondary_text("Downloading complete file in isolated worker…"),
+            ));
+            let mut btn = Button::new("Cancel Download");
+            btn.set_variant(ButtonVariant::Panel);
+            row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, btn));
+        }
+        ArtifactTransferStatus::Completed {
+            file_path,
+            size,
+            revision,
+        } => {
+            let short_rev: String = revision.chars().take(12).collect();
+            row_children.push(Content::new(
+                ARTIFACT_TRANSFER_TEXT_ID,
+                secondary_text(format!(
+                    "Complete download ready ({size} bytes, sha256:{short_rev}…) -> {file_path}"
+                )),
+            ));
+            let mut release_btn = Button::new("Release Cache");
+            release_btn.set_variant(ButtonVariant::Panel);
+            row_children.push(Content::new(
+                ARTIFACT_TRANSFER_SECONDARY_BTN_ID,
+                release_btn,
+            ));
+        }
+        ArtifactTransferStatus::Cancelled(msg) | ArtifactTransferStatus::Failed(msg) => {
+            row_children.push(Content::new(
+                ARTIFACT_TRANSFER_TEXT_ID,
+                secondary_text(msg.clone()),
+            ));
+            let mut retry_btn = Button::new("Retry Download");
+            retry_btn.set_variant(ButtonVariant::Panel);
+            row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, retry_btn));
+        }
+    }
+    card_panel(
+        ARTIFACT_TRANSFER_BAR_ID,
+        Content::new(
+            ARTIFACT_TRANSFER_ROW_ID,
+            StackContent::horizontal(Spacing::Tight.value(), row_children)
+                .with_flexible_child(ARTIFACT_TRANSFER_TEXT_ID),
+        ),
+        Insets::new(8.0, 10.0, 8.0, 10.0),
+    )
 }

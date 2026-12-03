@@ -831,7 +831,13 @@ impl SharedAgentWorkbench {
         let session_cwd = target_run.session_cwd(&address.session_id);
         self.set_active_session(address.clone());
         if let Some(cwd) = session_cwd {
-            let _ = self.activate_project(&address.endpoint_id, &cwd, false);
+            let is_remote = self
+                .inner
+                .borrow()
+                .known_projects
+                .get(&(address.endpoint_id.clone(), cwd.clone()))
+                .is_some_and(|p| p.is_remote);
+            let _ = self.activate_project(&address.endpoint_id, &cwd, is_remote);
         }
     }
 
@@ -851,7 +857,13 @@ impl SharedAgentWorkbench {
         }
         target_run.select_session(&address.session_id);
         if let Some(cwd) = target_run.session_cwd(&address.session_id) {
-            let _ = self.activate_project(&address.endpoint_id, &cwd, false);
+            let is_remote = self
+                .inner
+                .borrow()
+                .known_projects
+                .get(&(address.endpoint_id.clone(), cwd.clone()))
+                .is_some_and(|p| p.is_remote);
+            let _ = self.activate_project(&address.endpoint_id, &cwd, is_remote);
         }
         self.notify_wakes();
         true
@@ -1222,14 +1234,15 @@ impl SharedAgentWorkbench {
         if ctx.cwd.is_empty() {
             return ctx;
         }
-        let sidebar_opt = {
+        let (ctx, sidebar_opt) = {
             let mut inner = self.inner.borrow_mut();
-            inner
+            let stored = inner
                 .known_projects
                 .entry((ctx.endpoint_id.clone(), ctx.cwd.clone()))
-                .or_insert_with(|| ctx.clone());
+                .or_insert_with(|| ctx.clone())
+                .clone();
             inner.revision = inner.revision.saturating_add(1);
-            inner.sidebar.clone()
+            (stored, inner.sidebar.clone())
         };
         if let Some(sb) = sidebar_opt {
             sb.register_workspace(
@@ -1238,12 +1251,21 @@ impl SharedAgentWorkbench {
                     workspace_id: ctx.workspace_id.clone(),
                     label: ctx.label.clone(),
                     path: Some(ctx.cwd.clone()),
-                    is_remote,
+                    is_remote: ctx.is_remote,
                 },
             );
         }
         self.notify_wakes();
         ctx
+    }
+
+    pub fn invalidate_workspace_cache(&self) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.workspace_cache.clear();
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        self.notify_wakes();
     }
 
     pub fn activate_project(
