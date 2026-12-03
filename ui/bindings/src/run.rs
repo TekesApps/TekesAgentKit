@@ -2,12 +2,16 @@
 //! `SummaryFacts`, and Sidebar session inventory/preferences.
 
 use crate::UiWakeNotifier;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
-use tekes_agent_contract::{ComposerAnnotation, PromptMode, Result, SessionAddress};
+use tekes_agent_contract::{
+    ComposerAnnotation, PromptMode, Result, SessionAddress, SessionPreset,
+    SessionPresetDescription, SessionPresetLayer, SessionPresetResolution,
+};
 use tekes_agent_presentation::{
     ActionablePrompt, ComposerArtifact, ComposerDestination, ComposerDraft, HarnessArchivedHint,
     PreparedSubmission, RunController, RunScope, RunSnapshot, SidebarEndpointSource,
@@ -72,6 +76,91 @@ pub struct HostDirectoryEntry {
     pub is_dir: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct PreviousModelSelection {
+    selected_provider: Option<String>,
+    selected_model: String,
+    selected_effort: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPresetEntry {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub preset: SessionPreset,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionPresetSubmission {
+    Auto,
+    IdentityProfile(String),
+    Structured(SessionPreset),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionPresetChoice {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub preset: SessionPreset,
+}
+
+impl SessionPresetChoice {
+    #[must_use]
+    pub fn identity_profile(&self) -> Option<&'static str> {
+        let has_selections = self.preset.tools.is_some()
+            || self.preset.mcp.is_some()
+            || self.preset.skills.is_some()
+            || self.preset.defaults.is_some();
+        if has_selections {
+            return None;
+        }
+        match self.preset.layers.as_deref() {
+            None | Some([]) => Some("general"),
+            Some([SessionPresetLayer::Kernel { id }]) if id == "coding" => Some("coding"),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_submission(&self) -> SessionPresetSubmission {
+        if let Some(profile) = self.identity_profile() {
+            SessionPresetSubmission::IdentityProfile(profile.to_owned())
+        } else {
+            SessionPresetSubmission::Structured(self.preset.clone())
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionPresetCatalogStatus {
+    Loading,
+    Ready {
+        fetched_epoch: u64,
+        description: SessionPresetDescription,
+        choices: Vec<SessionPresetChoice>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+    Stale {
+        reason: String,
+        choices: Vec<SessionPresetChoice>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedSessionPreset {
+    pub session_id: String,
+    pub title: String,
+}
+
 #[derive(Clone, Debug)]
 struct SessionControlState {
     selected_provider: Option<String>,
@@ -83,6 +172,7 @@ struct SessionControlState {
     approval_options: Vec<ApprovalModeOption>,
     model_generation: u64,
     approval_generation: u64,
+    user_chose_model_controls: bool,
 }
 
 impl Default for SessionControlState {
@@ -97,11 +187,26 @@ impl Default for SessionControlState {
             approval_options: Vec::new(),
             model_generation: 0,
             approval_generation: 0,
+            user_chose_model_controls: false,
         }
     }
 }
 
 impl SessionControlState {
+    fn snapshot_model_selection(&self) -> PreviousModelSelection {
+        PreviousModelSelection {
+            selected_provider: self.selected_provider.clone(),
+            selected_model: self.selected_model.clone(),
+            selected_effort: self.selected_effort.clone(),
+        }
+    }
+
+    fn restore_model_selection(&mut self, prev: PreviousModelSelection) {
+        self.selected_provider = prev.selected_provider;
+        self.selected_model = prev.selected_model;
+        self.selected_effort = prev.selected_effort;
+    }
+
     fn to_preparation(&self) -> RunSubmissionPreparation {
         let efforts = self
             .models_catalog
@@ -285,6 +390,12 @@ struct RunUiState {
     next_error_seq: u64,
     next_cancel_op_id: u64,
     cancel_tracking: BTreeMap<String, SessionCancelTracking>,
+    shows_session_preset_control: bool,
+    host_session_preset_entries: Vec<SessionPresetEntry>,
+    session_preset_catalog: SessionPresetCatalogStatus,
+    draft_selected_preset_id: Option<String>,
+    draft_preset_stale_notice: Option<String>,
+    preset_catalog_generation: u64,
     revision: u64,
 }
 
@@ -613,6 +724,7 @@ impl tekes_agent_presentation::SubmissionPreparation for RunSubmissionPreparatio
 
 struct NewThreadSubmissionPreparation {
     inner: RunSubmissionPreparation,
+    skip_initial_model_select: bool,
     runtime: Arc<SessionRuntime>,
     ui: Arc<Mutex<RunUiState>>,
     cwd: String,
@@ -648,6 +760,26 @@ impl SubmissionPreparation for NewThreadSubmissionPreparation {
             guard.history_lease.replace(lease)
         };
         drop(old_lease);
+        if self.skip_initial_model_select {
+            let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
+            if caps.supports("approvals.select")
+                && let Some(mode) = &self.inner.approval_mode
+                && !mode.is_empty()
+            {
+                let rpc = format!("approvals-select-{}", uuid::Uuid::new_v4());
+                runtime
+                    .call(
+                        "approvals.select",
+                        json!({
+                            "sessionId": scope.session_id,
+                            "mode": mode,
+                        }),
+                        &rpc,
+                    )
+                    .await?;
+            }
+            return Ok(());
+        }
         self.inner.prepare(runtime, ticket, scope).await
     }
 }
@@ -736,6 +868,12 @@ impl RunWorkbenchBinding {
             next_error_seq: 0,
             next_cancel_op_id: 0,
             cancel_tracking: BTreeMap::new(),
+            shows_session_preset_control: false,
+            host_session_preset_entries: Vec::new(),
+            session_preset_catalog: SessionPresetCatalogStatus::Loading,
+            draft_selected_preset_id: None,
+            draft_preset_stale_notice: None,
+            preset_catalog_generation: 0,
             revision: 1,
         }));
         let selection_publish = Arc::new(Mutex::new(()));
@@ -780,6 +918,7 @@ impl RunWorkbenchBinding {
                                 &handle_w,
                             );
                             sync_default_cwd_from_active_summary(&runtime_w, &ui_strong);
+                            reconcile_preset_catalog_epoch(&runtime_w, &ui_strong);
                         } else {
                             break;
                         }
@@ -1494,6 +1633,187 @@ impl RunWorkbenchBinding {
         self.ui.lock().expect("run ui lock").live_kernel_tools = enabled;
     }
 
+    pub fn set_shows_session_preset_control(&self, enabled: bool) {
+        let mut guard = self.ui.lock().expect("run ui lock");
+        if guard.shows_session_preset_control != enabled {
+            guard.shows_session_preset_control = enabled;
+            guard.revision = guard.revision.saturating_add(1);
+            drop(guard);
+            self.wake.wake();
+        }
+    }
+
+    pub fn shows_session_preset_control(&self) -> bool {
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .shows_session_preset_control
+    }
+
+    pub fn set_host_session_preset_entries(&self, entries: Vec<SessionPresetEntry>) {
+        let mut guard = self.ui.lock().expect("run ui lock");
+        if guard.host_session_preset_entries == entries {
+            return;
+        }
+        guard.host_session_preset_entries = entries.clone();
+        match &mut guard.session_preset_catalog {
+            SessionPresetCatalogStatus::Ready {
+                description,
+                choices,
+                ..
+            } => {
+                *choices = build_session_preset_choices(description, &entries);
+            }
+            SessionPresetCatalogStatus::Stale { .. } => {}
+            SessionPresetCatalogStatus::Loading
+            | SessionPresetCatalogStatus::Unavailable { .. }
+            | SessionPresetCatalogStatus::Failed { .. } => {}
+        }
+        guard.revision = guard.revision.saturating_add(1);
+        drop(guard);
+        self.wake.wake();
+    }
+
+    pub fn host_session_preset_entries(&self) -> Vec<SessionPresetEntry> {
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .host_session_preset_entries
+            .clone()
+    }
+
+    pub fn session_preset_catalog_status(&self) -> SessionPresetCatalogStatus {
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .session_preset_catalog
+            .clone()
+    }
+
+    pub fn selected_draft_session_preset_id(&self) -> Option<String> {
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .draft_selected_preset_id
+            .clone()
+    }
+
+    pub fn selected_draft_session_preset_label(&self) -> String {
+        let guard = self.ui.lock().expect("run ui lock");
+        let Some(id) = guard.draft_selected_preset_id.as_deref() else {
+            return "Auto".to_owned();
+        };
+        let choices = match &guard.session_preset_catalog {
+            SessionPresetCatalogStatus::Ready { choices, .. }
+            | SessionPresetCatalogStatus::Stale { choices, .. } => Some(choices.as_slice()),
+            _ => None,
+        };
+        choices
+            .and_then(|list| list.iter().find(|c| c.id == id))
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| id.to_owned())
+    }
+
+    pub fn draft_preset_stale_notice(&self) -> Option<String> {
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .draft_preset_stale_notice
+            .clone()
+    }
+
+    pub fn set_draft_session_preset(&self, preset_id: Option<&str>) {
+        let cleaned = preset_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut guard = self.ui.lock().expect("run ui lock");
+        if let Some(id) = cleaned {
+            let valid = match &guard.session_preset_catalog {
+                SessionPresetCatalogStatus::Ready { choices, .. }
+                | SessionPresetCatalogStatus::Stale { choices, .. } => {
+                    choices.iter().any(|c| c.id == id)
+                }
+                _ => false,
+            };
+            if !valid {
+                return;
+            }
+        }
+        guard.draft_selected_preset_id = cleaned.map(str::to_owned);
+        guard.draft_preset_stale_notice = None;
+        guard.revision = guard.revision.saturating_add(1);
+        drop(guard);
+        self.commit_draft_setting(
+            "sessionPreset",
+            cleaned.map_or(Value::Null, |id| Value::String(id.to_owned())),
+        );
+    }
+
+    pub fn refresh_session_preset_catalog(&self) {
+        let runtime = Arc::clone(&self.runtime);
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            refresh_preset_catalog_async(&runtime, &ui).await;
+            wake.wake();
+        });
+    }
+
+    pub fn refresh_session_preset_catalog_blocking(&self) {
+        let runtime = Arc::clone(&self.runtime);
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        self.handle.block_on(async move {
+            refresh_preset_catalog_async(&runtime, &ui).await;
+        });
+        wake.wake();
+    }
+
+    pub fn locked_session_preset(&self, session_id: Option<&str>) -> Option<LockedSessionPreset> {
+        let sid = session_id
+            .map(str::to_owned)
+            .or_else(|| self.active_session_id())?;
+        let summary = self
+            .runtime
+            .inspect(|store| store.sessions.get(&sid).and_then(|p| p.summary.clone()))?;
+        let guard = self.ui.lock().expect("run ui lock");
+        let title = locked_preset_title_for_summary(
+            &summary,
+            &guard.session_preset_catalog,
+            &guard.host_session_preset_entries,
+        )?;
+        Some(LockedSessionPreset {
+            session_id: sid,
+            title,
+        })
+    }
+
+    pub fn preview_session_preset_blocking(
+        &self,
+        cwd: &str,
+        preset: SessionPreset,
+    ) -> Result<SessionPresetResolution> {
+        let runtime = Arc::clone(&self.runtime);
+        let cwd_owned = cwd.to_owned();
+        self.handle.block_on(async move {
+            let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
+            tekes_agent_contract::require(
+                caps.supports("session.presets.resolve"),
+                "structured preset preview is unavailable for this endpoint",
+            )?;
+            let rpc = format!("preset-resolve-{}", uuid::Uuid::new_v4());
+            let raw = runtime
+                .call(
+                    "session.presets.resolve",
+                    json!({
+                        "execution": { "cwd": cwd_owned },
+                        "preset": preset,
+                    }),
+                    &rpc,
+                )
+                .await?;
+            Ok(serde_json::from_value(raw)?)
+        })
+    }
+
     pub fn available_models(&self) -> Vec<String> {
         let active_sid = self.active_session_id();
         let ui = self.ui.lock().expect("run ui lock");
@@ -1790,7 +2110,7 @@ impl RunWorkbenchBinding {
                 endpoint_id: _,
                 workspace_id,
             } => {
-                let (target_cwd, live_tools, default_controls_snap) = {
+                let (target_cwd, live_tools, default_controls_snap, preset_resolution) = {
                     let guard = self.ui.lock().expect("run ui lock");
                     let cwd = guard
                         .active_draft_target
@@ -1798,7 +2118,25 @@ impl RunWorkbenchBinding {
                         .filter(|t| t.workspace_id == *workspace_id && !t.cwd.trim().is_empty())
                         .map(|t| t.cwd.clone())
                         .unwrap_or_else(|| guard.default_cwd.clone());
-                    (cwd, guard.live_kernel_tools, guard.default_controls.clone())
+                    let resolved_preset = resolve_draft_preset_for_submission(&guard);
+                    (
+                        cwd,
+                        guard.live_kernel_tools,
+                        guard.default_controls.clone(),
+                        resolved_preset,
+                    )
+                };
+                let submission = match preset_resolution {
+                    std::result::Result::Ok(sub) => sub,
+                    std::result::Result::Err(err_msg) => {
+                        let _ = self.controller.cancel_prepared(ticket);
+                        let mut guard = self.ui.lock().expect("run ui lock");
+                        guard.last_error = Some(err_msg);
+                        guard.revision = guard.revision.saturating_add(1);
+                        drop(guard);
+                        self.wake.wake();
+                        return;
+                    }
                 };
                 let execution = if live_tools && !target_cwd.trim().is_empty() {
                     Some(json!({
@@ -1813,35 +2151,81 @@ impl RunWorkbenchBinding {
                 } else {
                     None
                 };
+                let (identity_profile, preset, preset_has_defaults) = match &submission {
+                    SessionPresetSubmission::Auto => (None, None, false),
+                    SessionPresetSubmission::IdentityProfile(profile) => {
+                        (Some(profile.clone()), None, false)
+                    }
+                    SessionPresetSubmission::Structured(p) => {
+                        (None, Some(p.clone()), p.has_defaults())
+                    }
+                };
+                let skip_initial_model_select =
+                    preset_has_defaults && !default_controls_snap.user_chose_model_controls;
                 let create_req = tekes_agent_contract::CreateSessionRequest {
                     cwd: Some(target_cwd.clone()),
                     workspace_id: Some(workspace_id.clone()),
                     session_id: None,
                     agent_preset: None,
+                    identity_profile,
+                    preset,
                     execution,
                 };
                 let new_prep = NewThreadSubmissionPreparation {
                     inner: prep,
+                    skip_initial_model_select,
                     runtime: Arc::clone(&runtime),
                     ui: Arc::clone(&ui),
                     cwd: target_cwd,
                     default_controls: default_controls_snap,
                 };
+                let controller_ref = Arc::clone(&controller);
+                let runtime_ref = Arc::clone(&runtime);
+                let ui_ref = Arc::clone(&ui);
+                let wake_ref = Arc::clone(&wake);
                 self.handle.spawn(async move {
                     match controller
                         .dispatch_with(ticket, Some(create_req), &new_prep)
                         .await
                     {
-                        Ok(_) => {
-                            let mut guard = ui.lock().expect("run ui lock");
-                            guard.last_error = None;
-                            guard.revision = guard.revision.saturating_add(1);
+                        Ok(receipt) => {
+                            let created_sid = receipt
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    receipt
+                                        .get("scope")
+                                        .and_then(|s| s.get("sessionId"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .or_else(|| current_selected_session_id(&controller_ref));
+                            {
+                                let mut guard = ui.lock().expect("run ui lock");
+                                guard.last_error = None;
+                                guard.draft_selected_preset_id = None;
+                                guard.draft_preset_stale_notice = None;
+                                guard.default_controls.user_chose_model_controls = false;
+                                guard.revision = guard.revision.saturating_add(1);
+                            }
+                            if let Some(sid) = created_sid {
+                                refresh_controls_async(
+                                    runtime_ref,
+                                    controller_ref,
+                                    ui_ref,
+                                    Arc::clone(&wake_ref),
+                                    Some(sid),
+                                )
+                                .await;
+                            }
                         }
                         Err(err) => {
-                            eprintln!("AgentKit submit failed: {err:#}");
+                            let msg = err.user_facing_message();
+                            eprintln!("AgentKit submit failed: {msg}");
                             let _ = runtime;
                             let mut guard = ui.lock().expect("run ui lock");
-                            guard.last_error = Some(err.to_string());
+                            guard.last_error = Some(msg);
                             guard.revision = guard.revision.saturating_add(1);
                         }
                     }
@@ -1857,8 +2241,9 @@ impl RunWorkbenchBinding {
                             clear_session_error_if_not_newer(&ui, &target_session, start_error_seq);
                         }
                         Err(err) => {
-                            eprintln!("AgentKit submit failed: {err:#}");
-                            record_session_error(&ui, &target_session, Some(err.to_string()));
+                            let msg = err.user_facing_message();
+                            eprintln!("AgentKit submit failed: {msg}");
+                            record_session_error(&ui, &target_session, Some(msg));
                         }
                     }
                     wake.wake();
@@ -2589,11 +2974,14 @@ impl RunWorkbenchBinding {
         });
         let target_sid = target_scope.as_ref().map(|s| s.session_id.clone());
         let expected_epoch = self.runtime.inspect(|s| s.connection_epoch);
-        let prep = {
+        let (previous, cmd_gen, prep) = {
             let mut guard = self.ui.lock().expect("run ui lock");
             let controls = guard.controls_for_mut(target_sid.as_deref());
+            let previous = controls.snapshot_model_selection();
             controls.selected_model = model.clone();
+            controls.user_chose_model_controls = true;
             controls.model_generation = controls.model_generation.saturating_add(1);
+            let cmd_gen = controls.model_generation;
             if let Some(entry) = catalog_entry.or_else(|| {
                 controls
                     .models_catalog
@@ -2619,7 +3007,7 @@ impl RunWorkbenchBinding {
             }
             let prep = controls.to_preparation();
             guard.revision = guard.revision.saturating_add(1);
-            prep
+            (previous, cmd_gen, prep)
         };
         self.commit_draft_setting_on(
             snap.selection.as_ref(),
@@ -2628,7 +3016,41 @@ impl RunWorkbenchBinding {
             json!(model),
         );
         if let Some(scope) = target_scope {
-            self.sync_selected_model_to_session(scope, expected_epoch, prep);
+            self.sync_selected_model_to_session(scope, expected_epoch, prep, previous, cmd_gen);
+        }
+    }
+
+    pub fn select_model_explicit(&self, provider: &str, model: &str, effort: Option<&str>) {
+        let snap = self.controller.snapshot();
+        let target_scope = snap.selection.as_ref().and_then(|t| match &t.destination {
+            ComposerDestination::Run { scope } => Some(scope.clone()),
+            _ => None,
+        });
+        let target_sid = target_scope.as_ref().map(|s| s.session_id.clone());
+        let expected_epoch = self.runtime.inspect(|s| s.connection_epoch);
+        let (previous, cmd_gen, prep) = {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            let controls = guard.controls_for_mut(target_sid.as_deref());
+            let previous = controls.snapshot_model_selection();
+            controls.selected_provider = Some(provider.to_owned());
+            controls.selected_model = model.to_owned();
+            controls.user_chose_model_controls = true;
+            if let Some(raw) = effort.filter(|s| !s.is_empty()) {
+                controls.selected_effort = effort_label(raw);
+            }
+            controls.model_generation = controls.model_generation.saturating_add(1);
+            let cmd_gen = controls.model_generation;
+            let prep = RunSubmissionPreparation {
+                provider: Some(provider.to_owned()),
+                model: model.to_owned(),
+                effort_id: effort.map(str::to_owned),
+                approval_mode: controls.selected_approval_value.clone(),
+            };
+            guard.revision = guard.revision.saturating_add(1);
+            (previous, cmd_gen, prep)
+        };
+        if let Some(scope) = target_scope {
+            self.sync_selected_model_to_session(scope, expected_epoch, prep, previous, cmd_gen);
         }
     }
 
@@ -2744,11 +3166,14 @@ impl RunWorkbenchBinding {
         });
         let target_sid = target_scope.as_ref().map(|s| s.session_id.clone());
         let expected_epoch = self.runtime.inspect(|s| s.connection_epoch);
-        let (raw_effort, prep) = {
+        let (raw_effort, previous, cmd_gen, prep) = {
             let mut guard = self.ui.lock().expect("run ui lock");
             let controls = guard.controls_for_mut(target_sid.as_deref());
+            let previous = controls.snapshot_model_selection();
             controls.selected_effort = effort.clone();
+            controls.user_chose_model_controls = true;
             controls.model_generation = controls.model_generation.saturating_add(1);
+            let cmd_gen = controls.model_generation;
             let catalog_efforts = controls
                 .models_catalog
                 .iter()
@@ -2758,7 +3183,7 @@ impl RunWorkbenchBinding {
             let raw = effort_id_from_label(&effort, catalog_efforts);
             let prep = controls.to_preparation();
             guard.revision = guard.revision.saturating_add(1);
-            (raw, prep)
+            (raw, previous, cmd_gen, prep)
         };
         if let Some(raw) = raw_effort {
             self.commit_draft_setting_on(
@@ -2769,7 +3194,7 @@ impl RunWorkbenchBinding {
             );
         }
         if let Some(scope) = target_scope {
-            self.sync_selected_model_to_session(scope, expected_epoch, prep);
+            self.sync_selected_model_to_session(scope, expected_epoch, prep, previous, cmd_gen);
         }
     }
 
@@ -2778,6 +3203,8 @@ impl RunWorkbenchBinding {
         scope: RunScope,
         expected_epoch: u64,
         prep: RunSubmissionPreparation,
+        previous: PreviousModelSelection,
+        cmd_gen: u64,
     ) {
         if !self
             .runtime
@@ -2793,7 +3220,10 @@ impl RunWorkbenchBinding {
         }
         let runtime = Arc::clone(&self.runtime);
         let runtime_check = Arc::clone(&self.runtime);
+        let controller = Arc::clone(&self.controller);
+        let ui = Arc::clone(&self.ui);
         let wake = Arc::clone(&self.wake);
+        let start_error_seq = current_session_error_seq(&self.ui, &scope.session_id);
         self.handle.spawn(async move {
             let mut payload = json!({
                 "sessionId": scope.session_id,
@@ -2804,7 +3234,7 @@ impl RunWorkbenchBinding {
                 payload["reasoningEffort"] = json!(effort);
             }
             let rpc = format!("select-model-{}", uuid::Uuid::new_v4());
-            let _ = runtime
+            match runtime
                 .call_at_epoch_with_validation(
                     expected_epoch,
                     "session.selectModel",
@@ -2820,7 +3250,60 @@ impl RunWorkbenchBinding {
                         })
                     },
                 )
-                .await;
+                .await
+            {
+                Ok(val) => {
+                    let current_epoch = runtime.inspect(|s| s.connection_epoch);
+                    if expected_epoch == 0 || current_epoch == expected_epoch {
+                        let mut guard = ui.lock().expect("run ui lock");
+                        let controls = guard.controls_for_mut(Some(&scope.session_id));
+                        if controls.model_generation == cmd_gen {
+                            if let Some(sel) = val.get("selected") {
+                                if let Some(p) = sel.get("provider").and_then(Value::as_str) {
+                                    controls.selected_provider = Some(p.to_owned());
+                                }
+                                if let Some(m) = sel.get("model").and_then(Value::as_str) {
+                                    controls.selected_model = m.to_owned();
+                                }
+                                if let Some(e) = sel.get("reasoningEffort").and_then(Value::as_str)
+                                {
+                                    controls.selected_effort = effort_label(e);
+                                }
+                            }
+                            clear_session_error_if_not_newer_locked(
+                                &mut guard,
+                                &scope.session_id,
+                                start_error_seq,
+                            );
+                            guard.revision = guard.revision.saturating_add(1);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("Model selection failed: {}", err.user_facing_message());
+                    let should_refresh = {
+                        let mut guard = ui.lock().expect("run ui lock");
+                        let controls = guard.controls_for_mut(Some(&scope.session_id));
+                        if controls.model_generation == cmd_gen {
+                            controls.restore_model_selection(previous);
+                            record_session_error_locked(&mut guard, &scope.session_id, Some(msg));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_refresh {
+                        refresh_controls_async(
+                            runtime,
+                            controller,
+                            ui,
+                            Arc::clone(&wake),
+                            Some(scope.session_id),
+                        )
+                        .await;
+                    }
+                }
+            }
             wake.wake();
         });
     }
@@ -4238,9 +4721,310 @@ async fn refresh_controls_async(
         }
     }
 
+    let needs_preset_refresh = {
+        let guard = ui.lock().expect("run ui lock");
+        match &guard.session_preset_catalog {
+            SessionPresetCatalogStatus::Loading
+            | SessionPresetCatalogStatus::Failed { .. }
+            | SessionPresetCatalogStatus::Stale { .. } => true,
+            SessionPresetCatalogStatus::Ready { fetched_epoch, .. } => {
+                *fetched_epoch != start_epoch
+            }
+            SessionPresetCatalogStatus::Unavailable { .. } => session_id.is_none(),
+        }
+    };
+    if needs_preset_refresh || session_id.is_none() {
+        refresh_preset_catalog_async(&runtime, &ui).await;
+        should_wake = true;
+    }
+
     if should_wake || session_id.is_none() {
         wake.wake();
     }
+}
+
+fn build_session_preset_choices(
+    description: &SessionPresetDescription,
+    host_entries: &[SessionPresetEntry],
+) -> Vec<SessionPresetChoice> {
+    let mut choices = vec![SessionPresetChoice {
+        id: "general".to_owned(),
+        title: "General".to_owned(),
+        description: None,
+        preset: SessionPreset::default(),
+    }];
+    for layer in &description.kernel_layers {
+        if layer.kind != "kernel" || choices.iter().any(|c| c.id == layer.id) {
+            continue;
+        }
+        let title = layer
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&layer.id)
+            .to_owned();
+        choices.push(SessionPresetChoice {
+            id: layer.id.clone(),
+            title,
+            description: None,
+            preset: SessionPreset {
+                layers: Some(vec![SessionPresetLayer::Kernel {
+                    id: layer.id.clone(),
+                }]),
+                ..SessionPreset::default()
+            },
+        });
+    }
+    for entry in host_entries {
+        if entry.id.trim().is_empty() {
+            continue;
+        }
+        let id = format!("host:{}", entry.id.trim());
+        if choices.iter().any(|c| c.id == id) {
+            continue;
+        }
+        choices.push(SessionPresetChoice {
+            id,
+            title: entry.title.clone(),
+            description: entry.description.clone(),
+            preset: entry.preset.clone(),
+        });
+    }
+    choices
+}
+
+fn resolve_draft_preset_for_submission(
+    guard: &RunUiState,
+) -> std::result::Result<SessionPresetSubmission, String> {
+    let Some(selected_id) = guard.draft_selected_preset_id.as_deref() else {
+        return Ok(SessionPresetSubmission::Auto);
+    };
+    match &guard.session_preset_catalog {
+        SessionPresetCatalogStatus::Ready { choices, .. } => choices
+            .iter()
+            .find(|c| c.id == selected_id)
+            .map(SessionPresetChoice::to_submission)
+            .ok_or_else(|| {
+                format!(
+                    "Selected session preset `{selected_id}` is no longer available; refresh presets or choose Auto."
+                )
+            }),
+        SessionPresetCatalogStatus::Stale { reason, .. } => Err(reason.clone()),
+        SessionPresetCatalogStatus::Unavailable { reason } => Err(reason.clone()),
+        SessionPresetCatalogStatus::Failed { reason } => Err(reason.clone()),
+        SessionPresetCatalogStatus::Loading => {
+            Err("Session preset catalog is still loading; try again in a moment.".to_owned())
+        }
+    }
+}
+
+fn preset_layer_pair(layer: &SessionPresetLayer) -> (&'static str, &str) {
+    match layer {
+        SessionPresetLayer::Kernel { id } => ("kernel", id.as_str()),
+        SessionPresetLayer::Inline { id, .. } => ("inline", id.as_str()),
+    }
+}
+
+fn locked_preset_title_for_summary(
+    summary: &Value,
+    catalog: &SessionPresetCatalogStatus,
+    host_entries: &[SessionPresetEntry],
+) -> Option<String> {
+    if let Some(preset) = summary.get("preset").filter(|v| !v.is_null()) {
+        let summary_layers: Vec<(&str, &str)> = preset
+            .get("layers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|layer| {
+                        let kind = layer.get("kind").and_then(Value::as_str)?;
+                        let id = layer.get("id").and_then(Value::as_str)?;
+                        Some((kind, id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(entry) = host_entries.iter().find(|entry| {
+            let entry_layers: Vec<(&str, &str)> = entry
+                .preset
+                .layers
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(preset_layer_pair)
+                .collect();
+            !entry_layers.is_empty() && entry_layers == summary_layers
+        }) {
+            return Some(entry.title.clone());
+        }
+
+        if let Some(arr) = preset.get("layers").and_then(Value::as_array) {
+            for layer in arr {
+                if layer.get("kind").and_then(Value::as_str) == Some("inline") {
+                    if let Some(ident) = layer
+                        .get("identity")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(ident.to_owned());
+                    }
+                    if let Some(id) = layer
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(id.to_owned());
+                    }
+                }
+            }
+            for layer in arr {
+                if layer.get("kind").and_then(Value::as_str) == Some("kernel")
+                    && let Some(id) = layer.get("id").and_then(Value::as_str)
+                {
+                    let catalog_title = match catalog {
+                        SessionPresetCatalogStatus::Ready { choices, .. }
+                        | SessionPresetCatalogStatus::Stale { choices, .. } => {
+                            choices.iter().find(|c| c.id == id).map(|c| c.title.clone())
+                        }
+                        _ => None,
+                    };
+                    return Some(catalog_title.unwrap_or_else(|| match id {
+                        "coding" => "Coding".to_owned(),
+                        "general" => "General".to_owned(),
+                        other => other.to_owned(),
+                    }));
+                }
+            }
+        }
+        return Some("General".to_owned());
+    }
+
+    if let Some(profile) = summary
+        .get("identityProfile")
+        .or_else(|| summary.get("identity_profile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(match profile {
+            "coding" => "Coding".to_owned(),
+            "general" => "General".to_owned(),
+            other => other.to_owned(),
+        });
+    }
+    None
+}
+
+fn reconcile_preset_catalog_epoch(runtime: &SessionRuntime, ui: &Mutex<RunUiState>) {
+    let epoch = runtime.inspect(|s| s.connection_epoch);
+    if epoch == 0 {
+        return;
+    }
+    let mut guard = ui.lock().expect("run ui lock");
+    let next = match &guard.session_preset_catalog {
+        SessionPresetCatalogStatus::Ready {
+            fetched_epoch,
+            choices,
+            ..
+        } if *fetched_epoch != epoch => Some(SessionPresetCatalogStatus::Stale {
+            reason: "Session preset catalog expired after reconnect; refresh presets before use."
+                .to_owned(),
+            choices: choices.clone(),
+        }),
+        _ => None,
+    };
+    if let Some(status) = next {
+        guard.session_preset_catalog = status;
+        guard.revision = guard.revision.saturating_add(1);
+    }
+}
+
+async fn refresh_preset_catalog_async(runtime: &SessionRuntime, ui: &Mutex<RunUiState>) {
+    let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
+    if !caps.supports("session.presets.describe") {
+        let mut guard = ui.lock().expect("run ui lock");
+        let prev_selected = guard.draft_selected_preset_id.take();
+        if let Some(prev) = prev_selected {
+            guard.draft_preset_stale_notice = Some(format!(
+                "Session preset `{prev}` was cleared because this endpoint does not support structured presets."
+            ));
+        }
+        guard.session_preset_catalog = SessionPresetCatalogStatus::Unavailable {
+            reason: "Structured session presets are unavailable on this Harness.".to_owned(),
+        };
+        guard.revision = guard.revision.saturating_add(1);
+        return;
+    }
+
+    let (start_epoch, start_gen, host_entries) = {
+        let mut guard = ui.lock().expect("run ui lock");
+        guard.preset_catalog_generation = guard.preset_catalog_generation.saturating_add(1);
+        let catalog_gen = guard.preset_catalog_generation;
+        let epoch = runtime.inspect(|s| s.connection_epoch);
+        (
+            epoch,
+            catalog_gen,
+            guard.host_session_preset_entries.clone(),
+        )
+    };
+
+    let rpc_id = format!("presets-describe-{}", uuid::Uuid::new_v4());
+    let outcome = runtime
+        .call("session.presets.describe", json!({}), &rpc_id)
+        .await;
+
+    let current_epoch = runtime.inspect(|s| s.connection_epoch);
+    let mut guard = ui.lock().expect("run ui lock");
+    if guard.dropped || guard.preset_catalog_generation != start_gen {
+        return;
+    }
+    if start_epoch != 0 && current_epoch != start_epoch {
+        return;
+    }
+
+    match outcome {
+        Ok(raw) => match serde_json::from_value::<SessionPresetDescription>(raw) {
+            Ok(desc) if desc.format == 1 => {
+                let choices = build_session_preset_choices(&desc, &host_entries);
+                let disappeared = guard
+                    .draft_selected_preset_id
+                    .as_deref()
+                    .filter(|id| !choices.iter().any(|c| c.id == *id))
+                    .map(str::to_owned);
+                if let Some(old_id) = disappeared {
+                    guard.draft_selected_preset_id = None;
+                    guard.draft_preset_stale_notice = Some(format!(
+                        "Session preset `{old_id}` is unavailable after refresh; reset to Auto."
+                    ));
+                }
+                guard.session_preset_catalog = SessionPresetCatalogStatus::Ready {
+                    fetched_epoch: current_epoch,
+                    description: desc,
+                    choices,
+                };
+            }
+            Ok(desc) => {
+                guard.session_preset_catalog = SessionPresetCatalogStatus::Failed {
+                    reason: format!("Unsupported session preset format `{}`.", desc.format),
+                };
+            }
+            Err(err) => {
+                guard.session_preset_catalog = SessionPresetCatalogStatus::Failed {
+                    reason: format!("Invalid session preset catalog: {err}"),
+                };
+            }
+        },
+        Err(err) => {
+            guard.session_preset_catalog = SessionPresetCatalogStatus::Failed {
+                reason: err.user_facing_message(),
+            };
+        }
+    }
+    guard.revision = guard.revision.saturating_add(1);
 }
 
 async fn create_session_async(

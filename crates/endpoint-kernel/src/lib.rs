@@ -737,4 +737,38 @@ mod create_payload_tests {
         assert_eq!(payload["execution"]["cwd"], json!("/tmp/project-a"));
         assert_eq!(payload["execution"]["allowed_tools"], json!([]));
     }
+
+    #[test]
+    fn normalize_kernel_create_preserves_identity_profile_or_structured_preset_and_rejects_both() {
+        let mut identity_payload = json!({
+            "cwd": "/tmp/project-a",
+            "identityProfile": "coding"
+        });
+        normalize_kernel_create_payload(&mut identity_payload).unwrap();
+        assert_eq!(identity_payload["identityProfile"], json!("coding"));
+        assert!(identity_payload.get("preset").is_none());
+
+        let mut preset_payload = json!({
+            "cwd": "/tmp/project-a",
+            "preset": {
+                "layers": [{
+                    "kind": "inline",
+                    "id": "reviewer",
+                    "version": "1",
+                    "duty": "Read only"
+                }],
+                "tools": ["read"]
+            }
+        });
+        normalize_kernel_create_payload(&mut preset_payload).unwrap();
+        assert_eq!(preset_payload["preset"]["tools"], json!(["read"]));
+        assert!(preset_payload.get("identityProfile").is_none());
+
+        let mut both_payload = json!({
+            "cwd": "/tmp/project-a",
+            "identityProfile": "coding",
+            "preset": { "tools": ["read"] }
+        });
+        assert!(normalize_kernel_create_payload(&mut both_payload).is_err());
+    }
 }

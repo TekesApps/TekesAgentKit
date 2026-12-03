@@ -18,8 +18,8 @@ pub use artifact::{ArtifactIntent, ArtifactViewKind, ArtifactViewModel, Artifact
 pub use changes::{ChangeRowModel, ChangesIntent, ChangesViewModel, WorkspaceChangesSurface};
 pub use child_run::{ChildRunIntent, ChildRunSurface, ChildRunSurfaceStatus};
 pub use composer::{
-    ComposerIntent, ComposerSurface, DraftProjectBarModel, DraftProjectOption, RunSetupIntent,
-    RunSetupToolbar,
+    ComposerIntent, ComposerSurface, DraftProjectBarModel, DraftProjectOption,
+    DraftSessionPresetBarModel, DraftSessionPresetOption, RunSetupIntent, RunSetupToolbar,
 };
 pub use files::{FileTreeRowModel, FilesIntent, WorkspaceFilesSurface};
 pub use ids::*;

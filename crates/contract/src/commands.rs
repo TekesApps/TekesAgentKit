@@ -14,6 +14,10 @@ pub struct CreateSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<SessionPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<Value>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

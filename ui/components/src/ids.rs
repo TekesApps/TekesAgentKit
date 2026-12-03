@@ -97,6 +97,10 @@ pub const COMPOSER_DRAFT_PROJECT_SLOT_ID: ComponentId = ComponentId(427);
 pub const COMPOSER_DRAFT_PROJECT_ROW_ID: ComponentId = ComponentId(428);
 pub const COMPOSER_DRAFT_PROJECT_LABEL_ID: ComponentId = ComponentId(429);
 pub const COMPOSER_DRAFT_PROJECT_MENU_ID: ComponentId = ComponentId(430);
+pub const COMPOSER_DRAFT_PRESET_LABEL_ID: ComponentId = ComponentId(431);
+pub const COMPOSER_DRAFT_PRESET_MENU_ID: ComponentId = ComponentId(432);
+pub const COMPOSER_DRAFT_PRESET_STATUS_ID: ComponentId = ComponentId(433);
+pub const COMPOSER_DRAFT_PRESET_REFRESH_BTN_ID: ComponentId = ComponentId(434);
 pub const COMPOSER_CHIP_BASE: u64 = 450;
 
 // Sidebar surface: 600..=699 (+ passive rows 10_000+, row decor 50_000+)

@@ -51,6 +51,51 @@ pub enum Error {
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
+impl Error {
+    /// Formats a structured remote error into a concise user-facing message, extracting
+    /// `message`, `code`, and optional preset/model detail fields (`reason`, `layer`, `field`,
+    /// `provider`, `model`) when present.
+    #[must_use]
+    pub fn user_facing_message(&self) -> String {
+        if let Self::Remote(val) = self {
+            let msg = val
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let code = val
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let details = val.get("details").and_then(Value::as_object);
+            let mut detail_parts = Vec::new();
+            if let Some(d) = details {
+                for key in ["reason", "layer", "field", "provider", "model"] {
+                    if let Some(v) = d
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        detail_parts.push(format!("{key}: {v}"));
+                    }
+                }
+            }
+            let base = match (msg, code) {
+                (Some(m), Some(c)) => format!("{m} ({c})"),
+                (Some(m), None) => m.to_owned(),
+                (None, Some(c)) => c.to_owned(),
+                (None, None) => return self.to_string(),
+            };
+            if detail_parts.is_empty() {
+                return base;
+            }
+            return format!("{base} [{}]", detail_parts.join(", "));
+        }
+        self.to_string()
+    }
+}
 pub fn require(condition: bool, message: &str) -> Result<()> {
     if condition {
         Ok(())

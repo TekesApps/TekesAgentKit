@@ -1,0 +1,958 @@
+//! Integration tests for Batch 6 (#26):
+//! 1. Structured session preset catalog (`session.presets.describe`), identityProfile sugar vs structured `preset`,
+//!    and `SessionPresetDefaults` vs `user_chose_model_controls` precedence.
+//! 2. Unavailable, Failed, Stale catalog states, disappeared preset recovery notice, and `preset-invalid` refusal.
+//! 3. Read-only locked session preset resolution for existing sessions & draft/toolbar isolation.
+//! 4. `session.selectModel` success reconciliation, backend rejection rollback, error display, and target isolation.
+//! 5. Legacy 4-item toolbar preserved when `shows_session_preset_control` is disabled.
+
+use async_trait::async_trait;
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tekes_agent_apphost::{
+    AgentRunContainer, RUN_TOOLBAR_SESSION_PRESET_CMD, RUN_TOOLBAR_SETUP_GROUP_ID,
+    SharedAgentWorkbench,
+};
+use tekes_agent_contract::{
+    EndpointCapabilities, EndpointConnector, Error as AgentError, FrameStream, HistoryPage,
+    HistoryRequest, HostDescription, Result as AgentResult, SessionEndpoint, SessionPreset,
+    SessionPresetDefaults, SessionPresetLayer, StreamTarget, unsupported,
+};
+use tekes_agent_presentation::{ComposerDestination, RunController};
+use tekes_agent_session::SessionRuntime;
+use tekes_agent_ui_bindings::{
+    DraftProjectTarget, RunWorkbenchBinding, SessionPresetCatalogStatus, SessionPresetEntry,
+    UiWakeNotifier,
+};
+use tekes_ui_app_host::{LocalToolbarAction, LocalToolbarItem};
+use tekes_ui_controls::composition::{
+    AccessibilityAction, Component, ComponentId, Content, ContentActionPayload,
+    ContentActionSource, ContentHost, ContentRole, MenuContent, MenuEntry,
+};
+use tekes_ui_scene::{Point, Rect, Scene, Size};
+use tekes_ui_text::{
+    coretext::{CoreTextFonts, CoreTextShaper},
+    traits::Shaper,
+};
+use tekes_ui_tokens::{Palette, Theme, proposal};
+
+struct TestTextBackend(CoreTextShaper);
+
+impl TestTextBackend {
+    fn new() -> Self {
+        Self(CoreTextShaper::new(CoreTextFonts::new()))
+    }
+}
+
+impl tekes_ui_controls::TextSurfaceTextRenderer for TestTextBackend {
+    fn push_visible(
+        &mut self,
+        _: &mut Scene,
+        _: &tekes_ui_text::Paragraph,
+        _: Point,
+        _: tekes_ui_tokens::Rgba,
+        _: Rect,
+    ) {
+    }
+}
+
+impl tekes_ui_controls::TextSurfaceHost for TestTextBackend {
+    fn shape_surface(
+        &mut self,
+        text: &str,
+        role: proposal::TextRole,
+        width: Option<f32>,
+    ) -> std::rc::Rc<tekes_ui_text::Paragraph> {
+        std::rc::Rc::new(self.0.shape(
+            text,
+            &tekes_ui_text::TextStyle::system(role.style().size),
+            &tekes_ui_text::ShapeOptions {
+                width: width.map(f64::from),
+                line_spacing: 0.0,
+            },
+        ))
+    }
+}
+
+impl tekes_ui_controls::ButtonTextRenderer for TestTextBackend {
+    fn measure(&mut self, text: &str, role: proposal::TextRole, width: f32) -> Size {
+        let p = tekes_ui_controls::TextSurfaceHost::shape_surface(self, text, role, Some(width));
+        Size::new(p.width as f32, p.height as f32)
+    }
+
+    fn draw(
+        &mut self,
+        _: &mut Scene,
+        _: &str,
+        _: proposal::TextRole,
+        _: Rect,
+        _: tekes_ui_controls::ButtonTextAlign,
+        _: tekes_ui_tokens::Rgba,
+    ) {
+    }
+}
+
+fn menu_selection_payload(value: &str) -> Option<ContentActionPayload> {
+    let mut text = TestTextBackend::new();
+    let mut menu = MenuContent::new("toolbar-test", vec![value.to_owned()]);
+    menu.set_entries(vec![MenuEntry::item(value, value)])
+        .unwrap();
+    let mut h = ContentHost::new(Content::new(ComponentId(1), menu)).unwrap();
+    h.set_action_events(true);
+    let open_resp = h.accessibility_action(ComponentId(1), None, AccessibilityAction::Press);
+    assert!(open_resp.consumed);
+    let rect = Rect::new(0.0, 0.0, 240.0, 240.0);
+    h.render(
+        &mut Scene::new(),
+        &mut text,
+        rect,
+        rect,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let part_id = h
+        .get(ComponentId(1))
+        .unwrap()
+        .component::<MenuContent>()
+        .unwrap()
+        .semantic_parts()
+        .into_iter()
+        .find(|p| p.semantics.role == ContentRole::MenuItem)
+        .expect("rendered MenuItem semantic part")
+        .index;
+    let pick_resp =
+        h.accessibility_action(ComponentId(1), Some(part_id), AccessibilityAction::Press);
+    assert!(pick_resp.activated);
+    h.drain_action_records().into_iter().find_map(|r| r.payload)
+}
+
+#[derive(Default)]
+struct NoopWake;
+impl UiWakeNotifier for NoopWake {
+    fn wake(&self) {}
+}
+
+fn mock_host(cwd: &str) -> HostDescription {
+    serde_json::from_value(json!({
+        "protocolVersion": 4,
+        "product": { "name": "Kernel", "version": "0.9.24" },
+        "capabilities": [
+            "session-journal",
+            "actionable-sync",
+            "session-control-sync",
+            "session-inventory-sync",
+            "models.list",
+            "session.models",
+            "session.selectModel",
+            "session.presets.describe",
+            "session.presets.resolve"
+        ],
+        "cwd": cwd,
+        "home": cwd,
+        "attachedSessions": 0,
+        "canOpenPath": false
+    }))
+    .unwrap()
+}
+
+fn caps_for(methods: &[&str]) -> EndpointCapabilities {
+    let mut caps = EndpointCapabilities::default();
+    for m in methods {
+        caps.methods.insert((*m).to_owned());
+    }
+    caps
+}
+
+#[derive(Default)]
+struct MockState {
+    describe_layers: Vec<Value>,
+    describe_error: Option<Value>,
+    create_calls: Vec<Value>,
+    create_error: Option<Value>,
+    select_model_calls: Vec<Value>,
+    select_model_error: Option<Value>,
+    select_model_delay: Option<Duration>,
+    prompt_calls: Vec<Value>,
+    session_models_map: BTreeMap<String, (String, String, Option<String>)>,
+    inventory_items: Vec<Value>,
+    next_session_num: u64,
+}
+
+struct PresetMockConnector {
+    endpoint_id: String,
+    cwd: String,
+    caps: EndpointCapabilities,
+    state: Arc<Mutex<MockState>>,
+}
+
+#[async_trait]
+impl EndpointConnector for PresetMockConnector {
+    async fn connect(&self) -> AgentResult<Arc<dyn SessionEndpoint>> {
+        Ok(Arc::new(PresetMockEndpoint {
+            endpoint_id: self.endpoint_id.clone(),
+            host: mock_host(&self.cwd),
+            caps: self.caps.clone(),
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+struct PresetMockEndpoint {
+    endpoint_id: String,
+    host: HostDescription,
+    caps: EndpointCapabilities,
+    state: Arc<Mutex<MockState>>,
+}
+
+#[async_trait]
+impl SessionEndpoint for PresetMockEndpoint {
+    fn identity(&self) -> &str {
+        &self.endpoint_id
+    }
+
+    fn host(&self) -> &HostDescription {
+        &self.host
+    }
+
+    fn capabilities(&self) -> EndpointCapabilities {
+        self.caps.clone()
+    }
+
+    async fn follow(&self, target: StreamTarget) -> AgentResult<FrameStream> {
+        match target {
+            StreamTarget::SessionInventory => {
+                let items = self.state.lock().unwrap().inventory_items.clone();
+                Ok(Box::pin(
+                    stream::once(async move {
+                        Ok(json!({
+                            "type": "baseline",
+                            "generation": "g1",
+                            "snapshot": { "items": items }
+                        }))
+                    })
+                    .chain(stream::pending()),
+                ))
+            }
+            StreamTarget::SessionControl => Ok(Box::pin(
+                stream::once(async {
+                    Ok(json!({
+                        "type": "baseline",
+                        "generation": "g1",
+                        "snapshot": { "queues": [], "jobs": [], "projections": [] }
+                    }))
+                })
+                .chain(stream::pending()),
+            )),
+            StreamTarget::Actionables => Ok(Box::pin(
+                stream::once(async { Ok(json!({ "type": "reset", "generation": "g1" })) })
+                    .chain(stream::pending()),
+            )),
+            StreamTarget::SessionJournal { address, .. } => {
+                let frame = json!({
+                    "type": "snapshot",
+                    "snapshot": {
+                        "sessionId": address.session_id,
+                        "generation": "g1",
+                        "historyRevision": "rev-1",
+                        "throughSequence": -1,
+                        "windowLimit": 200,
+                        "entries": [],
+                        "hasMoreBefore": false
+                    }
+                });
+                Ok(Box::pin(
+                    stream::once(async move { Ok(frame) }).chain(stream::pending()),
+                ))
+            }
+            _ => Err(unsupported("unsupported stream")),
+        }
+    }
+
+    async fn history_page(&self, request: HistoryRequest) -> AgentResult<HistoryPage> {
+        Ok(HistoryPage {
+            session_id: request.session_id,
+            through_sequence: 0,
+            entries: Vec::new(),
+            has_more_before: false,
+        })
+    }
+
+    async fn respond(&self, _: &str, _: i64, _: Value) -> AgentResult<()> {
+        Ok(())
+    }
+
+    async fn call(&self, method: &str, payload: Value, _rpc_id: &str) -> AgentResult<Value> {
+        match method {
+            "session.presets.describe" => {
+                let st = self.state.lock().unwrap();
+                if let Some(err) = &st.describe_error {
+                    return Err(AgentError::Remote(err.clone()));
+                }
+                Ok(json!({
+                    "format": 1,
+                    "renderVersion": 1,
+                    "bases": [
+                        { "id": "general", "identity": "General identity", "rules": "General rules" },
+                        { "id": "blank" }
+                    ],
+                    "kernelLayers": st.describe_layers,
+                    "limits": {
+                        "maxLayers": 8,
+                        "maxIdBytes": 64,
+                        "maxVersionBytes": 32,
+                        "maxIdentityBytes": 4096,
+                        "maxDutyBytes": 4096,
+                        "maxTextBytes": 16384,
+                        "maxTools": 32,
+                        "maxMcpServers": 16,
+                        "maxMcpToolsPerServer": 64,
+                        "maxSkills": 32
+                    },
+                    "invalidReasons": ["unknown-tool", "unknown-model"],
+                    "selectableTools": ["read", "write"]
+                }))
+            }
+            "session.create" => {
+                let mut st = self.state.lock().unwrap();
+                st.create_calls.push(payload.clone());
+                if let Some(err) = &st.create_error {
+                    return Err(AgentError::Remote(err.clone()));
+                }
+                st.next_session_num += 1;
+                let sid = format!("created-{}", st.next_session_num);
+                if let Some(defaults) = payload
+                    .get("preset")
+                    .and_then(|p| p.get("defaults"))
+                    .or_else(|| {
+                        payload
+                            .get("preset")
+                            .and_then(|p| p.get("layers"))
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.last())
+                            .and_then(|l| l.get("defaults"))
+                    })
+                {
+                    let p = defaults["provider"].as_str().unwrap_or("p1").to_owned();
+                    let m = defaults["model"]
+                        .as_str()
+                        .unwrap_or("gpt-5-mini")
+                        .to_owned();
+                    let e = defaults
+                        .get("reasoningEffort")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    st.session_models_map.insert(sid.clone(), (p, m, e));
+                }
+                Ok(json!({ "sessionId": sid }))
+            }
+            "session.prompt" => {
+                self.state.lock().unwrap().prompt_calls.push(payload);
+                Ok(json!({ "accepted": true }))
+            }
+            "session.models" | "models.list" => {
+                let st = self.state.lock().unwrap();
+                let sid = payload.get("sessionId").and_then(Value::as_str);
+                let (cur_p, cur_m, cur_e) = sid
+                    .and_then(|s| st.session_models_map.get(s).cloned())
+                    .unwrap_or_else(|| {
+                        (
+                            "p1".to_owned(),
+                            "gpt-5".to_owned(),
+                            Some("medium".to_owned()),
+                        )
+                    });
+                let mut current = json!({ "provider": cur_p, "model": cur_m });
+                if let Some(eff) = cur_e {
+                    current["reasoningEffort"] = json!(eff);
+                }
+                Ok(json!({
+                    "current": current,
+                    "groups": [{
+                        "id": "p1",
+                        "name": "Primary",
+                        "models": [
+                            {
+                                "id": "gpt-5",
+                                "name": "gpt-5",
+                                "enabled": true,
+                                "reasoning": {
+                                    "efforts": [{ "id": "low" }, { "id": "medium" }, { "id": "high" }],
+                                    "defaultEffort": "medium"
+                                }
+                            },
+                            {
+                                "id": "gpt-5-mini",
+                                "name": "gpt-5-mini",
+                                "enabled": true,
+                                "reasoning": {
+                                    "efforts": [{ "id": "low" }, { "id": "high" }],
+                                    "defaultEffort": "low"
+                                }
+                            }
+                        ]
+                    }]
+                }))
+            }
+            "session.selectModel" => {
+                let (delay, err) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.select_model_calls.push(payload.clone());
+                    (st.select_model_delay, st.select_model_error.clone())
+                };
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
+                if let Some(err) = err {
+                    return Err(AgentError::Remote(err));
+                }
+                let sid = payload["sessionId"].as_str().unwrap_or("").to_owned();
+                let p = payload["provider"].as_str().unwrap_or("p1").to_owned();
+                let m = payload["model"].as_str().unwrap_or("gpt-5").to_owned();
+                let e = payload
+                    .get("reasoningEffort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.state
+                    .lock()
+                    .unwrap()
+                    .session_models_map
+                    .insert(sid, (p.clone(), m.clone(), e.clone()));
+                let mut selected = json!({ "provider": p, "model": m });
+                if let Some(eff) = e {
+                    selected["reasoningEffort"] = json!(eff);
+                }
+                Ok(json!({ "selected": selected }))
+            }
+            _ => Ok(json!({ "ok": true })),
+        }
+    }
+
+    async fn close(&self) {}
+}
+
+fn reviewer_host_entry() -> SessionPresetEntry {
+    SessionPresetEntry {
+        id: "reviewer".to_owned(),
+        title: "Read-Only Reviewer".to_owned(),
+        description: Some("Review safely".to_owned()),
+        preset: SessionPreset {
+            layers: Some(vec![SessionPresetLayer::Inline {
+                id: "reviewer".to_owned(),
+                version: "1".to_owned(),
+                identity: Some("Reviewer".to_owned()),
+                duty: Some("Read only review".to_owned()),
+                tools: None,
+                mcp: None,
+                skills: None,
+                defaults: None,
+            }]),
+            tools: Some(vec!["read".to_owned()]),
+            mcp: None,
+            skills: None,
+            defaults: Some(SessionPresetDefaults {
+                provider: "p1".to_owned(),
+                model: "gpt-5-mini".to_owned(),
+                reasoning_effort: Some("low".to_owned()),
+            }),
+        },
+    }
+}
+
+fn setup_binding(
+    rt: &tokio::runtime::Runtime,
+    caps: EndpointCapabilities,
+    state: Arc<Mutex<MockState>>,
+) -> (SharedAgentWorkbench, Arc<RunWorkbenchBinding>) {
+    let handle = rt.handle().clone();
+    let wake: Arc<dyn UiWakeNotifier> = Arc::new(NoopWake);
+    let wb = SharedAgentWorkbench::new();
+    let conn: Arc<dyn EndpointConnector> = Arc::new(PresetMockConnector {
+        endpoint_id: "kernel-local".to_owned(),
+        cwd: "/tmp/proj-26".to_owned(),
+        caps,
+        state,
+    });
+    let session_rt = {
+        let _g = handle.enter();
+        Arc::new(SessionRuntime::spawn("kernel-local", conn))
+    };
+    rt.block_on(session_rt.wait_ready(Duration::from_secs(3)))
+        .unwrap();
+    let ctrl = {
+        let _g = handle.enter();
+        Arc::new(RunController::new(Arc::clone(&session_rt)).unwrap())
+    };
+    let run = {
+        let _g = handle.enter();
+        RunWorkbenchBinding::new("kernel-local", session_rt, ctrl, handle, wake)
+    };
+    wb.attach_run_binding(Arc::clone(&run));
+    (wb, run)
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    pred()
+}
+
+#[test]
+fn preset_catalog_sugar_vs_structured_and_defaults_precedence() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        describe_layers: vec![json!({
+            "kind": "kernel",
+            "id": "coding",
+            "version": "1",
+            "title": "Coding",
+            "identity": "Coding identity",
+            "duty": "Coding rules"
+        })],
+        ..Default::default()
+    }));
+    let caps = caps_for(&[
+        "session.create",
+        "session.prompt",
+        "session.models",
+        "models.list",
+        "session.selectModel",
+        "session.presets.describe",
+        "session.presets.resolve",
+    ]);
+    let (wb, run) = setup_binding(&rt, caps, Arc::clone(&state));
+    wb.set_shows_session_preset_control(true);
+    wb.set_host_session_preset_entries(vec![reviewer_host_entry()]);
+    run.refresh_controls_blocking();
+
+    match run.session_preset_catalog_status() {
+        SessionPresetCatalogStatus::Ready { choices, .. } => {
+            let ids: Vec<&str> = choices.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(ids, vec!["general", "coding", "host:reviewer"]);
+        }
+        other => panic!("expected Ready catalog, got {other:?}"),
+    }
+
+    // 1) Selecting Coding submits identityProfile="coding" sugar without structured preset.
+    run.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: "kernel-local".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+        cwd: "/tmp/proj-26".to_owned(),
+        label: "proj-26".to_owned(),
+        is_remote: false,
+    });
+    run.set_draft_session_preset(Some("coding"));
+    let dest = ComposerDestination::NewThread {
+        endpoint_id: "kernel-local".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+    };
+    run.set_draft_text(&dest, "Use coding sugar".to_owned());
+    run.submit_destination(&dest);
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        !state.lock().unwrap().prompt_calls.is_empty()
+    }));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.create_calls[0]["identityProfile"], json!("coding"));
+        assert!(st.create_calls[0].get("preset").is_none());
+    }
+
+    // 2) Selecting structured preset with `defaults` skips `session.selectModel` override
+    // when the user did NOT explicitly pick a model/effort on the draft, and syncs to defaults.
+    let select_count_before = state.lock().unwrap().select_model_calls.len();
+    run.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: "kernel-local".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+        cwd: "/tmp/proj-26".to_owned(),
+        label: "proj-26".to_owned(),
+        is_remote: false,
+    });
+    run.set_draft_session_preset(Some("host:reviewer"));
+    run.set_draft_text(&dest, "Use structured defaults".to_owned());
+    run.submit_destination(&dest);
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.lock().unwrap().prompt_calls.len() >= 2
+    }));
+    assert!(wait_until(Duration::from_secs(3), || {
+        run.selected_model() == "gpt-5-mini" && run.selected_effort() == "Low"
+    }));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.create_calls.len(), 2);
+        assert!(st.create_calls[1].get("identityProfile").is_none());
+        assert_eq!(st.create_calls[1]["preset"]["tools"], json!(["read"]));
+        assert_eq!(
+            st.create_calls[1]["preset"]["defaults"]["model"],
+            json!("gpt-5-mini")
+        );
+        // No session.selectModel call overwrote the preset's defaults.
+        assert_eq!(st.select_model_calls.len(), select_count_before);
+    }
+
+    // 3) If user explicitly selects model/effort on the draft before sending structured preset
+    // with defaults, the explicit choice DOES apply after create.
+    run.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: "kernel-local".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+        cwd: "/tmp/proj-26".to_owned(),
+        label: "proj-26".to_owned(),
+        is_remote: false,
+    });
+    run.set_draft_session_preset(Some("host:reviewer"));
+    run.set_model(0); // explicit user choice: gpt-5
+    run.set_draft_text(&dest, "Explicit model overrides defaults".to_owned());
+    run.submit_destination(&dest);
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.lock().unwrap().prompt_calls.len() >= 3
+            && state.lock().unwrap().select_model_calls.len() > select_count_before
+    }));
+}
+
+#[test]
+fn preset_catalog_unavailable_failed_stale_and_invalid_refusal() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // Unavailable when endpoint lacks session.presets.describe.
+    let state_unavail = Arc::new(Mutex::new(MockState::default()));
+    let (wb_u, run_u) = setup_binding(
+        &rt,
+        caps_for(&["session.create", "session.prompt", "models.list"]),
+        Arc::clone(&state_unavail),
+    );
+    wb_u.set_shows_session_preset_control(true);
+    run_u.refresh_controls_blocking();
+    assert!(matches!(
+        run_u.session_preset_catalog_status(),
+        SessionPresetCatalogStatus::Unavailable { .. }
+    ));
+
+    // Failed, Disappeared/Stale recovery, and Kernel `preset-invalid` refusal.
+    let state = Arc::new(Mutex::new(MockState {
+        describe_layers: vec![json!({
+            "kind": "kernel",
+            "id": "coding",
+            "version": "1",
+            "title": "Coding"
+        })],
+        describe_error: Some(json!({ "code": "internal", "message": "describe exploded" })),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&[
+            "session.create",
+            "session.prompt",
+            "session.models",
+            "session.presets.describe",
+        ]),
+        Arc::clone(&state),
+    );
+    wb.set_shows_session_preset_control(true);
+    run.refresh_controls_blocking();
+    match run.session_preset_catalog_status() {
+        SessionPresetCatalogStatus::Failed { reason } => {
+            assert!(reason.contains("describe exploded"), "got {reason}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+
+    // Recover catalog -> select Coding -> remove Coding & refresh -> notice + reset to Auto.
+    state.lock().unwrap().describe_error = None;
+    run.refresh_session_preset_catalog_blocking();
+    run.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: "kernel-local".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+        cwd: "/tmp/proj-26".to_owned(),
+        label: "proj-26".to_owned(),
+        is_remote: false,
+    });
+    run.set_draft_session_preset(Some("coding"));
+    assert_eq!(
+        run.selected_draft_session_preset_id().as_deref(),
+        Some("coding")
+    );
+
+    state.lock().unwrap().describe_layers.clear();
+    run.refresh_session_preset_catalog_blocking();
+    assert_eq!(run.selected_draft_session_preset_id(), None);
+    assert!(
+        run.draft_preset_stale_notice()
+            .as_deref()
+            .is_some_and(|n| n.contains("coding")),
+        "expected stale notice, got {:?}",
+        run.draft_preset_stale_notice()
+    );
+
+    // Kernel `preset-invalid` refusal preserves draft text & surfaces structured error.
+    wb.set_host_session_preset_entries(vec![reviewer_host_entry()]);
+    run.refresh_session_preset_catalog_blocking();
+    run.set_draft_session_preset(Some("host:reviewer"));
+    state.lock().unwrap().create_error = Some(json!({
+        "code": "preset-invalid",
+        "message": "Session preset is invalid",
+        "details": { "reason": "unknown-tool", "layer": "inline:reviewer", "field": "tools[0]" }
+    }));
+    let dest = ComposerDestination::NewThread {
+        endpoint_id: "kernel-local".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+    };
+    run.set_draft_text(&dest, "Keep my unsent prompt".to_owned());
+    run.submit_destination(&dest);
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        run.error_for_session(None).is_some()
+    }));
+    let err = run.error_for_session(None).unwrap();
+    assert!(err.contains("Session preset is invalid"), "got {err}");
+    assert!(err.contains("unknown-tool"), "got {err}");
+    assert_eq!(run.run_snapshot().draft.text, "Keep my unsent prompt");
+}
+
+#[test]
+fn existing_session_displays_locked_preset_and_ignores_toolbar_edits() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        describe_layers: vec![json!({
+            "kind": "kernel",
+            "id": "coding",
+            "version": "1",
+            "title": "Coding"
+        })],
+        inventory_items: vec![
+            json!({
+                "sessionId": "s-coding",
+                "title": "Coding Session",
+                "cwd": "/tmp/proj-26",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_000_i64,
+                "identityProfile": "coding"
+            }),
+            json!({
+                "sessionId": "s-reviewer",
+                "title": "Reviewer Session",
+                "cwd": "/tmp/proj-26",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_001_i64,
+                "preset": {
+                    "base": "general",
+                    "layers": [{ "kind": "inline", "id": "reviewer", "version": "1", "identity": "Reviewer" }]
+                }
+            }),
+            json!({
+                "sessionId": "s-inline",
+                "title": "Inline Session",
+                "cwd": "/tmp/proj-26",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_002_i64,
+                "preset": {
+                    "base": "general",
+                    "layers": [{ "kind": "inline", "id": "sec", "version": "1", "identity": "Security Auditor" }]
+                }
+            }),
+        ],
+        ..Default::default()
+    }));
+    let caps = caps_for(&[
+        "session.create",
+        "session.prompt",
+        "session.models",
+        "session.selectModel",
+        "session.presets.describe",
+    ]);
+    let (wb, run) = setup_binding(&rt, caps, Arc::clone(&state));
+    wb.set_shows_session_preset_control(true);
+    wb.set_host_session_preset_entries(vec![reviewer_host_entry()]);
+    run.refresh_controls_blocking();
+
+    let extract_preset_item = |wb: &SharedAgentWorkbench| {
+        let items = AgentRunContainer::build_toolbar_items(wb);
+        match &items[0] {
+            LocalToolbarItem::Group(group) => {
+                assert_eq!(group.id, RUN_TOOLBAR_SETUP_GROUP_ID);
+                assert_eq!(group.items.len(), 5);
+                match &group.items[4] {
+                    LocalToolbarItem::Menu(m) => {
+                        assert_eq!(m.id, RUN_TOOLBAR_SESSION_PRESET_CMD);
+                        m.clone()
+                    }
+                    other => panic!("expected preset menu, got {other:?}"),
+                }
+            }
+            other => panic!("expected group, got {other:?}"),
+        }
+    };
+
+    run.open_initial_session("s-coding").unwrap();
+    let m1 = extract_preset_item(&wb);
+    assert_eq!(m1.title, "Coding");
+    assert!(
+        m1.entries
+            .iter()
+            .all(|e| matches!(e, MenuEntry::Item { disabled: true, .. }))
+    );
+
+    // Toolbar edits on an existing session must not alter draft selection.
+    assert!(AgentRunContainer::handle_toolbar_action(
+        &wb,
+        &LocalToolbarAction {
+            id: RUN_TOOLBAR_SESSION_PRESET_CMD,
+            source: ContentActionSource::Pointer,
+            payload: menu_selection_payload("preset:id:host:reviewer"),
+        }
+    ));
+    assert_eq!(run.selected_draft_session_preset_id(), None);
+
+    run.open_initial_session("s-reviewer").unwrap();
+    assert_eq!(extract_preset_item(&wb).title, "Read-Only Reviewer");
+
+    run.open_initial_session("s-inline").unwrap();
+    assert_eq!(extract_preset_item(&wb).title, "Security Auditor");
+
+    // Returning to a new-thread draft must not inherit the locked session preset.
+    run.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: "kernel-local".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+        cwd: "/tmp/proj-26".to_owned(),
+        label: "proj-26".to_owned(),
+        is_remote: false,
+    });
+    let draft_menu = extract_preset_item(&wb);
+    assert_eq!(draft_menu.title, "Auto");
+    assert!(draft_menu.entries.iter().any(|e| matches!(
+        e,
+        MenuEntry::Item {
+            disabled: false,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn select_model_reconciles_success_rolls_back_rejection_and_isolates_sessions() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        inventory_items: vec![
+            json!({
+                "sessionId": "s1",
+                "title": "Session 1",
+                "cwd": "/tmp/proj-26",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_000_i64
+            }),
+            json!({
+                "sessionId": "s2",
+                "title": "Session 2",
+                "cwd": "/tmp/proj-26",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_001_i64
+            }),
+        ],
+        ..Default::default()
+    }));
+    let caps = caps_for(&[
+        "session.create",
+        "session.prompt",
+        "session.models",
+        "models.list",
+        "session.selectModel",
+    ]);
+    let (_wb, run) = setup_binding(&rt, caps, Arc::clone(&state));
+    run.open_initial_session("s1").unwrap();
+    run.refresh_controls_blocking();
+    assert_eq!(run.selected_model(), "gpt-5");
+    assert_eq!(run.selected_effort(), "Medium");
+
+    // 1) Explicit failure rolls back s1 and records session-scoped error.
+    state.lock().unwrap().select_model_error = Some(json!({
+        "code": "model-unavailable",
+        "message": "Model is unavailable",
+        "details": { "provider": "p1", "model": "bad-model" }
+    }));
+    run.select_model_explicit("p1", "bad-model", Some("high"));
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        run.error_for_session(Some("s1")).is_some()
+            && run.selected_model() == "gpt-5"
+            && run.selected_effort() == "Medium"
+    }));
+    let err_s1 = run.error_for_session(Some("s1")).unwrap();
+    assert!(err_s1.contains("Model selection failed"), "got {err_s1}");
+    assert!(err_s1.contains("Model is unavailable"), "got {err_s1}");
+
+    // 2) Switching to s2 must show clean error=None and s2's own model state.
+    run.open_initial_session("s2").unwrap();
+    run.refresh_controls_blocking();
+    assert_eq!(run.error_for_session(Some("s2")), None);
+
+    // 3) Switching back to s1 and succeeding clears s1's error and updates model/effort.
+    state.lock().unwrap().select_model_error = None;
+    run.open_initial_session("s1").unwrap();
+    run.set_model(1); // gpt-5-mini (default effort Low)
+    assert!(wait_until(Duration::from_secs(3), || {
+        run.selected_model() == "gpt-5-mini"
+            && run.selected_effort() == "Low"
+            && run.error_for_session(Some("s1")).is_none()
+    }));
+
+    // 4) Superseded slow failure must not clobber newer rapid selection.
+    {
+        let mut st = state.lock().unwrap();
+        st.select_model_delay = Some(Duration::from_millis(200));
+        st.select_model_error = Some(json!({
+            "code": "model-unavailable",
+            "message": "Late failure"
+        }));
+    }
+    run.select_model_explicit("p1", "slow-bad", Some("high"));
+    {
+        let mut st = state.lock().unwrap();
+        st.select_model_delay = None;
+        st.select_model_error = None;
+    }
+    run.set_model(0); // immediate valid gpt-5 switch supersedes `slow-bad`
+    assert!(wait_until(Duration::from_secs(3), || {
+        run.selected_model() == "gpt-5"
+    }));
+    std::thread::sleep(Duration::from_millis(260));
+    assert_eq!(run.selected_model(), "gpt-5");
+    assert_eq!(run.error_for_session(Some("s1")), None);
+}
+
+#[test]
+fn disabled_session_preset_control_keeps_legacy_four_item_toolbar() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (wb, _run) = setup_binding(
+        &rt,
+        caps_for(&["session.presets.describe"]),
+        Arc::clone(&state),
+    );
+    assert!(!wb.shows_session_preset_control());
+    let items = AgentRunContainer::build_toolbar_items(&wb);
+    match &items[0] {
+        LocalToolbarItem::Group(group) => {
+            assert_eq!(group.items.len(), 4);
+        }
+        other => panic!("expected group, got {other:?}"),
+    }
+}

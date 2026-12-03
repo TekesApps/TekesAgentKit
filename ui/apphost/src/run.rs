@@ -5,11 +5,15 @@ use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
 use tekes_agent_components_ui::{
     ComposerIntent, ComposerSurface, DraftProjectBarModel, DraftProjectOption,
-    RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID, ResponsiveWidthMode, TRANSCRIPT_ROOT_ID,
-    TranscriptIntent, TranscriptSurface,
+    DraftSessionPresetBarModel, DraftSessionPresetOption, RUN_CONTAINER_SHELL_ID,
+    RUN_CONTAINER_STACK_ID, ResponsiveWidthMode, TRANSCRIPT_ROOT_ID, TranscriptIntent,
+    TranscriptSurface,
 };
 use tekes_agent_presentation::{ActionablePrompt, ComposerDestination};
-use tekes_agent_ui_bindings::{AVAILABLE_HARNESSES, ArtifactOpenRequest, ChildRunOpenRequest};
+use tekes_agent_ui_bindings::{
+    AVAILABLE_HARNESSES, ArtifactOpenRequest, ChildRunOpenRequest, RunWorkbenchBinding,
+    SessionPresetCatalogStatus,
+};
 use tekes_ui_app_host::{
     LocalContainer, LocalToolbarAction, LocalToolbarGroup, LocalToolbarGroupOverflow,
     LocalToolbarItem, LocalToolbarMenu, LocalToolbarTone, NavigationActivation,
@@ -25,6 +29,7 @@ pub const RUN_TOOLBAR_HARNESS_CMD: u64 = 9101;
 pub const RUN_TOOLBAR_APPROVAL_CMD: u64 = 9102;
 pub const RUN_TOOLBAR_MODEL_CMD: u64 = 9103;
 pub const RUN_TOOLBAR_EFFORT_CMD: u64 = 9104;
+pub const RUN_TOOLBAR_SESSION_PRESET_CMD: u64 = 9105;
 
 struct AgentRunAdapter {
     transcript: TranscriptSurface,
@@ -94,6 +99,71 @@ fn catalog_menu_entries(catalog: &[&str], selected_idx: usize, disabled: bool) -
             disabled,
         })
         .collect()
+}
+
+fn build_draft_session_preset_bar(run: &RunWorkbenchBinding) -> DraftSessionPresetBarModel {
+    let selected_id = run.selected_draft_session_preset_id();
+    let active_label = run.selected_draft_session_preset_label();
+    let stale_notice = run.draft_preset_stale_notice();
+    match run.session_preset_catalog_status() {
+        SessionPresetCatalogStatus::Ready { choices, .. } => DraftSessionPresetBarModel {
+            active_label,
+            selected_id: selected_id.clone(),
+            options: choices
+                .into_iter()
+                .map(|c| {
+                    let selected = selected_id.as_deref() == Some(c.id.as_str());
+                    DraftSessionPresetOption {
+                        id: c.id,
+                        title: c.title,
+                        description: c.description,
+                        selected,
+                    }
+                })
+                .collect(),
+            unavailable_or_error: stale_notice,
+            can_refresh: true,
+        },
+        SessionPresetCatalogStatus::Stale { reason, choices } => DraftSessionPresetBarModel {
+            active_label,
+            selected_id: selected_id.clone(),
+            options: choices
+                .into_iter()
+                .map(|c| {
+                    let selected = selected_id.as_deref() == Some(c.id.as_str());
+                    DraftSessionPresetOption {
+                        id: c.id,
+                        title: c.title,
+                        description: c.description,
+                        selected,
+                    }
+                })
+                .collect(),
+            unavailable_or_error: Some(reason),
+            can_refresh: true,
+        },
+        SessionPresetCatalogStatus::Loading => DraftSessionPresetBarModel {
+            active_label,
+            selected_id,
+            options: Vec::new(),
+            unavailable_or_error: Some("Loading presets…".to_owned()),
+            can_refresh: false,
+        },
+        SessionPresetCatalogStatus::Unavailable { reason } => DraftSessionPresetBarModel {
+            active_label,
+            selected_id,
+            options: Vec::new(),
+            unavailable_or_error: Some(reason),
+            can_refresh: false,
+        },
+        SessionPresetCatalogStatus::Failed { reason } => DraftSessionPresetBarModel {
+            active_label,
+            selected_id,
+            options: Vec::new(),
+            unavailable_or_error: Some(reason),
+            can_refresh: true,
+        },
+    }
 }
 
 impl AgentContainerAdapter for AgentRunAdapter {
@@ -195,6 +265,9 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     active_path,
                     options,
                     supports_host_folder_picker: run.supports_host_directory_picker(),
+                    session_preset: workbench
+                        .shows_session_preset_control()
+                        .then(|| build_draft_session_preset_bar(run.as_ref())),
                 })
             } else {
                 None
@@ -353,6 +426,13 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     ComposerIntent::OpenHostFolderForDraft => {
                         let _ = workbench.open_host_folder_for_draft();
                     }
+                    ComposerIntent::SelectDraftSessionPreset { preset_id } => {
+                        run.set_draft_session_preset(preset_id.as_deref());
+                        workbench.bump_revision();
+                    }
+                    ComposerIntent::RefreshSessionPresets => {
+                        run.refresh_session_preset_catalog();
+                    }
                 }
             }
         }
@@ -450,62 +530,122 @@ impl AgentRunContainer {
         let effort_name = effort_refs.get(effort_idx).copied().unwrap_or("Medium");
 
         let (approval_icon, approval_tone) = approval_icon_and_tone(preset_name);
+        let mut group_items = vec![
+            LocalToolbarItem::Menu(
+                LocalToolbarMenu::new(
+                    RUN_TOOLBAR_HARNESS_CMD,
+                    "",
+                    catalog_menu_entries(&AVAILABLE_HARNESSES, harness_idx, harness_locked),
+                )
+                .icon("tekes-app-server")
+                .tooltip(if harness_locked {
+                    format!("Harness: {harness_name} (locked for this thread)")
+                } else {
+                    format!("Harness: {harness_name}")
+                })
+                .dropdown_indicator(false)
+                .tone(LocalToolbarTone::Secondary),
+            ),
+            LocalToolbarItem::Menu(
+                LocalToolbarMenu::new(
+                    RUN_TOOLBAR_APPROVAL_CMD,
+                    "",
+                    catalog_menu_entries(&preset_refs, preset_idx, false),
+                )
+                .icon(approval_icon)
+                .tooltip(format!("Approval: {preset_name}"))
+                .dropdown_indicator(false)
+                .tone(approval_tone),
+            ),
+            LocalToolbarItem::Menu(
+                LocalToolbarMenu::new(
+                    RUN_TOOLBAR_MODEL_CMD,
+                    model_name,
+                    catalog_menu_entries(&model_refs, model_idx, false),
+                )
+                .tooltip(format!("Model: {model_name}"))
+                .dropdown_indicator(false)
+                .tone(LocalToolbarTone::Secondary),
+            ),
+            LocalToolbarItem::Menu(
+                LocalToolbarMenu::new(
+                    RUN_TOOLBAR_EFFORT_CMD,
+                    effort_name,
+                    catalog_menu_entries(&effort_refs, effort_idx, false),
+                )
+                .tooltip(format!("Reasoning Effort: {effort_name}"))
+                .dropdown_indicator(false)
+                .tone(LocalToolbarTone::Secondary),
+            ),
+        ];
+        if workbench.shows_session_preset_control() {
+            let preset_item = if run.is_new_thread_draft() {
+                let pbar = build_draft_session_preset_bar(run.as_ref());
+                let mut entries = vec![MenuEntry::Item {
+                    value: "preset:auto".to_owned(),
+                    label: "Auto".to_owned(),
+                    checked: Some(pbar.selected_id.is_none()),
+                    disabled: pbar.options.is_empty(),
+                }];
+                for opt in &pbar.options {
+                    entries.push(MenuEntry::Item {
+                        value: format!("preset:id:{}", opt.id),
+                        label: opt.title.clone(),
+                        checked: Some(opt.selected),
+                        disabled: false,
+                    });
+                }
+                if let Some(status) = &pbar.unavailable_or_error
+                    && pbar.options.is_empty()
+                {
+                    entries.push(MenuEntry::Item {
+                        value: "preset:status".to_owned(),
+                        label: status.clone(),
+                        checked: None,
+                        disabled: true,
+                    });
+                }
+                if pbar.can_refresh {
+                    entries.push(MenuEntry::Separator);
+                    entries.push(MenuEntry::Item {
+                        value: "action:refresh_presets".to_owned(),
+                        label: "Refresh Presets".to_owned(),
+                        checked: None,
+                        disabled: false,
+                    });
+                }
+                LocalToolbarMenu::new(RUN_TOOLBAR_SESSION_PRESET_CMD, &pbar.active_label, entries)
+                    .tooltip(format!("Session preset: {}", pbar.active_label))
+                    .dropdown_indicator(false)
+                    .tone(LocalToolbarTone::Secondary)
+            } else {
+                let active_sid = run.current_scope().map(|s| s.session_id);
+                let title = run
+                    .locked_session_preset(active_sid.as_deref())
+                    .map(|p| p.title)
+                    .unwrap_or_else(|| "General".to_owned());
+                LocalToolbarMenu::new(
+                    RUN_TOOLBAR_SESSION_PRESET_CMD,
+                    &title,
+                    vec![MenuEntry::Item {
+                        value: title.clone(),
+                        label: format!("{title} (locked)"),
+                        checked: Some(true),
+                        disabled: true,
+                    }],
+                )
+                .tooltip(format!("Session preset: {title} (locked for this thread)"))
+                .dropdown_indicator(false)
+                .tone(LocalToolbarTone::Secondary)
+            };
+            group_items.push(LocalToolbarItem::Menu(preset_item));
+        }
         vec![LocalToolbarItem::Group(
-            LocalToolbarGroup::new(
-                RUN_TOOLBAR_SETUP_GROUP_ID,
-                vec![
-                    LocalToolbarItem::Menu(
-                        LocalToolbarMenu::new(
-                            RUN_TOOLBAR_HARNESS_CMD,
-                            "",
-                            catalog_menu_entries(&AVAILABLE_HARNESSES, harness_idx, harness_locked),
-                        )
-                        .icon("tekes-app-server")
-                        .tooltip(if harness_locked {
-                            format!("Harness: {harness_name} (locked for this thread)")
-                        } else {
-                            format!("Harness: {harness_name}")
-                        })
-                        .dropdown_indicator(false)
-                        .tone(LocalToolbarTone::Secondary),
-                    ),
-                    LocalToolbarItem::Menu(
-                        LocalToolbarMenu::new(
-                            RUN_TOOLBAR_APPROVAL_CMD,
-                            "",
-                            catalog_menu_entries(&preset_refs, preset_idx, false),
-                        )
-                        .icon(approval_icon)
-                        .tooltip(format!("Approval: {preset_name}"))
-                        .dropdown_indicator(false)
-                        .tone(approval_tone),
-                    ),
-                    LocalToolbarItem::Menu(
-                        LocalToolbarMenu::new(
-                            RUN_TOOLBAR_MODEL_CMD,
-                            model_name,
-                            catalog_menu_entries(&model_refs, model_idx, false),
-                        )
-                        .tooltip(format!("Model: {model_name}"))
-                        .dropdown_indicator(false)
-                        .tone(LocalToolbarTone::Secondary),
-                    ),
-                    LocalToolbarItem::Menu(
-                        LocalToolbarMenu::new(
-                            RUN_TOOLBAR_EFFORT_CMD,
-                            effort_name,
-                            catalog_menu_entries(&effort_refs, effort_idx, false),
-                        )
-                        .tooltip(format!("Reasoning Effort: {effort_name}"))
-                        .dropdown_indicator(false)
-                        .tone(LocalToolbarTone::Secondary),
-                    ),
-                ],
-            )
-            .divided(true)
-            .label("Conversation setup")
-            .tooltip("Conversation setup")
-            .overflow(LocalToolbarGroupOverflow::Together),
+            LocalToolbarGroup::new(RUN_TOOLBAR_SETUP_GROUP_ID, group_items)
+                .divided(true)
+                .label("Conversation setup")
+                .tooltip("Conversation setup")
+                .overflow(LocalToolbarGroupOverflow::Together),
         )]
     }
 
@@ -550,6 +690,20 @@ impl AgentRunContainer {
                 if let Some(idx) = efforts.iter().position(|item| item == value) {
                     run.set_effort(idx);
                     workbench.bump_revision();
+                }
+                true
+            }
+            RUN_TOOLBAR_SESSION_PRESET_CMD => {
+                if run.is_new_thread_draft() {
+                    if value == "preset:auto" {
+                        run.set_draft_session_preset(None);
+                        workbench.bump_revision();
+                    } else if let Some(id) = value.strip_prefix("preset:id:") {
+                        run.set_draft_session_preset(Some(id));
+                        workbench.bump_revision();
+                    } else if value == "action:refresh_presets" {
+                        run.refresh_session_preset_catalog();
+                    }
                 }
                 true
             }
