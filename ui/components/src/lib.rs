@@ -29,7 +29,7 @@ pub use settings::{
     SettingFieldModel,
 };
 pub use shell::AgentContainerShell;
-pub use sidebar::{SidebarIntent, SidebarSurface, SidebarViewModel};
+pub use sidebar::{SidebarConnectionStatus, SidebarIntent, SidebarSurface, SidebarViewModel};
 pub use sidechat::{SideChatIntent, SideChatSurface, SideChatSurfaceAccess};
 pub use summary::{SummaryIntent, SummarySurface};
 pub use tasks_queue::{

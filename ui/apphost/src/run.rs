@@ -114,6 +114,10 @@ impl AgentContainerAdapter for AgentRunAdapter {
             self.transcript.set_session_error(session_error);
             self.transcript
                 .set_navigation_notice(workbench.navigation_notice());
+            self.transcript
+                .set_history_cached(run.selected_history_cached());
+            self.transcript
+                .set_can_reconnect(run.endpoint_id() != "unconfigured");
             let actionables: Vec<ActionablePrompt> = run.actionables_for(&snapshot);
             self.transcript
                 .sync(host, &snapshot, &actionables, width_mode);

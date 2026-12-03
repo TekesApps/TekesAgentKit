@@ -7,7 +7,8 @@
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{
-    caption_text, heading_text, icon_button, icon_text_button, plain_icon, secondary_text,
+    caption_text, card_panel, heading_text, icon_button, icon_text_button, plain_icon,
+    secondary_text,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tekes_agent_contract::SessionAddress;
@@ -29,6 +30,13 @@ use tekes_ui_controls::{
 };
 use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
 use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarConnectionStatus {
+    pub endpoint_id: String,
+    pub message: String,
+    pub can_reconnect: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarViewModel {
@@ -67,6 +75,7 @@ pub enum SidebarIntent {
     },
     ArchiveSession(SessionAddress),
     UnarchiveSession(SessionAddress),
+    ReconnectEndpoint(String),
     OpenSettings,
 }
 
@@ -136,6 +145,8 @@ pub struct SidebarSurface {
     search_open: bool,
     renaming_session: Option<SessionAddress>,
     archived_notice_target: Option<(SessionAddress, String)>,
+    last_connection_sig: Option<String>,
+    connection_endpoint_id: Option<String>,
 }
 
 impl Default for SidebarSurface {
@@ -169,6 +180,8 @@ impl SidebarSurface {
             search_open: false,
             renaming_session: None,
             archived_notice_target: None,
+            last_connection_sig: None,
+            connection_endpoint_id: None,
         }
     }
 
@@ -338,6 +351,11 @@ impl SidebarSurface {
             StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
         );
 
+        let connection_slot = Content::new(
+            SIDEBAR_CONNECTION_SLOT_ID,
+            StackContent::vertical(0.0, Vec::new()),
+        );
+
         let settings_btn = icon_text_button(
             ComponentId(624),
             SIDEBAR_SETTINGS_ICON_ID,
@@ -364,6 +382,7 @@ impl SidebarSurface {
                 Content::new(SIDEBAR_LIST_SCROLL_ID, list_scroll),
                 archived_notice_slot,
                 rename_slot,
+                connection_slot,
                 Content::new(SIDEBAR_SETTINGS_BTN_ID, settings_btn),
                 context_menu,
                 row_context_menus,
@@ -955,6 +974,44 @@ impl SidebarSurface {
                 );
             }
         }
+    }
+
+    pub fn sync_connection_status(
+        &mut self,
+        host: &mut ContentHost,
+        status: Option<&SidebarConnectionStatus>,
+    ) {
+        let sig = status
+            .map(|s| format!("{}:{}:{}", s.endpoint_id, s.message, s.can_reconnect))
+            .unwrap_or_default();
+        if self.last_connection_sig.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+        self.last_connection_sig = Some(sig);
+        self.connection_endpoint_id = status.map(|s| s.endpoint_id.clone());
+
+        let children = if let Some(s) = status {
+            let mut items = vec![Content::new(
+                SIDEBAR_CONNECTION_TEXT_ID,
+                caption_text(s.message.clone()),
+            )];
+            if s.can_reconnect {
+                let mut retry_btn = Button::new("Retry connection");
+                retry_btn.set_variant(ButtonVariant::Panel);
+                items.push(Content::new(SIDEBAR_RETRY_BTN_ID, retry_btn));
+            }
+            vec![card_panel(
+                SIDEBAR_CONNECTION_PANEL_ID,
+                Content::new(
+                    ComponentId(641),
+                    StackContent::vertical(Spacing::Tight.value(), items),
+                ),
+                Insets::new(8.0, 10.0, 8.0, 10.0),
+            )]
+        } else {
+            Vec::new()
+        };
+        replace_stack_children(host, SIDEBAR_CONNECTION_SLOT_ID, children);
     }
 
     pub fn sync(
@@ -1940,6 +1997,10 @@ impl SidebarSurface {
                     id if id == SIDEBAR_RENAME_CANCEL_BTN_ID => {
                         self.renaming_session = None;
                         self.set_rename_visible(host, false, "");
+                    }
+                    id if id == SIDEBAR_RETRY_BTN_ID => {
+                        let ep = self.connection_endpoint_id.clone().unwrap_or_default();
+                        out.push(SidebarIntent::ReconnectEndpoint(ep));
                     }
                     id if id == SIDEBAR_SETTINGS_BTN_ID => out.push(SidebarIntent::OpenSettings),
                     _ => {}

@@ -599,6 +599,19 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                                 run.unarchive_session(&address.session_id);
                             }
                         }
+                        SidebarIntent::ReconnectEndpoint(endpoint_id) => {
+                            if !endpoint_id.is_empty()
+                                && let Some(run) = workbench.run_binding_for(&endpoint_id)
+                            {
+                                run.reconnect();
+                            } else {
+                                for run in workbench.run_bindings() {
+                                    if run.endpoint_id() != "unconfigured" {
+                                        run.reconnect();
+                                    }
+                                }
+                            }
+                        }
                         SidebarIntent::OpenSettings => {
                             *self.selected.borrow_mut() = ShowcaseComponent::Settings;
                             workbench.bump_revision();

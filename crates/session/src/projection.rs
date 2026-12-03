@@ -109,6 +109,16 @@ impl Default for SessionProjection {
     }
 }
 impl SessionProjection {
+    /// Whether durable transcript history for this session has ever been fetched/cached
+    /// (as opposed to an inventory-only summary whose messages have not been synced yet).
+    pub fn has_cached_history(&self) -> bool {
+        self.journal_ready
+            || !self.entries.is_empty()
+            || self.native_conversation.is_some()
+            || self.history_through_sequence >= 0
+            || self.history_revision.is_some()
+    }
+
     fn push_native_event(&mut self, event: Value) {
         if let Some(next) =
             crate::NativeAssistantProjection::receive(self.native_assistant.as_ref(), &event)

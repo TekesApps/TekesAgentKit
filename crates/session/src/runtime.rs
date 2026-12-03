@@ -1,4 +1,4 @@
-use crate::{ConnectionState, MemoryProjectionStore, SessionRecoveryOutcome};
+use crate::{ConnectionState, MemoryProjectionStore, ProjectionMirror, SessionRecoveryOutcome};
 use futures_util::{
     StreamExt,
     stream::{self, BoxStream, SelectAll},
@@ -147,18 +147,44 @@ pub struct SessionRuntime {
     shared: Arc<SharedProjection>,
     revision: watch::Receiver<u64>,
     abort: tokio::task::AbortHandle,
+    mirror: Option<Arc<dyn ProjectionMirror>>,
+    mirror_abort: Option<tokio::task::AbortHandle>,
     handle: tokio::runtime::Handle,
     history_owners: HistoryOwners,
 }
 impl Drop for SessionRuntime {
     fn drop(&mut self) {
         self.abort.abort();
+        if let Some(mirror_abort) = self.mirror_abort.take() {
+            mirror_abort.abort();
+        }
     }
 }
 impl SessionRuntime {
     pub fn spawn(endpoint_id: impl Into<String>, connector: Arc<dyn EndpointConnector>) -> Self {
+        Self::spawn_with_mirror(endpoint_id, connector, None)
+    }
+
+    pub fn spawn_with_mirror(
+        endpoint_id: impl Into<String>,
+        connector: Arc<dyn EndpointConnector>,
+        mirror: Option<Arc<dyn ProjectionMirror>>,
+    ) -> Self {
+        let endpoint_id = endpoint_id.into();
         let (commands, receiver) = mpsc::channel(64);
-        let store = MemoryProjectionStore::new(endpoint_id);
+        let store = match &mirror {
+            Some(mirror) => match mirror.load(&endpoint_id) {
+                Ok(Some(hydrated)) => hydrated,
+                Ok(None) => MemoryProjectionStore::new(endpoint_id),
+                Err(err) => {
+                    eprintln!(
+                        "[tekes-agent-session] warning: ignoring corrupt mirror for `{endpoint_id}`: {err}"
+                    );
+                    MemoryProjectionStore::new(endpoint_id)
+                }
+            },
+            None => MemoryProjectionStore::new(endpoint_id),
+        };
         let (publish, revision) = watch::channel(0);
         let shared = Arc::new(SharedProjection {
             store: RwLock::new(RevisionedProjection {
@@ -168,15 +194,45 @@ impl SessionRuntime {
             publish,
         });
         let handle = tokio::runtime::Handle::current();
-        let task = handle.spawn(run(connector, receiver, shared.clone()));
+        let task = handle.spawn(run(connector, receiver, shared.clone(), mirror.clone()));
+        let mirror_abort = mirror.as_ref().map(|mirror| {
+            let mirror = Arc::clone(mirror);
+            let shared = shared.clone();
+            let mut rx = revision.clone();
+            handle
+                .spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        rx.borrow_and_update();
+                        let snapshot = shared.read(|s| s.clone());
+                        if snapshot.inventory_ready {
+                            let _ = mirror.save(&snapshot);
+                        }
+                    }
+                })
+                .abort_handle()
+        });
         Self {
             commands,
             shared,
             revision,
             abort: task.abort_handle(),
+            mirror,
+            mirror_abort,
             handle,
             history_owners: std::sync::Mutex::new(Default::default()),
         }
+    }
+
+    pub fn flush_mirror(&self) -> Result<()> {
+        let Some(mirror) = &self.mirror else {
+            return Ok(());
+        };
+        let snapshot = self.shared.read(|s| s.clone());
+        if snapshot.inventory_ready {
+            mirror.save(&snapshot)?;
+        }
+        Ok(())
     }
     /// Explicit immutable copy. Use inspect for bounded reads without copying history.
     pub fn snapshot(&self) -> Arc<MemoryProjectionStore> {
@@ -864,6 +920,7 @@ async fn run(
     connector: Arc<dyn EndpointConnector>,
     mut commands: mpsc::Receiver<Command>,
     store: Arc<SharedProjection>,
+    mirror: Option<Arc<dyn ProjectionMirror>>,
 ) {
     let mut interest = ConnectionInterest::default();
     // Unknown/omitted recovery outcomes cannot be replayed by a later automatic
@@ -926,6 +983,7 @@ async fn run(
                         &mut interest,
                         &unresolved_recovery,
                         epoch,
+                        mirror.as_ref(),
                     )
                     .await;
                     endpoint.close().await;
@@ -1159,6 +1217,7 @@ async fn connected(
     interest: &mut ConnectionInterest,
     unresolved_recovery: &SharedRecoveryTracking,
     epoch: u64,
+    mirror: Option<&Arc<dyn ProjectionMirror>>,
 ) -> Result<bool> {
     let ConnectionInterest {
         wanted,
@@ -1664,7 +1723,17 @@ async fn connected(
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(true); };
                 match command {
-                    Command::Stop(reply) => { store.update(|s| { s.disconnect(); s.connection = ConnectionState::Stopped; }); let _ = reply.send(Ok(())); return Ok(true); }
+                    Command::Stop(reply) => {
+                        if let Some(mirror) = mirror {
+                            let snapshot = store.read(|s| s.clone());
+                            if snapshot.inventory_ready {
+                                let _ = mirror.save(&snapshot);
+                            }
+                        }
+                        store.update(|s| { s.disconnect(); s.connection = ConnectionState::Stopped; });
+                        let _ = reply.send(Ok(()));
+                        return Ok(true);
+                    }
                     Command::Reconnect(reply) => { store.update(MemoryProjectionStore::disconnect); let _ = reply.send(Ok(())); return Ok(false); }
                     Command::RefreshInventory { expected_epoch, reply } => {
                         if !store.read(|state| state.connection == ConnectionState::Ready && state.connection_epoch == expected_epoch)
