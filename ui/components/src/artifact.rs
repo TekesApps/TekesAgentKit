@@ -19,6 +19,19 @@ use tekes_ui_controls::{
 use tekes_ui_scene::Size;
 use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
 
+const MAX_TRUNCATED_PREVIEW_DISPLAY_BYTES: usize = 4 * 1024;
+
+fn bounded_truncated_preview(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ArtifactTransferStatus {
     #[default]
@@ -242,6 +255,8 @@ impl ArtifactViewerSurface {
                 )
             }
             ArtifactViewKind::Truncated { size, preview_text } => {
+                let bounded =
+                    bounded_truncated_preview(preview_text, MAX_TRUNCATED_PREVIEW_DISPLAY_BYTES);
                 format!(
                     "trunc:{}:{}:{}:{}:{size}:{}:{}:{:?}",
                     model.connection_id,
@@ -249,7 +264,7 @@ impl ArtifactViewerSurface {
                     model.path,
                     model.revision,
                     preview_text.len(),
-                    preview_text,
+                    bounded,
                     model.transfer
                 )
             }
@@ -346,12 +361,35 @@ impl ArtifactViewerSurface {
                             size
                         )),
                     )],
-                    ArtifactViewKind::Truncated { preview_text, size } => vec![Content::new(
-                        ARTIFACT_DIAG_TEXT_ID,
-                        secondary_text(format!(
-                            "Preview truncated ({size} bytes total)\n\n{preview_text}"
-                        )),
-                    )],
+                    ArtifactViewKind::Truncated { preview_text, size } => {
+                        let snippet = bounded_truncated_preview(
+                            preview_text,
+                            MAX_TRUNCATED_PREVIEW_DISPLAY_BYTES,
+                        );
+                        let display_text = if preview_text.len() > snippet.len() {
+                            format!(
+                                "Preview truncated ({size} bytes total; showing first {} bytes)\n\n{snippet}\n\n…",
+                                snippet.len()
+                            )
+                        } else {
+                            format!("Preview truncated ({size} bytes total)\n\n{snippet}")
+                        };
+                        let mut field = TextFieldContent::read_only_content(
+                            "Truncated preview",
+                            &display_text,
+                            tekes_ui_tokens::proposal::TextRole::Code,
+                        );
+                        field.show_metadata = false;
+                        field.viewport = TextViewport::Fill;
+                        vec![Content::new(
+                            ARTIFACT_BODY_SCROLL_ID,
+                            ScrollContent::new(
+                                ScrollArea::default(),
+                                Content::new(ARTIFACT_CODE_EDITOR_ID, field),
+                            )
+                            .scrollbar(true),
+                        )]
+                    }
                     ArtifactViewKind::Error(err) => vec![Content::new(
                         ARTIFACT_DIAG_TEXT_ID,
                         secondary_text(format!("Failed to load artifact: {err}")),
@@ -556,9 +594,98 @@ fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
         ARTIFACT_TRANSFER_BAR_ID,
         Content::new(
             ARTIFACT_TRANSFER_ROW_ID,
-            StackContent::horizontal(Spacing::Tight.value(), row_children)
-                .with_flexible_child(ARTIFACT_TRANSFER_TEXT_ID),
+            StackContent::vertical(Spacing::Tight.value(), row_children),
         ),
         Insets::new(8.0, 10.0, 8.0, 10.0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_preview_is_bounded_and_transfer_bar_renders_actions() {
+        assert_eq!(bounded_truncated_preview("abcédef", 4), "abc");
+
+        let preview = "X".repeat(262_144);
+        let mut host = ContentHost::new(ArtifactViewerSurface::build_content())
+            .expect("artifact ContentHost valid");
+        let mut surface = ArtifactViewerSurface::new();
+
+        let make_model = |transfer: ArtifactTransferStatus| ArtifactViewModel {
+            connection_id: "local-wse:ep".to_owned(),
+            workspace_id: "ws-a".to_owned(),
+            path: "large.txt".to_owned(),
+            revision: "rev-1".to_owned(),
+            quote_status_badge: None,
+            kind: ArtifactViewKind::Truncated {
+                preview_text: preview.clone(),
+                size: 600_000,
+            },
+            transfer,
+        };
+
+        surface.sync_with_custom_body(
+            &mut host,
+            &make_model(ArtifactTransferStatus::Available),
+            None,
+            ResponsiveWidthMode::Compact,
+        );
+        let editor = host
+            .get(ARTIFACT_CODE_EDITOR_ID)
+            .and_then(|c| c.component::<TextFieldContent>())
+            .expect("truncated preview TextFieldContent should mount");
+        assert!(
+            editor.text().len() < 5 * 1024,
+            "rendered truncated preview exceeded 5 KiB: {}",
+            editor.text().len()
+        );
+        assert!(editor.text().contains("Preview truncated"));
+        let primary_label = host
+            .get(ARTIFACT_TRANSFER_PRIMARY_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .map(|b| b.label().to_owned());
+        assert_eq!(primary_label.as_deref(), Some("Download Full File"));
+
+        surface.sync_with_custom_body(
+            &mut host,
+            &make_model(ArtifactTransferStatus::InProgress),
+            None,
+            ResponsiveWidthMode::Compact,
+        );
+        let in_progress_label = host
+            .get(ARTIFACT_TRANSFER_PRIMARY_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .map(|b| b.label().to_owned());
+        assert_eq!(in_progress_label.as_deref(), Some("Cancel Download"));
+
+        surface.sync_with_custom_body(
+            &mut host,
+            &make_model(ArtifactTransferStatus::Completed {
+                file_path: "/tmp/large.txt".to_owned(),
+                size: 600_000,
+                revision: "abcdef1234567890".to_owned(),
+            }),
+            None,
+            ResponsiveWidthMode::Compact,
+        );
+        let release_label = host
+            .get(ARTIFACT_TRANSFER_SECONDARY_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .map(|b| b.label().to_owned());
+        assert_eq!(release_label.as_deref(), Some("Release Cache"));
+
+        surface.sync_with_custom_body(
+            &mut host,
+            &make_model(ArtifactTransferStatus::Cancelled("Cancelled".to_owned())),
+            None,
+            ResponsiveWidthMode::Compact,
+        );
+        let retry_label = host
+            .get(ARTIFACT_TRANSFER_PRIMARY_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .map(|b| b.label().to_owned());
+        assert_eq!(retry_label.as_deref(), Some("Retry Download"));
+    }
 }
