@@ -317,6 +317,7 @@ impl AgentContainerAdapter for SidebarAdapter {
                     }
                 }
                 SidebarIntent::OpenSettings => {
+                    workbench.trigger_open_settings();
                     workbench.bump_revision();
                 }
             }

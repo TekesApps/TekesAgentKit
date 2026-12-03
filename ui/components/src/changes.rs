@@ -65,6 +65,7 @@ pub struct WorkspaceChangesSurface {
     last_list_sig: String,
     last_diff_sig: String,
     diff_revision_counter: u64,
+    diff_context_lines: usize,
 }
 
 impl Default for WorkspaceChangesSurface {
@@ -84,7 +85,16 @@ impl WorkspaceChangesSurface {
             last_list_sig: String::new(),
             last_diff_sig: String::new(),
             diff_revision_counter: 1,
+            diff_context_lines: 3,
         }
+    }
+
+    pub fn diff_context_lines(&self) -> usize {
+        self.diff_context_lines
+    }
+
+    pub fn set_diff_context_lines(&mut self, lines: usize) {
+        self.diff_context_lines = lines;
     }
 
     fn budget() -> ListBudget {
@@ -193,7 +203,7 @@ impl WorkspaceChangesSurface {
         k
     }
 
-    fn parse_unified_diff(diff_text: &str) -> DiffView {
+    pub fn parse_unified_diff(diff_text: &str, context_lines: usize) -> DiffView {
         if diff_text.trim().is_empty() {
             return DiffView {
                 lines: vec![DiffLine {
@@ -202,22 +212,62 @@ impl WorkspaceChangesSurface {
                 }],
             };
         }
-        let lines = diff_text
-            .lines()
-            .map(|raw| {
-                let kind = if raw.starts_with('+') && !raw.starts_with("+++") {
-                    DiffKind::Added
-                } else if raw.starts_with('-') && !raw.starts_with("---") {
-                    DiffKind::Removed
-                } else {
-                    DiffKind::Equal
-                };
-                DiffLine {
-                    kind,
-                    text: raw.to_owned(),
+        let mut lines = Vec::new();
+        let mut hunk_lines: Vec<(DiffKind, String)> = Vec::new();
+        let flush_hunk = |out: &mut Vec<DiffLine>, hunk: &mut Vec<(DiffKind, String)>| {
+            if hunk.is_empty() {
+                return;
+            }
+            let changed_indices: Vec<usize> = hunk
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (k, _))| (!matches!(k, DiffKind::Equal)).then_some(i))
+                .collect();
+            if changed_indices.is_empty() {
+                for (kind, text) in hunk.drain(..) {
+                    out.push(DiffLine { kind, text });
                 }
-            })
-            .collect();
+                return;
+            }
+            let mut keep = vec![false; hunk.len()];
+            for idx in changed_indices {
+                let start = idx.saturating_sub(context_lines);
+                let end = (idx + context_lines).min(hunk.len() - 1);
+                for slot in &mut keep[start..=end] {
+                    *slot = true;
+                }
+            }
+            for ((kind, text), included) in hunk.drain(..).zip(keep) {
+                if included {
+                    out.push(DiffLine { kind, text });
+                }
+            }
+        };
+
+        for raw in diff_text.lines() {
+            let is_header = raw.starts_with("diff ")
+                || raw.starts_with("index ")
+                || raw.starts_with("--- ")
+                || raw.starts_with("+++ ")
+                || raw.starts_with("@@");
+            if is_header {
+                flush_hunk(&mut lines, &mut hunk_lines);
+                lines.push(DiffLine {
+                    kind: DiffKind::Equal,
+                    text: raw.to_owned(),
+                });
+                continue;
+            }
+            let kind = if raw.starts_with('+') {
+                DiffKind::Added
+            } else if raw.starts_with('-') {
+                DiffKind::Removed
+            } else {
+                DiffKind::Equal
+            };
+            hunk_lines.push((kind, raw.to_owned()));
+        }
+        flush_hunk(&mut lines, &mut hunk_lines);
         DiffView { lines }
     }
 
@@ -311,14 +361,15 @@ impl WorkspaceChangesSurface {
         let _ = host.set_keyed_list_selection(CHANGES_FILES_LIST_ID, sel_key);
 
         let diff_sig = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
             model.workspace_id,
             model.selected_path.as_deref().unwrap_or(""),
             model.diff_revision,
+            self.diff_context_lines,
             model.diff_text
         );
         if diff_sig != self.last_diff_sig {
-            let diff_view = Self::parse_unified_diff(&model.diff_text);
+            let diff_view = Self::parse_unified_diff(&model.diff_text, self.diff_context_lines);
             let next_rev = self.diff_revision_counter.saturating_add(1);
             let doc = RichDocument::from_diff(&diff_view);
             if let Some(rich) = host
@@ -400,5 +451,36 @@ impl WorkspaceChangesSurface {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unified_diff_respects_context_lines() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,9 +1,9 @@
+ ctx1
+ ctx2
+ ctx3
+-old
++new
+ ctx4
+ ctx5
+ ctx6
+";
+        let zero = WorkspaceChangesSurface::parse_unified_diff(diff, 0);
+        assert_eq!(zero.lines.len(), 6);
+        assert!(zero.lines.iter().any(|l| l.text == "-old"));
+        assert!(zero.lines.iter().any(|l| l.text == "+new"));
+        assert!(!zero.lines.iter().any(|l| l.text.starts_with(" ctx")));
+
+        let three = WorkspaceChangesSurface::parse_unified_diff(diff, 3);
+        assert_eq!(three.lines.len(), 12);
     }
 }

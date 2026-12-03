@@ -365,6 +365,7 @@ pub struct TranscriptSurface {
     tool_action_targets: BTreeMap<ComponentId, TranscriptToolTarget>,
     turn_tool_action_ids: BTreeMap<String, Vec<ComponentId>>,
     expanded_activity_turns: BTreeSet<String>,
+    default_expand_thinking: bool,
     search_query: String,
     search_open: bool,
     rich_doc_revision: u64,
@@ -406,6 +407,7 @@ impl TranscriptSurface {
             tool_action_targets: BTreeMap::new(),
             turn_tool_action_ids: BTreeMap::new(),
             expanded_activity_turns: BTreeSet::new(),
+            default_expand_thinking: false,
             search_query: String::new(),
             search_open: false,
             rich_doc_revision: 1,
@@ -436,6 +438,17 @@ impl TranscriptSurface {
 
     pub fn set_can_reconnect(&mut self, can: bool) {
         self.can_reconnect = can;
+    }
+
+    pub fn set_default_expand_thinking(&mut self, expanded: bool) {
+        if self.default_expand_thinking != expanded {
+            self.default_expand_thinking = expanded;
+            self.expanded_activity_turns.clear();
+        }
+    }
+
+    pub fn default_expand_thinking(&self) -> bool {
+        self.default_expand_thinking
     }
 
     pub fn navigation_notice(&self) -> Option<&str> {
@@ -903,7 +916,8 @@ impl TranscriptSurface {
 
         for turn in &turns {
             let slot = self.slot_for_turn(&turn.turn_key);
-            let expanded = self.expanded_activity_turns.contains(&turn.turn_key);
+            let expanded = self.default_expand_thinking
+                ^ self.expanded_activity_turns.contains(&turn.turn_key);
             let sig = turn.signature(dest_key, expanded);
             desired_keys.push(turn.turn_key.clone());
             desired_sigs.insert(turn.turn_key.clone(), sig);
@@ -1289,7 +1303,7 @@ impl TranscriptSurface {
     }
 
     pub fn is_turn_activity_expanded(&self, turn_key: &str) -> bool {
-        self.expanded_activity_turns.contains(turn_key)
+        self.default_expand_thinking ^ self.expanded_activity_turns.contains(turn_key)
     }
 
     pub fn mounted_turn_keys(&self) -> &[String] {

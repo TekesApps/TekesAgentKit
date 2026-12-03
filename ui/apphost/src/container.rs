@@ -269,6 +269,7 @@ impl<A: AgentContainerAdapter + 'static> ContainerContent for ManagedAgentContai
     }
 
     fn prepare_for_render(&mut self) {
+        self.workbench.poll_host_updates();
         if self.active_flag.get() {
             self.adapter
                 .borrow_mut()

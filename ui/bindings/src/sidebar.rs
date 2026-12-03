@@ -27,7 +27,7 @@ struct SidebarEndpointEntry {
 
 struct SidebarBindingState {
     endpoints: Vec<SidebarEndpointEntry>,
-    watchers: Vec<JoinHandle<()>>,
+    watchers: BTreeMap<String, Vec<JoinHandle<()>>>,
     registered_workspaces: BTreeMap<String, Vec<SidebarWorkspaceEntry>>,
     search_query: String,
     fallback_preferences: SidebarPreferences,
@@ -51,8 +51,10 @@ impl Drop for SidebarWorkbenchBinding {
             watcher.abort();
         }
         if let Ok(mut guard) = self.state.lock() {
-            for watcher in guard.watchers.drain(..) {
-                watcher.abort();
+            for (_, handles) in std::mem::take(&mut guard.watchers) {
+                for watcher in handles {
+                    watcher.abort();
+                }
             }
         }
     }
@@ -82,7 +84,7 @@ impl SidebarWorkbenchBinding {
     ) -> Arc<Self> {
         let state = Arc::new(Mutex::new(SidebarBindingState {
             endpoints: Vec::new(),
-            watchers: Vec::new(),
+            watchers: BTreeMap::new(),
             registered_workspaces: BTreeMap::new(),
             search_query: String::new(),
             fallback_preferences: SidebarPreferences::default(),
@@ -189,6 +191,11 @@ impl SidebarWorkbenchBinding {
                 existing.harness_kind = harness_kind;
                 existing.run_binding = Arc::clone(&run_binding);
                 if !same_binding {
+                    if let Some(old_watchers) = guard.watchers.remove(&endpoint_id) {
+                        for w in old_watchers {
+                            w.abort();
+                        }
+                    }
                     let watcher = spawn_watcher(
                         rx,
                         runtime,
@@ -198,7 +205,7 @@ impl SidebarWorkbenchBinding {
                         prefs_clone,
                         initial_ready,
                     );
-                    guard.watchers.push(watcher);
+                    guard.watchers.entry(endpoint_id).or_default().push(watcher);
                 }
                 guard.revision = guard.revision.saturating_add(1);
                 drop(guard);
@@ -206,7 +213,7 @@ impl SidebarWorkbenchBinding {
                 return;
             }
             guard.endpoints.push(SidebarEndpointEntry {
-                endpoint_id,
+                endpoint_id: endpoint_id.clone(),
                 endpoint_label,
                 harness_kind,
                 run_binding: Arc::clone(&run_binding),
@@ -220,10 +227,34 @@ impl SidebarWorkbenchBinding {
                 prefs_clone,
                 initial_ready,
             );
-            guard.watchers.push(watcher);
+            guard.watchers.entry(endpoint_id).or_default().push(watcher);
             guard.revision = guard.revision.saturating_add(1);
         }
         self.wake.wake();
+    }
+
+    pub fn unregister_run_binding(&self, endpoint_id: &str) {
+        let changed = {
+            let mut guard = self.state.lock().expect("sidebar state lock");
+            let before = guard.endpoints.len();
+            guard
+                .endpoints
+                .retain(|entry| entry.endpoint_id != endpoint_id);
+            let mut removed = before != guard.endpoints.len();
+            if let Some(watchers) = guard.watchers.remove(endpoint_id) {
+                for w in watchers {
+                    w.abort();
+                }
+                removed = true;
+            }
+            if removed {
+                guard.revision = guard.revision.saturating_add(1);
+            }
+            removed
+        };
+        if changed {
+            self.wake.wake();
+        }
     }
 
     fn run_binding_for(&self, endpoint_id: &str) -> Option<Arc<RunWorkbenchBinding>> {

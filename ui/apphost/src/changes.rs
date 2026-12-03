@@ -96,6 +96,8 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
             return;
         };
         let model = Self::view_model(&ws);
+        self.surface
+            .set_diff_context_lines(workbench.diff_context_lines());
         self.surface.sync(host, &model, width_mode);
     }
 
