@@ -21,12 +21,14 @@ use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
 
 struct WorkspaceChangesAdapter {
     surface: WorkspaceChangesSurface,
+    last_width_mode: ResponsiveWidthMode,
 }
 
 impl WorkspaceChangesAdapter {
     fn new() -> Self {
         Self {
             surface: WorkspaceChangesSurface::new(),
+            last_width_mode: ResponsiveWidthMode::Expanded,
         }
     }
 
@@ -275,7 +277,7 @@ impl WorkspaceChangesAdapter {
                     .session_turns
                     .iter()
                     .find(|t| snap.selected_turn_id.as_deref() == Some(t.turn_id.as_str()))
-                    .map(|t| t.label.clone())
+                    .map(|t| format!("Turn {}", t.turn_id))
                     .unwrap_or_else(|| "Turn".to_owned());
                 (lbl, opts)
             }
@@ -351,6 +353,7 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
+        self.last_width_mode = width_mode;
         let Some(ws) = workbench.workspace_binding() else {
             return;
         };
@@ -452,6 +455,12 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
                 }
             }
         }
+
+        // Re-sync immediately so local panel toggles (inline New Branch form, commit file
+        // drawer, checkbox state) take effect in ContentHost even without a revision bump.
+        let updated = Self::review_view_model(&ws);
+        self.surface
+            .sync_review(host, &updated, self.last_width_mode);
     }
 }
 
