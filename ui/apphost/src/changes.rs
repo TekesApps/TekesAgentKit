@@ -1,15 +1,20 @@
-//! `WorkspaceChangesContainer` (`Working Tree` vs `Turn Changes`) with `(workspace_id, revision)`
-//! fencing, unified diff citations, and capability-gated Git commit.
+//! `WorkspaceChangesContainer` backed by real repository / turn-change state from
+//! `WorkspaceBinding::snapshot_git_review()`, supporting multi-repository switching, all
+//! comparison scopes (`LastTurn`, `Uncommitted`, `Unstaged`, `Staged`, `Committed`, `Branch`),
+//! `Unified` / `SideBySide` / `Stacked` diff layouts, branch switch/create, selective commit,
+//! and diff quote fencing.
 
 use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
 use tekes_agent_components_ui::{
-    CHANGES_SHELL_ID, ChangeRowModel, ChangesIntent, ChangesViewModel, ResponsiveWidthMode,
-    WorkspaceChangesSurface,
+    CHANGES_SHELL_ID, ChangesReviewDiffLayout, ChangesReviewFileRow, ChangesReviewIntent,
+    ChangesReviewMenuOption, ChangesReviewScopeKind, ChangesReviewStatusKind,
+    ChangesReviewViewModel, ResponsiveWidthMode, WorkspaceChangesSurface,
 };
 use tekes_agent_contract::{ArtifactSelectionReference, Utf16SelectionRange};
 use tekes_agent_ui_bindings::{
-    ChangesViewMode, ComposerQuoteRequest, WorkbenchCommand, WorkspaceBinding, sha256_prefixed,
+    ChangesScope, ComposerQuoteRequest, DiffLayoutMode, SessionTurnOption, WorkbenchCommand,
+    WorkspaceBinding, WorkspaceGitFileChange, WorkspaceGitStatusState, sha256_prefixed,
 };
 use tekes_ui_app_host::LocalContainer;
 use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
@@ -25,62 +30,309 @@ impl WorkspaceChangesAdapter {
         }
     }
 
-    fn view_model(ws: &WorkspaceBinding) -> ChangesViewModel {
-        let snap = ws.snapshot_changes();
-        match snap.mode {
-            ChangesViewMode::WorkingTree => ChangesViewModel {
-                workspace_id: snap.workspace_id,
-                branch: snap.branch,
-                git_revision: snap.git_revision,
-                mode_index: 0,
-                files: snap
-                    .working_files
-                    .iter()
-                    .map(|f| ChangeRowModel {
-                        path: f.path.clone(),
-                        label: format!("{} (+{} -{})", f.path, f.additions, f.deletions),
-                    })
-                    .collect(),
-                selected_path: snap.selected_path,
-                diff_revision: snap.selected_diff_revision,
-                diff_text: snap.selected_diff_text,
-                can_commit: snap.can_commit,
-                commit_status: snap.last_commit_status,
-            },
-            ChangesViewMode::TurnChanges => {
-                let mut files = Vec::new();
-                let mut active_diff = String::new();
-                let mut rev = snap.git_revision.clone();
-                if let Some(tc) = &snap.turn_changes {
-                    rev = format!("turn-r{}", tc.revision);
-                    for f in &tc.files {
-                        let add = f.additions.unwrap_or(0);
-                        let del = f.deletions.unwrap_or(0);
-                        files.push(ChangeRowModel {
-                            path: f.path.clone(),
-                            label: format!("[本轮] {} (+{} -{})", f.path, add, del),
-                        });
-                        if (snap.selected_path.as_deref() == Some(f.path.as_str())
-                            || active_diff.is_empty())
-                            && let Some(u) = &f.unified_diff
-                        {
-                            active_diff = u.clone();
-                        }
-                    }
+    fn map_scope_to_view(scope: ChangesScope) -> ChangesReviewScopeKind {
+        match scope {
+            ChangesScope::LastTurn => ChangesReviewScopeKind::LastTurn,
+            ChangesScope::Uncommitted => ChangesReviewScopeKind::Uncommitted,
+            ChangesScope::Unstaged => ChangesReviewScopeKind::Unstaged,
+            ChangesScope::Staged => ChangesReviewScopeKind::Staged,
+            ChangesScope::Committed => ChangesReviewScopeKind::Committed,
+            ChangesScope::Branch => ChangesReviewScopeKind::Branch,
+        }
+    }
+
+    fn map_scope_from_view(scope: ChangesReviewScopeKind) -> ChangesScope {
+        match scope {
+            ChangesReviewScopeKind::LastTurn => ChangesScope::LastTurn,
+            ChangesReviewScopeKind::Uncommitted => ChangesScope::Uncommitted,
+            ChangesReviewScopeKind::Unstaged => ChangesScope::Unstaged,
+            ChangesReviewScopeKind::Staged => ChangesScope::Staged,
+            ChangesReviewScopeKind::Committed => ChangesScope::Committed,
+            ChangesReviewScopeKind::Branch => ChangesScope::Branch,
+        }
+    }
+
+    fn map_layout_to_view(layout: DiffLayoutMode) -> ChangesReviewDiffLayout {
+        match layout {
+            DiffLayoutMode::Unified => ChangesReviewDiffLayout::Unified,
+            DiffLayoutMode::SideBySide => ChangesReviewDiffLayout::SideBySide,
+            DiffLayoutMode::Stacked => ChangesReviewDiffLayout::Stacked,
+        }
+    }
+
+    fn map_layout_from_view(layout: ChangesReviewDiffLayout) -> DiffLayoutMode {
+        match layout {
+            ChangesReviewDiffLayout::Unified => DiffLayoutMode::Unified,
+            ChangesReviewDiffLayout::SideBySide => DiffLayoutMode::SideBySide,
+            ChangesReviewDiffLayout::Stacked => DiffLayoutMode::Stacked,
+        }
+    }
+
+    fn format_file_row(
+        f: &WorkspaceGitFileChange,
+        checked_for_commit: bool,
+    ) -> ChangesReviewFileRow {
+        let badge = if f.status_badge.trim().is_empty() {
+            "•"
+        } else {
+            f.status_badge.trim()
+        };
+        let label = match (f.additions, f.deletions) {
+            (Some(add), Some(del)) => format!("{badge} {} (+{add} -{del})", f.path),
+            _ if f.is_binary => format!("{badge} {} (binary)", f.path),
+            _ => format!("{badge} {}", f.path),
+        };
+        ChangesReviewFileRow {
+            path: f.path.clone(),
+            label,
+            is_binary: f.is_binary,
+            checked_for_commit,
+            is_conflict: f.is_conflict,
+        }
+    }
+
+    fn sync_session_turns(workbench: &SharedAgentWorkbench, ws: &WorkspaceBinding) {
+        let Some(run) = workbench.run_binding() else {
+            ws.set_session_turns(None, Vec::new());
+            return;
+        };
+        let session_id = run.current_scope().map(|s| s.session_id);
+        let run_snap = run.run_snapshot();
+        let turns = run_snap
+            .transcript
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(idx, turn)| {
+                let normalized_id = turn
+                    .id
+                    .rsplit(":turn:")
+                    .next()
+                    .unwrap_or(&turn.id)
+                    .to_owned();
+                let preview: String = turn.input.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short: String = preview.chars().take(28).collect();
+                let label = if short.is_empty() {
+                    format!("Turn #{}", idx + 1)
+                } else {
+                    format!("Turn #{} · {short}", idx + 1)
+                };
+                SessionTurnOption {
+                    turn_id: normalized_id,
+                    label,
                 }
-                ChangesViewModel {
-                    workspace_id: snap.workspace_id,
-                    branch: snap.branch,
-                    git_revision: snap.git_revision,
-                    mode_index: 1,
-                    files,
-                    selected_path: snap.selected_path,
-                    diff_revision: rev,
-                    diff_text: active_diff,
-                    can_commit: snap.can_commit,
-                    commit_status: snap.last_commit_status,
+            })
+            .collect();
+        ws.set_session_turns(session_id, turns);
+    }
+
+    fn review_view_model(ws: &WorkspaceBinding) -> ChangesReviewViewModel {
+        let snap = ws.snapshot_git_review();
+        let status = match &snap.status_state {
+            WorkspaceGitStatusState::Loading => ChangesReviewStatusKind::Loading,
+            WorkspaceGitStatusState::NotRepository(msg) => {
+                ChangesReviewStatusKind::NotRepository(msg.clone())
+            }
+            WorkspaceGitStatusState::Unavailable(msg) => {
+                ChangesReviewStatusKind::Unavailable(msg.clone())
+            }
+            WorkspaceGitStatusState::Error(msg) => ChangesReviewStatusKind::Error(msg.clone()),
+            WorkspaceGitStatusState::Ready => {
+                if snap.files.is_empty() {
+                    let msg = snap
+                        .scope_notice
+                        .clone()
+                        .unwrap_or_else(|| match snap.scope {
+                            ChangesScope::LastTurn => {
+                                "No recorded edits for the selected turn.".to_owned()
+                            }
+                            ChangesScope::Uncommitted => "Working tree is clean.".to_owned(),
+                            ChangesScope::Unstaged => "No unstaged changes.".to_owned(),
+                            ChangesScope::Staged => "No staged changes.".to_owned(),
+                            ChangesScope::Committed => "No commit files to inspect.".to_owned(),
+                            ChangesScope::Branch => {
+                                "No changes compared to base branch.".to_owned()
+                            }
+                        });
+                    ChangesReviewStatusKind::Empty(msg)
+                } else {
+                    ChangesReviewStatusKind::Ready
                 }
             }
+        };
+
+        let repositories = snap
+            .repositories
+            .iter()
+            .map(|repo| {
+                let selected =
+                    snap.selected_repository_path.as_deref() == Some(repo.repository_root.as_str());
+                let branch_suffix = repo
+                    .branch
+                    .as_deref()
+                    .map(|b| format!(" ({b})"))
+                    .unwrap_or_default();
+                let label = if repo.relative_path.is_empty() || repo.relative_path == "." {
+                    format!("{}{branch_suffix}", repo.name)
+                } else {
+                    format!("{}{branch_suffix}", repo.relative_path)
+                };
+                ChangesReviewMenuOption {
+                    value: repo.repository_root.clone(),
+                    label,
+                    selected,
+                    disabled: false,
+                }
+            })
+            .collect();
+
+        let branches = snap
+            .branches
+            .iter()
+            .map(|b| {
+                let mut label = b.name.clone();
+                if let (Some(ahead), Some(behind)) = (b.ahead_of_upstream, b.behind_upstream)
+                    && (ahead > 0 || behind > 0)
+                {
+                    label.push_str(&format!(" ↑{ahead} ↓{behind}"));
+                }
+                ChangesReviewMenuOption {
+                    value: b.name.clone(),
+                    label,
+                    selected: b.is_current || b.name == snap.branch,
+                    disabled: false,
+                }
+            })
+            .collect();
+
+        let (target_label, targets) = match snap.scope {
+            ChangesScope::Committed => {
+                let mut opts: Vec<ChangesReviewMenuOption> = snap
+                    .commits
+                    .iter()
+                    .map(|c| {
+                        let subj: String = c.subject.chars().take(36).collect();
+                        ChangesReviewMenuOption {
+                            value: format!("commit:{}", c.id),
+                            label: format!("{} · {subj}", c.short_id),
+                            selected: snap.selected_commit_id.as_deref() == Some(c.id.as_str()),
+                            disabled: false,
+                        }
+                    })
+                    .collect();
+                if snap.next_commit_offset.is_some() {
+                    opts.push(ChangesReviewMenuOption {
+                        value: "load_more".to_owned(),
+                        label: "Load more commits…".to_owned(),
+                        selected: false,
+                        disabled: false,
+                    });
+                }
+                let lbl = snap
+                    .commits
+                    .iter()
+                    .find(|c| snap.selected_commit_id.as_deref() == Some(c.id.as_str()))
+                    .map(|c| c.short_id.clone())
+                    .unwrap_or_else(|| "Commit".to_owned());
+                (lbl, opts)
+            }
+            ChangesScope::Branch => {
+                let opts = snap
+                    .branches
+                    .iter()
+                    .map(|b| ChangesReviewMenuOption {
+                        value: format!("base:{}", b.name),
+                        label: b.name.clone(),
+                        selected: snap.base_branch.as_deref() == Some(b.name.as_str()),
+                        disabled: false,
+                    })
+                    .collect();
+                let lbl = snap
+                    .base_branch
+                    .clone()
+                    .unwrap_or_else(|| "Base branch".to_owned());
+                (lbl, opts)
+            }
+            ChangesScope::LastTurn => {
+                let opts = snap
+                    .session_turns
+                    .iter()
+                    .map(|t| ChangesReviewMenuOption {
+                        value: format!("turn:{}", t.turn_id),
+                        label: t.label.clone(),
+                        selected: snap.selected_turn_id.as_deref() == Some(t.turn_id.as_str()),
+                        disabled: false,
+                    })
+                    .collect();
+                let lbl = snap
+                    .session_turns
+                    .iter()
+                    .find(|t| snap.selected_turn_id.as_deref() == Some(t.turn_id.as_str()))
+                    .map(|t| t.label.clone())
+                    .unwrap_or_else(|| "Turn".to_owned());
+                (lbl, opts)
+            }
+            ChangesScope::Uncommitted | ChangesScope::Unstaged | ChangesScope::Staged => {
+                ("—".to_owned(), Vec::new())
+            }
+        };
+
+        let files: Vec<ChangesReviewFileRow> = snap
+            .files
+            .iter()
+            .map(|f| Self::format_file_row(f, snap.checked_commit_paths.contains(&f.path)))
+            .collect();
+        let commit_candidates: Vec<ChangesReviewFileRow> = snap
+            .uncommitted_files
+            .iter()
+            .map(|f| Self::format_file_row(f, snap.checked_commit_paths.contains(&f.path)))
+            .collect();
+
+        let counts_label = if matches!(status, ChangesReviewStatusKind::Ready) {
+            format!(
+                "{} {} (+{} -{})",
+                files.len(),
+                if files.len() == 1 { "file" } else { "files" },
+                snap.total_additions,
+                snap.total_deletions
+            )
+        } else {
+            "Changes".to_owned()
+        };
+
+        let banner_notice = snap.mutation_notice.clone().or_else(|| {
+            if !matches!(status, ChangesReviewStatusKind::Empty(_)) {
+                snap.scope_notice.clone()
+            } else {
+                None
+            }
+        });
+
+        ChangesReviewViewModel {
+            connection_id: snap.connection_id,
+            workspace_id: snap.workspace_id,
+            status,
+            repository_label: snap.selected_repository_name,
+            repositories,
+            branch_label: snap.branch,
+            branches,
+            scope: Self::map_scope_to_view(snap.scope),
+            scope_label: snap.scope.title().to_owned(),
+            target_label,
+            targets,
+            comparison_label: snap.comparison_label,
+            counts_label,
+            layout: Self::map_layout_to_view(snap.diff_layout),
+            files,
+            commit_candidates,
+            selected_path: snap.selected_file_path,
+            diff_revision: snap.diff_revision,
+            diff_text: snap.selected_file_diff,
+            selected_is_binary: snap.selected_file_is_binary,
+            can_change_branch: snap.can_change_branch,
+            can_commit: snap.can_commit,
+            banner_notice,
+            banner_error: snap.mutation_error,
         }
     }
 }
@@ -95,10 +347,11 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
         let Some(ws) = workbench.workspace_binding() else {
             return;
         };
-        let model = Self::view_model(&ws);
+        Self::sync_session_turns(workbench, &ws);
+        let model = Self::review_view_model(&ws);
         self.surface
             .set_diff_context_lines(workbench.diff_context_lines());
-        self.surface.sync(host, &model, width_mode);
+        self.surface.sync_review(host, &model, width_mode);
     }
 
     fn handle_actions(
@@ -110,26 +363,47 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
         let Some(ws) = workbench.workspace_binding() else {
             return;
         };
-        let model = Self::view_model(&ws);
-        let active_session = workbench
-            .run_binding()
-            .and_then(|r| r.current_scope())
-            .map(|s| s.session_id);
+        let model = Self::review_view_model(&ws);
 
-        for intent in self.surface.handle_actions(host, &model, &records) {
+        for intent in self.surface.handle_review_actions(host, &model, &records) {
             match intent {
-                ChangesIntent::SelectMode(idx) => {
-                    let mode = if idx == 1 {
-                        ChangesViewMode::TurnChanges
-                    } else {
-                        ChangesViewMode::WorkingTree
-                    };
-                    ws.set_changes_mode(mode, active_session.as_deref());
+                ChangesReviewIntent::SelectRepository(root) => {
+                    let _ = ws.select_repository_blocking(&root);
                 }
-                ChangesIntent::SelectFile(path) => {
+                ChangesReviewIntent::SwitchBranch(name) => {
+                    let _ = ws.switch_branch_blocking(&name);
+                }
+                ChangesReviewIntent::CreateBranch(name) => {
+                    let _ = ws.create_branch_blocking(&name);
+                }
+                ChangesReviewIntent::SelectScope(scope) => {
+                    let _ = ws.set_review_scope_blocking(Self::map_scope_from_view(scope));
+                }
+                ChangesReviewIntent::SelectCommit(id) => {
+                    let _ = ws.select_commit_blocking(&id);
+                }
+                ChangesReviewIntent::LoadMoreCommits => {
+                    let _ = ws.load_more_commits_blocking();
+                }
+                ChangesReviewIntent::SelectBaseBranch(branch) => {
+                    let _ = ws.select_base_branch_blocking(&branch);
+                }
+                ChangesReviewIntent::SelectTurn(turn_id) => {
+                    let _ = ws.select_turn_blocking(&turn_id);
+                }
+                ChangesReviewIntent::SelectLayout(layout) => {
+                    ws.set_diff_layout(Self::map_layout_from_view(layout));
+                }
+                ChangesReviewIntent::SelectFile(path) => {
                     ws.select_change_and_load_diff(path);
                 }
-                ChangesIntent::QuoteDiff {
+                ChangesReviewIntent::SetCommitPathChecked { path, checked } => {
+                    ws.set_commit_path_checked(&path, checked);
+                }
+                ChangesReviewIntent::CommitChecked { message } => {
+                    let _ = ws.commit_checked_paths_blocking(&message);
+                }
+                ChangesReviewIntent::QuoteDiff {
                     path,
                     revision,
                     excerpt,
@@ -166,8 +440,8 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
                         }
                     }
                 }
-                ChangesIntent::Commit { message } => {
-                    let _ = ws.commit_selected(&message);
+                ChangesReviewIntent::Refresh => {
+                    let _ = ws.refresh_git_review_blocking();
                 }
             }
         }
