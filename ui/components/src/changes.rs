@@ -888,14 +888,15 @@ impl WorkspaceChangesSurface {
             .iter()
             .filter(|f| f.checked_for_commit)
             .count();
+        let next_toggle_label =
+            format!("Files ({checked_count}/{})", model.commit_candidates.len());
         if let Some(btn) = host
             .get_mut(CHANGES_COMMIT_TOGGLE_BTN_ID)
             .and_then(|c| c.component_mut::<Button>())
         {
-            btn.set_label(format!(
-                "Files ({checked_count}/{})",
-                model.commit_candidates.len()
-            ));
+            if btn.label() != next_toggle_label {
+                btn.set_label(next_toggle_label);
+            }
             btn.set_disabled(model.commit_candidates.is_empty());
         }
 
