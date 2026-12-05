@@ -1,23 +1,25 @@
-//! Workspace Changes surface aligned with Tekes Review: `Working Tree` vs `Turn Changes`,
-//! native `DiffView` unified diff rendering via `RichDocument::from_diff`, Diff citation,
-//! and capability-gated Git commit controls.
+//! Workspace Changes surface aligned with Tekes Review: multi-repository selector,
+//! comparison scopes (`Last Turn`, `Uncommitted`, `Unstaged`, `Staged`, `Committed`, `Branch`),
+//! `Unified` / `Split` / `Stacked` diff layouts, branch switch/create, and selective file commit.
 
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
-use crate::ui_helpers::{icon_button, icon_row, label_text};
+use crate::ui_helpers::{card_panel, icon_button, icon_row, label_text, secondary_text};
 use std::collections::BTreeMap;
 use tekes_ui_controls::{
-    ButtonVariant, ScrollArea,
+    ButtonVariant, CheckState, ScrollArea,
     composition::{
-        Button, ComponentId, Content, ContentActionKind, ContentActionPayload, ContentActionRecord,
-        ContentHost, ListDisplayUpdate, ListIntentKind, ListRowDisplay, RichContent, RichDocument,
-        ScrollContent, SegmentedControlContent, SelectableListContent, StackContent, TextContent,
-        TextFieldContent,
+        Button, CheckboxContent, ComponentId, Content, ContentActionKind, ContentActionPayload,
+        ContentActionRecord, ContentHost, ListDisplayUpdate, ListIntentKind, ListRowDisplay,
+        MenuContent, MenuEntry, RichContent, RichDocument, ScrollContent, SegmentedControlContent,
+        SelectableListContent, SplitViewConfig, SplitViewConstruction, SplitViewContent,
+        SplitViewSlotIds, StackContent, TextContent, TextFieldContent,
     },
     extended::{
-        DiffKind, DiffLine, DiffView, KeyedListItem, KeyedListSnapshot, ListBudget, ListDatasetKey,
-        ListItemKey,
+        Axis, DiffKind, DiffLine, DiffView, KeyedListItem, KeyedListSnapshot, ListBudget,
+        ListDatasetKey, ListItemKey,
     },
+    layout::Insets,
 };
 use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
 
@@ -55,17 +57,125 @@ pub enum ChangesIntent {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChangesReviewScopeKind {
+    LastTurn,
+    #[default]
+    Uncommitted,
+    Unstaged,
+    Staged,
+    Committed,
+    Branch,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChangesReviewDiffLayout {
+    #[default]
+    Unified,
+    SideBySide,
+    Stacked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangesReviewStatusKind {
+    Loading,
+    NotRepository(String),
+    Ready,
+    Empty(String),
+    Unavailable(String),
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangesReviewMenuOption {
+    pub value: String,
+    pub label: String,
+    pub selected: bool,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangesReviewFileRow {
+    pub path: String,
+    pub label: String,
+    pub is_binary: bool,
+    pub checked_for_commit: bool,
+    pub is_conflict: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangesReviewViewModel {
+    pub connection_id: String,
+    pub workspace_id: String,
+    pub status: ChangesReviewStatusKind,
+    pub repository_label: String,
+    pub repositories: Vec<ChangesReviewMenuOption>,
+    pub branch_label: String,
+    pub branches: Vec<ChangesReviewMenuOption>,
+    pub scope: ChangesReviewScopeKind,
+    pub scope_label: String,
+    pub target_label: String,
+    pub targets: Vec<ChangesReviewMenuOption>,
+    pub comparison_label: String,
+    pub counts_label: String,
+    pub layout: ChangesReviewDiffLayout,
+    pub files: Vec<ChangesReviewFileRow>,
+    pub commit_candidates: Vec<ChangesReviewFileRow>,
+    pub selected_path: Option<String>,
+    pub diff_revision: String,
+    pub diff_text: String,
+    pub selected_is_binary: bool,
+    pub can_change_branch: bool,
+    pub can_commit: bool,
+    pub banner_notice: Option<String>,
+    pub banner_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangesReviewIntent {
+    SelectRepository(String),
+    SwitchBranch(String),
+    CreateBranch(String),
+    SelectScope(ChangesReviewScopeKind),
+    SelectCommit(String),
+    LoadMoreCommits,
+    SelectBaseBranch(String),
+    SelectTurn(String),
+    SelectLayout(ChangesReviewDiffLayout),
+    SelectFile(String),
+    SetCommitPathChecked {
+        path: String,
+        checked: bool,
+    },
+    CommitChecked {
+        message: String,
+    },
+    QuoteDiff {
+        path: String,
+        revision: String,
+        excerpt: String,
+    },
+    Refresh,
+}
+
 #[derive(Debug)]
 pub struct WorkspaceChangesSurface {
     next_key: u64,
     dataset_gen: u64,
-    last_workspace_id: String,
+    last_workspace_key: String,
     path_to_key: BTreeMap<String, ListItemKey>,
     key_to_path: BTreeMap<ListItemKey, String>,
     last_list_sig: String,
     last_diff_sig: String,
+    last_controls_sig: String,
+    last_drawer_sig: String,
+    last_body_mode_sig: String,
     diff_revision_counter: u64,
     diff_context_lines: usize,
+    branch_form_open: bool,
+    commit_drawer_open: bool,
+    checkbox_paths: Vec<String>,
+    last_cleared_notice: Option<String>,
 }
 
 impl Default for WorkspaceChangesSurface {
@@ -79,13 +189,20 @@ impl WorkspaceChangesSurface {
         Self {
             next_key: 1,
             dataset_gen: 3,
-            last_workspace_id: String::new(),
+            last_workspace_key: String::new(),
             path_to_key: BTreeMap::new(),
             key_to_path: BTreeMap::new(),
             last_list_sig: String::new(),
             last_diff_sig: String::new(),
+            last_controls_sig: String::new(),
+            last_drawer_sig: String::new(),
+            last_body_mode_sig: String::new(),
             diff_revision_counter: 1,
             diff_context_lines: 3,
+            branch_form_open: false,
+            commit_drawer_open: false,
+            checkbox_paths: Vec::new(),
+            last_cleared_notice: None,
         }
     }
 
@@ -106,29 +223,9 @@ impl WorkspaceChangesSurface {
         }
     }
 
-    pub fn build_content() -> Content {
-        let quote_btn = icon_button(
-            CHANGES_QUOTE_ICON_ID,
-            "tekes-quote",
-            "Quote diff to conversation",
-        );
-        let header_row = StackContent::horizontal(
-            Spacing::Tight.value(),
-            vec![
-                Content::new(CHANGES_HEADER_ID, label_text("Changes")),
-                Content::new(CHANGES_QUOTE_BTN_ID, quote_btn),
-            ],
-        )
-        .with_flexible_child(CHANGES_HEADER_ID)
-        .into_content_with_distribution(CHANGES_HEADER_ROW_ID, MainAxisDistribution::SpaceBetween);
-
-        let mode_seg = SegmentedControlContent::new(
-            "Changes view",
-            vec!["Working Tree".into(), "Turn Changes".into()],
-        );
-
+    fn build_files_list_scroll(dataset: ListDatasetKey) -> Content {
         let initial_snap = KeyedListSnapshot {
-            dataset: ListDatasetKey(3),
+            dataset,
             items: Vec::new(),
             display_items: Vec::new(),
         };
@@ -142,21 +239,172 @@ impl WorkspaceChangesSurface {
         .expect("empty changes list");
         list.set_navigation_layout(true);
         list.set_navigation_selection_fill_only(true);
-        let list_scroll = ScrollContent::new(
+        let scroll = ScrollContent::new(
             ScrollArea::default(),
             Content::new(CHANGES_FILES_LIST_ID, list),
         )
         .scrollbar(true)
-        .with_viewport_height(Some(112.0));
+        .with_viewport_height(Some(104.0));
+        Content::new(CHANGES_FILES_SCROLL_ID, scroll)
+    }
 
-        let diff_doc = RichDocument::from_diff(&DiffView::default());
-        let diff_rich =
-            RichContent::new("workspace-diff", 1, diff_doc).expect("valid diff RichContent");
+    fn build_unified_diff_scroll(doc: RichDocument) -> Content {
+        let diff_rich = RichContent::new("workspace-diff", 1, doc).expect("valid diff RichContent");
         let diff_scroll = ScrollContent::new(
             ScrollArea::default(),
             Content::new(CHANGES_DIFF_RICH_ID, diff_rich),
         )
         .scrollbar(true);
+        Content::new(CHANGES_DIFF_SCROLL_ID, diff_scroll)
+    }
+
+    fn build_split_diff_view(
+        axis: Axis,
+        left_doc: RichDocument,
+        right_doc: RichDocument,
+    ) -> Content {
+        let left_rich =
+            RichContent::new("workspace-diff-left", 1, left_doc).expect("valid left RichContent");
+        let right_rich = RichContent::new("workspace-diff-right", 1, right_doc)
+            .expect("valid right RichContent");
+        let left_scroll = Content::new(
+            CHANGES_DIFF_LEFT_SCROLL_ID,
+            ScrollContent::new(
+                ScrollArea::default(),
+                Content::new(CHANGES_DIFF_LEFT_RICH_ID, left_rich),
+            )
+            .scrollbar(true),
+        );
+        let right_scroll = Content::new(
+            CHANGES_DIFF_RIGHT_SCROLL_ID,
+            ScrollContent::new(
+                ScrollArea::default(),
+                Content::new(CHANGES_DIFF_RIGHT_RICH_ID, right_rich),
+            )
+            .scrollbar(true),
+        );
+        let split = SplitViewContent::try_new(SplitViewConstruction {
+            config: SplitViewConfig {
+                axis,
+                ratio: 0.5,
+                divider: 1.0,
+                min_pane: 0.0,
+                collapsed: None,
+            },
+            slots: SplitViewSlotIds {
+                leading: CHANGES_SPLIT_LEAD_ID,
+                trailing: CHANGES_SPLIT_TRAIL_ID,
+                divider: CHANGES_SPLIT_DIVIDER_ID,
+            },
+            leading: left_scroll,
+            trailing: right_scroll,
+            budget: 256 * 1024,
+        })
+        .expect("valid SplitViewContent for diff");
+        Content::new(CHANGES_DIFF_SPLIT_ID, split)
+    }
+
+    pub fn build_content() -> Content {
+        let mut repo_menu = MenuContent::new("Repository ▾", Vec::<String>::new());
+        repo_menu.set_trigger_variant(ButtonVariant::Panel);
+        repo_menu.set_trigger_transparent_chrome(true);
+        repo_menu.set_trigger_accessible_name(Some("Repository".to_owned()));
+
+        let mut branch_menu = MenuContent::new("Branch ▾", Vec::<String>::new());
+        branch_menu.set_trigger_variant(ButtonVariant::Panel);
+        branch_menu.set_trigger_transparent_chrome(true);
+        branch_menu.set_trigger_accessible_name(Some("Branch".to_owned()));
+
+        let refresh_btn = icon_button(CHANGES_REFRESH_ICON_ID, "tekes-refresh", "Refresh review");
+        let quote_btn = icon_button(
+            CHANGES_QUOTE_ICON_ID,
+            "tekes-quote",
+            "Quote diff to conversation",
+        );
+
+        let header_row = StackContent::horizontal(
+            Spacing::Tight.value(),
+            vec![
+                Content::new(CHANGES_REPO_MENU_ID, repo_menu),
+                Content::new(CHANGES_BRANCH_MENU_ID, branch_menu),
+                Content::new(CHANGES_HEADER_ID, label_text("Changes")),
+                Content::new(CHANGES_REFRESH_BTN_ID, refresh_btn),
+                Content::new(CHANGES_QUOTE_BTN_ID, quote_btn),
+            ],
+        )
+        .with_flexible_child(CHANGES_HEADER_ID)
+        .into_content_with_distribution(CHANGES_HEADER_ROW_ID, MainAxisDistribution::SpaceBetween);
+
+        let mut scope_menu = MenuContent::new("Uncommitted ▾", Vec::<String>::new());
+        scope_menu.set_trigger_variant(ButtonVariant::Panel);
+        scope_menu.set_trigger_transparent_chrome(true);
+        scope_menu.set_trigger_accessible_name(Some("Review scope".to_owned()));
+
+        let mut target_menu = MenuContent::new("Target ▾", Vec::<String>::new());
+        target_menu.set_trigger_variant(ButtonVariant::Panel);
+        target_menu.set_trigger_transparent_chrome(true);
+        target_menu.set_trigger_accessible_name(Some("Comparison target".to_owned()));
+
+        let scope_row = Content::new(
+            CHANGES_SCOPE_ROW_ID,
+            StackContent::horizontal(
+                Spacing::Tight.value(),
+                vec![
+                    Content::new(CHANGES_SCOPE_MENU_ID, scope_menu),
+                    Content::new(CHANGES_TARGET_MENU_ID, target_menu),
+                    Content::new(CHANGES_COMPARISON_TEXT_ID, secondary_text("")),
+                ],
+            )
+            .with_flexible_child(CHANGES_COMPARISON_TEXT_ID),
+        );
+
+        let layout_seg = SegmentedControlContent::new(
+            "Diff layout",
+            vec!["Unified".into(), "Split".into(), "Stacked".into()],
+        );
+        let mut new_branch_btn = Button::new("New Branch");
+        new_branch_btn.set_variant(ButtonVariant::Panel);
+        let mut commit_toggle_btn = Button::new("Commit files");
+        commit_toggle_btn.set_variant(ButtonVariant::Panel);
+
+        let meta_row = StackContent::horizontal(
+            Spacing::Tight.value(),
+            vec![
+                Content::new(CHANGES_LAYOUT_SEG_ID, layout_seg),
+                Content::new(CHANGES_NEW_BRANCH_BTN_ID, new_branch_btn),
+                Content::new(CHANGES_COMMIT_TOGGLE_BTN_ID, commit_toggle_btn),
+            ],
+        )
+        .into_content_with_distribution(CHANGES_META_ROW_ID, MainAxisDistribution::SpaceBetween);
+
+        let controls_slot = Content::new(
+            CHANGES_CONTROLS_SLOT_ID,
+            StackContent::vertical(Spacing::Tight.value(), Vec::new()),
+        );
+        let drawer_slot = Content::new(
+            CHANGES_COMMIT_DRAWER_SLOT_ID,
+            StackContent::vertical(Spacing::Tight.value(), Vec::new()),
+        );
+
+        let diff_slot = Content::new(
+            CHANGES_DIFF_SLOT_ID,
+            StackContent::vertical(
+                Spacing::Tight.value(),
+                vec![Self::build_unified_diff_scroll(RichDocument::from_diff(
+                    &DiffView::default(),
+                ))],
+            )
+            .with_flexible_child(CHANGES_DIFF_SCROLL_ID),
+        );
+
+        let body_slot = Content::new(
+            CHANGES_BODY_SLOT_ID,
+            StackContent::vertical(
+                Spacing::Tight.value(),
+                vec![Self::build_files_list_scroll(ListDatasetKey(3)), diff_slot],
+            )
+            .with_flexible_child(CHANGES_DIFF_SLOT_ID),
+        );
 
         let mut commit_input = TextFieldContent::new("Commit message", "");
         commit_input.show_metadata = false;
@@ -179,16 +427,18 @@ impl WorkspaceChangesSurface {
         Content::new(
             CHANGES_ROOT_ID,
             StackContent::vertical(
-                Spacing::Regular.value(),
+                Spacing::Tight.value(),
                 vec![
                     header_row,
-                    Content::new(CHANGES_MODE_SEG_ID, mode_seg),
-                    Content::new(CHANGES_FILES_SCROLL_ID, list_scroll),
-                    Content::new(CHANGES_DIFF_SCROLL_ID, diff_scroll),
+                    scope_row,
+                    meta_row,
+                    controls_slot,
+                    drawer_slot,
+                    body_slot,
                     commit_row,
                 ],
             )
-            .with_flexible_child(CHANGES_DIFF_SCROLL_ID),
+            .with_flexible_child(CHANGES_BODY_SLOT_ID),
         )
     }
 
@@ -271,14 +521,820 @@ impl WorkspaceChangesSurface {
         DiffView { lines }
     }
 
+    pub fn parse_split_diff(diff_text: &str, context_lines: usize) -> (DiffView, DiffView) {
+        let unified = Self::parse_unified_diff(diff_text, context_lines);
+        if diff_text.trim().is_empty() {
+            return (
+                DiffView {
+                    lines: vec![DiffLine {
+                        kind: DiffKind::Equal,
+                        text: "No original diff.".to_owned(),
+                    }],
+                },
+                DiffView {
+                    lines: vec![DiffLine {
+                        kind: DiffKind::Equal,
+                        text: "No modified diff.".to_owned(),
+                    }],
+                },
+            );
+        }
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut removed_run: Vec<String> = Vec::new();
+        let mut added_run: Vec<String> = Vec::new();
+
+        let flush_runs = |l: &mut Vec<DiffLine>,
+                          r: &mut Vec<DiffLine>,
+                          rem: &mut Vec<String>,
+                          add: &mut Vec<String>| {
+            let max_len = rem.len().max(add.len());
+            for i in 0..max_len {
+                if let Some(s) = rem.get(i) {
+                    l.push(DiffLine {
+                        kind: DiffKind::Removed,
+                        text: s.clone(),
+                    });
+                } else {
+                    l.push(DiffLine {
+                        kind: DiffKind::Equal,
+                        text: String::new(),
+                    });
+                }
+                if let Some(s) = add.get(i) {
+                    r.push(DiffLine {
+                        kind: DiffKind::Added,
+                        text: s.clone(),
+                    });
+                } else {
+                    r.push(DiffLine {
+                        kind: DiffKind::Equal,
+                        text: String::new(),
+                    });
+                }
+            }
+            rem.clear();
+            add.clear();
+        };
+
+        for line in unified.lines {
+            match line.kind {
+                DiffKind::Removed => removed_run.push(line.text),
+                DiffKind::Added => added_run.push(line.text),
+                DiffKind::Equal => {
+                    flush_runs(&mut left, &mut right, &mut removed_run, &mut added_run);
+                    left.push(DiffLine {
+                        kind: DiffKind::Equal,
+                        text: line.text.clone(),
+                    });
+                    right.push(DiffLine {
+                        kind: DiffKind::Equal,
+                        text: line.text,
+                    });
+                }
+            }
+        }
+        flush_runs(&mut left, &mut right, &mut removed_run, &mut added_run);
+        (DiffView { lines: left }, DiffView { lines: right })
+    }
+
+    fn sync_menu(
+        host: &mut ContentHost,
+        id: ComponentId,
+        trigger_label: &str,
+        options: &[ChangesReviewMenuOption],
+        force_disabled: bool,
+    ) {
+        let Some(menu) = host
+            .get_mut(id)
+            .and_then(|c| c.component_mut::<MenuContent>())
+        else {
+            return;
+        };
+        let entries: Vec<MenuEntry> = options
+            .iter()
+            .map(|opt| MenuEntry::Item {
+                value: opt.value.clone(),
+                label: opt.label.clone(),
+                checked: Some(opt.selected),
+                disabled: opt.disabled,
+            })
+            .collect();
+        let _ = menu.set_entries(entries);
+        menu.set_trigger_label(format!("{trigger_label} ▾"));
+        menu.set_disabled(force_disabled || options.is_empty());
+    }
+
+    fn scope_menu_options(active: ChangesReviewScopeKind) -> Vec<ChangesReviewMenuOption> {
+        let items = [
+            (
+                ChangesReviewScopeKind::LastTurn,
+                "scope:last_turn",
+                "Last Turn",
+            ),
+            (
+                ChangesReviewScopeKind::Uncommitted,
+                "scope:uncommitted",
+                "Uncommitted",
+            ),
+            (
+                ChangesReviewScopeKind::Unstaged,
+                "scope:unstaged",
+                "Unstaged",
+            ),
+            (ChangesReviewScopeKind::Staged, "scope:staged", "Staged"),
+            (
+                ChangesReviewScopeKind::Committed,
+                "scope:committed",
+                "Committed",
+            ),
+            (ChangesReviewScopeKind::Branch, "scope:branch", "Branch"),
+        ];
+        items
+            .into_iter()
+            .map(|(kind, value, label)| ChangesReviewMenuOption {
+                value: value.to_owned(),
+                label: label.to_owned(),
+                selected: kind == active,
+                disabled: false,
+            })
+            .collect()
+    }
+
+    fn sync_diff_slot(&mut self, host: &mut ContentHost, model: &ChangesReviewViewModel) {
+        let layout_mode = if model.selected_is_binary {
+            "binary"
+        } else {
+            match model.layout {
+                ChangesReviewDiffLayout::Unified => "unified",
+                ChangesReviewDiffLayout::SideBySide => "split",
+                ChangesReviewDiffLayout::Stacked => "stacked",
+            }
+        };
+        let diff_sig = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            model.connection_id,
+            model.workspace_id,
+            model.selected_path.as_deref().unwrap_or(""),
+            model.diff_revision,
+            self.diff_context_lines,
+            layout_mode,
+            model.diff_text
+        );
+        if diff_sig == self.last_diff_sig {
+            return;
+        }
+
+        if model.selected_is_binary {
+            let binary_card = card_panel(
+                CHANGES_BINARY_PANEL_ID,
+                Content::new(
+                    CHANGES_BINARY_TEXT_ID,
+                    secondary_text("Binary file changed — text diff unavailable."),
+                ),
+                Insets::new(10.0, 12.0, 10.0, 12.0),
+            );
+            replace_stack_children(host, CHANGES_DIFF_SLOT_ID, vec![binary_card]);
+            if let Some(stack) = host
+                .get_mut(CHANGES_DIFF_SLOT_ID)
+                .and_then(|c| c.component_mut::<StackContent>())
+            {
+                stack.set_flexible_child(Some(CHANGES_BINARY_PANEL_ID));
+            }
+            self.last_diff_sig = diff_sig;
+            return;
+        }
+
+        match model.layout {
+            ChangesReviewDiffLayout::Unified => {
+                let diff_view = Self::parse_unified_diff(&model.diff_text, self.diff_context_lines);
+                let doc = RichDocument::from_diff(&diff_view);
+                let next_rev = self.diff_revision_counter.saturating_add(1);
+                let updated_in_place = host
+                    .get_mut(CHANGES_DIFF_RICH_ID)
+                    .and_then(|c| c.component_mut::<RichContent>())
+                    .is_some_and(|rich| {
+                        let expected = rich.version();
+                        rich.update(&expected, next_rev, doc.clone()).is_ok()
+                    });
+                if !updated_in_place {
+                    replace_stack_children(
+                        host,
+                        CHANGES_DIFF_SLOT_ID,
+                        vec![Self::build_unified_diff_scroll(doc)],
+                    );
+                    if let Some(stack) = host
+                        .get_mut(CHANGES_DIFF_SLOT_ID)
+                        .and_then(|c| c.component_mut::<StackContent>())
+                    {
+                        stack.set_flexible_child(Some(CHANGES_DIFF_SCROLL_ID));
+                    }
+                }
+                self.diff_revision_counter = next_rev;
+                self.last_diff_sig = diff_sig;
+            }
+            ChangesReviewDiffLayout::SideBySide | ChangesReviewDiffLayout::Stacked => {
+                let axis = match model.layout {
+                    ChangesReviewDiffLayout::SideBySide => Axis::Horizontal,
+                    ChangesReviewDiffLayout::Stacked => Axis::Vertical,
+                    ChangesReviewDiffLayout::Unified => Axis::Horizontal,
+                };
+                let (left_view, right_view) =
+                    Self::parse_split_diff(&model.diff_text, self.diff_context_lines);
+                let left_doc = RichDocument::from_diff(&left_view);
+                let right_doc = RichDocument::from_diff(&right_view);
+                let next_rev = self.diff_revision_counter.saturating_add(1);
+                let same_axis = host
+                    .get(CHANGES_DIFF_SPLIT_ID)
+                    .and_then(|c| c.component::<SplitViewContent>())
+                    .and_then(|sv| sv.config())
+                    .is_some_and(|cfg| cfg.axis == axis);
+                let updated_in_place = if same_axis {
+                    let left_ok = host
+                        .get_mut(CHANGES_DIFF_LEFT_RICH_ID)
+                        .and_then(|c| c.component_mut::<RichContent>())
+                        .is_some_and(|rich| {
+                            let expected = rich.version();
+                            rich.update(&expected, next_rev, left_doc.clone()).is_ok()
+                        });
+                    let right_ok = host
+                        .get_mut(CHANGES_DIFF_RIGHT_RICH_ID)
+                        .and_then(|c| c.component_mut::<RichContent>())
+                        .is_some_and(|rich| {
+                            let expected = rich.version();
+                            rich.update(&expected, next_rev, right_doc.clone()).is_ok()
+                        });
+                    left_ok && right_ok
+                } else {
+                    false
+                };
+                if !updated_in_place {
+                    replace_stack_children(
+                        host,
+                        CHANGES_DIFF_SLOT_ID,
+                        vec![Self::build_split_diff_view(axis, left_doc, right_doc)],
+                    );
+                    if let Some(stack) = host
+                        .get_mut(CHANGES_DIFF_SLOT_ID)
+                        .and_then(|c| c.component_mut::<StackContent>())
+                    {
+                        stack.set_flexible_child(Some(CHANGES_DIFF_SPLIT_ID));
+                    }
+                }
+                self.diff_revision_counter = next_rev;
+                self.last_diff_sig = diff_sig;
+            }
+        }
+    }
+
+    pub fn sync_review(
+        &mut self,
+        host: &mut ContentHost,
+        model: &ChangesReviewViewModel,
+        _width_mode: ResponsiveWidthMode,
+    ) {
+        let workspace_key = format!(
+            "{}|{}|{}",
+            model.connection_id, model.workspace_id, model.repository_label
+        );
+        if self.last_workspace_key != workspace_key {
+            self.last_workspace_key = workspace_key;
+            self.dataset_gen = self.dataset_gen.saturating_add(1);
+            self.path_to_key.clear();
+            self.key_to_path.clear();
+            self.last_list_sig.clear();
+            self.last_diff_sig.clear();
+            self.last_controls_sig.clear();
+            self.last_drawer_sig.clear();
+            self.last_body_mode_sig.clear();
+            self.branch_form_open = false;
+            self.commit_drawer_open = false;
+        }
+
+        if let Some(header) = host
+            .get_mut(CHANGES_HEADER_ID)
+            .and_then(|c| c.component_mut::<TextContent>())
+        {
+            let text = if model.counts_label.trim().is_empty() {
+                "Changes".to_owned()
+            } else {
+                model.counts_label.clone()
+            };
+            header.set_text(text);
+        }
+
+        if let Some(comp) = host
+            .get_mut(CHANGES_COMPARISON_TEXT_ID)
+            .and_then(|c| c.component_mut::<TextContent>())
+        {
+            comp.set_text(model.comparison_label.clone());
+        }
+
+        let non_repo_or_unavail = matches!(
+            model.status,
+            ChangesReviewStatusKind::NotRepository(_) | ChangesReviewStatusKind::Unavailable(_)
+        );
+        Self::sync_menu(
+            host,
+            CHANGES_REPO_MENU_ID,
+            &model.repository_label,
+            &model.repositories,
+            model.repositories.is_empty(),
+        );
+        Self::sync_menu(
+            host,
+            CHANGES_BRANCH_MENU_ID,
+            &model.branch_label,
+            &model.branches,
+            non_repo_or_unavail || model.branches.is_empty(),
+        );
+        let scope_options = Self::scope_menu_options(model.scope);
+        Self::sync_menu(
+            host,
+            CHANGES_SCOPE_MENU_ID,
+            &model.scope_label,
+            &scope_options,
+            matches!(model.status, ChangesReviewStatusKind::NotRepository(_)),
+        );
+        Self::sync_menu(
+            host,
+            CHANGES_TARGET_MENU_ID,
+            &model.target_label,
+            &model.targets,
+            model.targets.is_empty(),
+        );
+
+        if let Some(seg) = host
+            .get_mut(CHANGES_LAYOUT_SEG_ID)
+            .and_then(|c| c.component_mut::<SegmentedControlContent>())
+        {
+            let idx = match model.layout {
+                ChangesReviewDiffLayout::Unified => 0,
+                ChangesReviewDiffLayout::SideBySide => 1,
+                ChangesReviewDiffLayout::Stacked => 2,
+            };
+            let _ = seg.set_selected(idx);
+        }
+
+        if let Some(btn) = host
+            .get_mut(CHANGES_NEW_BRANCH_BTN_ID)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            btn.set_disabled(!model.can_change_branch);
+        }
+
+        let checked_count = model
+            .commit_candidates
+            .iter()
+            .filter(|f| f.checked_for_commit)
+            .count();
+        if let Some(btn) = host
+            .get_mut(CHANGES_COMMIT_TOGGLE_BTN_ID)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            btn.set_label(format!(
+                "Files ({checked_count}/{})",
+                model.commit_candidates.len()
+            ));
+            btn.set_disabled(model.commit_candidates.is_empty());
+        }
+
+        if !model.can_change_branch {
+            self.branch_form_open = false;
+        }
+        if model.commit_candidates.is_empty() {
+            self.commit_drawer_open = false;
+        }
+
+        let banner_text = model
+            .banner_error
+            .as_deref()
+            .map(|e| format!("Error: {e}"))
+            .or_else(|| model.banner_notice.clone());
+        let controls_sig = format!(
+            "{:?}|branch_open={}|can_branch={}",
+            banner_text, self.branch_form_open, model.can_change_branch
+        );
+        if controls_sig != self.last_controls_sig {
+            self.last_controls_sig = controls_sig;
+            let mut slot_children = Vec::new();
+            if let Some(msg) = banner_text {
+                slot_children.push(card_panel(
+                    CHANGES_BANNER_PANEL_ID,
+                    Content::new(
+                        CHANGES_BANNER_STACK_ID,
+                        StackContent::vertical(
+                            Spacing::Tight.value(),
+                            vec![Content::new(CHANGES_BANNER_TEXT_ID, secondary_text(msg))],
+                        ),
+                    ),
+                    Insets::new(6.0, 8.0, 6.0, 8.0),
+                ));
+            }
+            if self.branch_form_open && model.can_change_branch {
+                let mut branch_input = TextFieldContent::new("Branch name", "");
+                branch_input.show_metadata = false;
+                branch_input.set_placeholder(Some("feature/branch-name".to_owned()));
+                let mut create_btn = Button::new("Create");
+                create_btn.set_variant(ButtonVariant::Primary);
+                let mut cancel_btn = Button::new("Cancel");
+                cancel_btn.set_variant(ButtonVariant::Panel);
+                slot_children.push(Content::new(
+                    CHANGES_BRANCH_ROW_ID,
+                    StackContent::horizontal(
+                        Spacing::Tight.value(),
+                        vec![
+                            Content::new(CHANGES_BRANCH_INPUT_ID, branch_input),
+                            Content::new(CHANGES_BRANCH_CREATE_BTN_ID, create_btn),
+                            Content::new(CHANGES_BRANCH_CANCEL_BTN_ID, cancel_btn),
+                        ],
+                    )
+                    .with_flexible_child(CHANGES_BRANCH_INPUT_ID),
+                ));
+            }
+            replace_stack_children(host, CHANGES_CONTROLS_SLOT_ID, slot_children);
+        }
+
+        let mut drawer_sig = format!("open={}|", self.commit_drawer_open);
+        for c in &model.commit_candidates {
+            drawer_sig.push_str(&format!(
+                "{}:{}:{}|",
+                c.path, c.checked_for_commit, c.is_conflict
+            ));
+        }
+        if drawer_sig != self.last_drawer_sig {
+            self.last_drawer_sig = drawer_sig;
+            if self.commit_drawer_open && !model.commit_candidates.is_empty() {
+                self.checkbox_paths = model
+                    .commit_candidates
+                    .iter()
+                    .map(|c| c.path.clone())
+                    .collect();
+                let mut checkboxes = Vec::with_capacity(model.commit_candidates.len());
+                for (idx, row) in model.commit_candidates.iter().enumerate() {
+                    let state = if row.checked_for_commit {
+                        CheckState::Checked
+                    } else {
+                        CheckState::Unchecked
+                    };
+                    let mut label = row.label.clone();
+                    if row.is_conflict {
+                        label.push_str(" [conflict]");
+                    }
+                    let mut cb = CheckboxContent::new(label, state);
+                    cb.set_availability(row.is_conflict, false);
+                    checkboxes.push(Content::new(
+                        ComponentId(CHANGES_COMMIT_CHECKBOX_BASE + idx as u64),
+                        cb,
+                    ));
+                }
+                let drawer_scroll = Content::new(
+                    CHANGES_COMMIT_DRAWER_SCROLL_ID,
+                    ScrollContent::new(
+                        ScrollArea::default(),
+                        Content::new(
+                            CHANGES_COMMIT_DRAWER_STACK_ID,
+                            StackContent::vertical(Spacing::Tight.value(), checkboxes),
+                        ),
+                    )
+                    .scrollbar(true)
+                    .with_viewport_height(Some(88.0)),
+                );
+                replace_stack_children(host, CHANGES_COMMIT_DRAWER_SLOT_ID, vec![drawer_scroll]);
+            } else {
+                self.checkbox_paths.clear();
+                replace_stack_children(host, CHANGES_COMMIT_DRAWER_SLOT_ID, Vec::new());
+            }
+        }
+
+        let body_mode_sig = match &model.status {
+            ChangesReviewStatusKind::Ready => "ready".to_owned(),
+            ChangesReviewStatusKind::Loading => "loading".to_owned(),
+            ChangesReviewStatusKind::NotRepository(m) => format!("notrepo:{m}"),
+            ChangesReviewStatusKind::Empty(m) => format!("empty:{m}"),
+            ChangesReviewStatusKind::Unavailable(m) => format!("unavail:{m}"),
+            ChangesReviewStatusKind::Error(m) => format!("error:{m}"),
+        };
+        let is_ready = matches!(model.status, ChangesReviewStatusKind::Ready);
+        if body_mode_sig != self.last_body_mode_sig {
+            self.last_body_mode_sig = body_mode_sig;
+            if is_ready {
+                let files_scroll = Self::build_files_list_scroll(ListDatasetKey(self.dataset_gen));
+                let diff_slot = Content::new(
+                    CHANGES_DIFF_SLOT_ID,
+                    StackContent::vertical(
+                        Spacing::Tight.value(),
+                        vec![Self::build_unified_diff_scroll(RichDocument::from_diff(
+                            &DiffView::default(),
+                        ))],
+                    )
+                    .with_flexible_child(CHANGES_DIFF_SCROLL_ID),
+                );
+                replace_stack_children(host, CHANGES_BODY_SLOT_ID, vec![files_scroll, diff_slot]);
+                if let Some(stack) = host
+                    .get_mut(CHANGES_BODY_SLOT_ID)
+                    .and_then(|c| c.component_mut::<StackContent>())
+                {
+                    stack.set_flexible_child(Some(CHANGES_DIFF_SLOT_ID));
+                }
+                self.last_list_sig.clear();
+                self.last_diff_sig.clear();
+            } else {
+                let (message, show_retry) = match &model.status {
+                    ChangesReviewStatusKind::Loading => ("Loading Git review…".to_owned(), false),
+                    ChangesReviewStatusKind::NotRepository(msg)
+                    | ChangesReviewStatusKind::Empty(msg) => (msg.clone(), false),
+                    ChangesReviewStatusKind::Unavailable(msg)
+                    | ChangesReviewStatusKind::Error(msg) => (msg.clone(), true),
+                    ChangesReviewStatusKind::Ready => (String::new(), false),
+                };
+                let mut stack_children = vec![Content::new(
+                    CHANGES_STATUS_TEXT_ID,
+                    secondary_text(message),
+                )];
+                if show_retry {
+                    let mut retry_btn = Button::new("Retry");
+                    retry_btn.set_variant(ButtonVariant::Panel);
+                    stack_children.push(Content::new(CHANGES_STATUS_RETRY_BTN_ID, retry_btn));
+                }
+                let panel = card_panel(
+                    CHANGES_STATUS_PANEL_ID,
+                    Content::new(
+                        CHANGES_STATUS_STACK_ID,
+                        StackContent::vertical(Spacing::Tight.value(), stack_children),
+                    ),
+                    Insets::new(10.0, 12.0, 10.0, 12.0),
+                );
+                replace_stack_children(host, CHANGES_BODY_SLOT_ID, vec![panel]);
+                if let Some(stack) = host
+                    .get_mut(CHANGES_BODY_SLOT_ID)
+                    .and_then(|c| c.component_mut::<StackContent>())
+                {
+                    stack.set_flexible_child(Some(CHANGES_STATUS_PANEL_ID));
+                }
+            }
+        }
+
+        if is_ready {
+            let mut list_sig = format!("ws:{}|", self.last_workspace_key);
+            let mut list_items = Vec::with_capacity(model.files.len());
+            let mut display_items = Vec::with_capacity(model.files.len());
+            let mut rows = Vec::with_capacity(model.files.len());
+            for item in &model.files {
+                let key = self.key_for(&item.path);
+                let icon_name = if item.is_conflict {
+                    "tekes-warning"
+                } else {
+                    "tekes-file-code"
+                };
+                list_sig.push_str(&format!("{}:{}:{icon_name}|", key.0, item.label));
+                list_items.push(KeyedListItem {
+                    key,
+                    name: item.label.clone(),
+                });
+                display_items.push(key);
+                let decor = CHANGES_ROW_DECOR_BASE + key.0 * 4;
+                rows.push(ListRowDisplay {
+                    key,
+                    row_id: ComponentId(CHANGES_ROW_BASE + key.0),
+                    display: ListDisplayUpdate::Replace(icon_row(
+                        ComponentId(decor),
+                        ComponentId(decor + 1),
+                        ComponentId(decor + 2),
+                        icon_name,
+                        item.label.clone(),
+                    )),
+                });
+            }
+            if list_sig != self.last_list_sig {
+                let snap = KeyedListSnapshot {
+                    dataset: ListDatasetKey(self.dataset_gen),
+                    items: list_items,
+                    display_items,
+                };
+                if host
+                    .replace_keyed_list(CHANGES_FILES_LIST_ID, &snap, &mut rows, None)
+                    .is_ok()
+                {
+                    self.last_list_sig = list_sig;
+                }
+            }
+
+            let sel_key = model
+                .selected_path
+                .as_deref()
+                .and_then(|p| self.path_to_key.get(p).copied());
+            let _ = host.set_keyed_list_selection(CHANGES_FILES_LIST_ID, sel_key);
+
+            self.sync_diff_slot(host, model);
+        }
+
+        if let Some(notice) = &model.banner_notice
+            && notice.starts_with("Committed ")
+            && self.last_cleared_notice.as_deref() != Some(notice.as_str())
+        {
+            self.last_cleared_notice = Some(notice.clone());
+            if let Some(input) = host
+                .get_mut(CHANGES_COMMIT_INPUT_ID)
+                .and_then(|c| c.component_mut::<TextFieldContent>())
+            {
+                input.select_all();
+                let _ = input.insert_text("", None);
+            }
+        }
+
+        if let Some(quote_btn) = host
+            .get_mut(CHANGES_QUOTE_BTN_ID)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            let disabled = !is_ready
+                || model.selected_path.is_none()
+                || model.selected_is_binary
+                || model.diff_text.trim().is_empty();
+            quote_btn.set_disabled(disabled);
+        }
+        if let Some(commit_btn) = host
+            .get_mut(CHANGES_COMMIT_BTN_ID)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            commit_btn.set_disabled(!model.can_commit || checked_count == 0);
+        }
+    }
+
+    pub fn handle_review_actions(
+        &mut self,
+        host: &ContentHost,
+        model: &ChangesReviewViewModel,
+        records: &[ContentActionRecord],
+    ) -> Vec<ChangesReviewIntent> {
+        let mut out = Vec::new();
+        for record in records {
+            if let Some(ContentActionPayload::MenuSelection(sel)) = &record.payload {
+                let value = sel.value_path().and_then(|p| p.last()).map(String::as_str);
+                match record.action.target {
+                    id if id == CHANGES_REPO_MENU_ID => {
+                        if let Some(v) = value {
+                            out.push(ChangesReviewIntent::SelectRepository(v.to_owned()));
+                        } else if let Some(opt) = model.repositories.get(sel.index()) {
+                            out.push(ChangesReviewIntent::SelectRepository(opt.value.clone()));
+                        }
+                    }
+                    id if id == CHANGES_BRANCH_MENU_ID => {
+                        if let Some(v) = value {
+                            out.push(ChangesReviewIntent::SwitchBranch(v.to_owned()));
+                        } else if let Some(opt) = model.branches.get(sel.index()) {
+                            out.push(ChangesReviewIntent::SwitchBranch(opt.value.clone()));
+                        }
+                    }
+                    id if id == CHANGES_SCOPE_MENU_ID => {
+                        let scope_val = value.unwrap_or(match sel.index() {
+                            0 => "scope:last_turn",
+                            1 => "scope:uncommitted",
+                            2 => "scope:unstaged",
+                            3 => "scope:staged",
+                            4 => "scope:committed",
+                            _ => "scope:branch",
+                        });
+                        let scope = match scope_val {
+                            "scope:last_turn" => Some(ChangesReviewScopeKind::LastTurn),
+                            "scope:uncommitted" => Some(ChangesReviewScopeKind::Uncommitted),
+                            "scope:unstaged" => Some(ChangesReviewScopeKind::Unstaged),
+                            "scope:staged" => Some(ChangesReviewScopeKind::Staged),
+                            "scope:committed" => Some(ChangesReviewScopeKind::Committed),
+                            "scope:branch" => Some(ChangesReviewScopeKind::Branch),
+                            _ => None,
+                        };
+                        if let Some(s) = scope {
+                            out.push(ChangesReviewIntent::SelectScope(s));
+                        }
+                    }
+                    id if id == CHANGES_TARGET_MENU_ID => {
+                        let target_val = value
+                            .map(str::to_owned)
+                            .or_else(|| model.targets.get(sel.index()).map(|o| o.value.clone()));
+                        if let Some(v) = target_val {
+                            if v == "load_more" {
+                                out.push(ChangesReviewIntent::LoadMoreCommits);
+                            } else if let Some(rest) = v.strip_prefix("commit:") {
+                                out.push(ChangesReviewIntent::SelectCommit(rest.to_owned()));
+                            } else if let Some(rest) = v.strip_prefix("base:") {
+                                out.push(ChangesReviewIntent::SelectBaseBranch(rest.to_owned()));
+                            } else if let Some(rest) = v.strip_prefix("turn:") {
+                                out.push(ChangesReviewIntent::SelectTurn(rest.to_owned()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if let Some(ContentActionPayload::SegmentSelection(seg)) = &record.payload
+                && record.action.target == CHANGES_LAYOUT_SEG_ID
+            {
+                let layout = match seg.index() {
+                    1 => ChangesReviewDiffLayout::SideBySide,
+                    2 => ChangesReviewDiffLayout::Stacked,
+                    _ => ChangesReviewDiffLayout::Unified,
+                };
+                out.push(ChangesReviewIntent::SelectLayout(layout));
+                continue;
+            }
+
+            if let Some(ContentActionPayload::ListIntent(list)) = &record.payload
+                && record.action.target == CHANGES_FILES_LIST_ID
+                && matches!(
+                    list.kind,
+                    ListIntentKind::SelectionChanged | ListIntentKind::Activated
+                )
+            {
+                if let Some(path) = self.key_to_path.get(&list.key) {
+                    out.push(ChangesReviewIntent::SelectFile(path.clone()));
+                }
+                continue;
+            }
+
+            if let Some(ContentActionPayload::CheckboxState(cb)) = &record.payload
+                && record.action.target.0 >= CHANGES_COMMIT_CHECKBOX_BASE
+            {
+                let idx = (record.action.target.0 - CHANGES_COMMIT_CHECKBOX_BASE) as usize;
+                if let Some(path) = self.checkbox_paths.get(idx) {
+                    out.push(ChangesReviewIntent::SetCommitPathChecked {
+                        path: path.clone(),
+                        checked: matches!(cb.checked(), CheckState::Checked),
+                    });
+                }
+                continue;
+            }
+
+            if matches!(record.action.kind, ContentActionKind::Activate) {
+                match record.action.target {
+                    id if id == CHANGES_REFRESH_BTN_ID || id == CHANGES_STATUS_RETRY_BTN_ID => {
+                        out.push(ChangesReviewIntent::Refresh);
+                    }
+                    id if id == CHANGES_NEW_BRANCH_BTN_ID && model.can_change_branch => {
+                        self.branch_form_open = !self.branch_form_open;
+                        self.last_controls_sig.clear();
+                    }
+                    id if id == CHANGES_BRANCH_CANCEL_BTN_ID => {
+                        self.branch_form_open = false;
+                        self.last_controls_sig.clear();
+                    }
+                    id if id == CHANGES_BRANCH_CREATE_BTN_ID && model.can_change_branch => {
+                        let name = host
+                            .get(CHANGES_BRANCH_INPUT_ID)
+                            .and_then(|c| c.component::<TextFieldContent>())
+                            .map(|f| f.text().trim().to_owned())
+                            .unwrap_or_default();
+                        if !name.is_empty() {
+                            self.branch_form_open = false;
+                            self.last_controls_sig.clear();
+                            out.push(ChangesReviewIntent::CreateBranch(name));
+                        }
+                    }
+                    id if id == CHANGES_COMMIT_TOGGLE_BTN_ID
+                        && !model.commit_candidates.is_empty() =>
+                    {
+                        self.commit_drawer_open = !self.commit_drawer_open;
+                        self.last_drawer_sig.clear();
+                    }
+                    id if id == CHANGES_QUOTE_BTN_ID => {
+                        if let Some(path) = &model.selected_path
+                            && !model.selected_is_binary
+                            && !model.diff_text.trim().is_empty()
+                        {
+                            out.push(ChangesReviewIntent::QuoteDiff {
+                                path: path.clone(),
+                                revision: model.diff_revision.clone(),
+                                excerpt: model.diff_text.clone(),
+                            });
+                        }
+                    }
+                    id if id == CHANGES_COMMIT_BTN_ID && model.can_commit => {
+                        let msg = host
+                            .get(CHANGES_COMMIT_INPUT_ID)
+                            .and_then(|c| c.component::<TextFieldContent>())
+                            .map(|f| f.text().trim().to_owned())
+                            .unwrap_or_default();
+                        if !msg.is_empty() {
+                            out.push(ChangesReviewIntent::CommitChecked { message: msg });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     pub fn sync(
         &mut self,
         host: &mut ContentHost,
         model: &ChangesViewModel,
         _width_mode: ResponsiveWidthMode,
     ) {
-        if self.last_workspace_id != model.workspace_id {
-            self.last_workspace_id = model.workspace_id.clone();
+        if self.last_workspace_key != model.workspace_id {
+            self.last_workspace_key = model.workspace_id.clone();
             self.dataset_gen = self.dataset_gen.saturating_add(1);
             self.path_to_key.clear();
             self.key_to_path.clear();
@@ -482,5 +1538,163 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let three = WorkspaceChangesSurface::parse_unified_diff(diff, 3);
         assert_eq!(three.lines.len(), 12);
+    }
+
+    fn sample_review_model() -> ChangesReviewViewModel {
+        ChangesReviewViewModel {
+            connection_id: "local-wse".to_owned(),
+            workspace_id: "ws-main".to_owned(),
+            status: ChangesReviewStatusKind::Ready,
+            repository_label: "app".to_owned(),
+            repositories: vec![ChangesReviewMenuOption {
+                value: "/tmp/app".to_owned(),
+                label: "app (main)".to_owned(),
+                selected: true,
+                disabled: false,
+            }],
+            branch_label: "main".to_owned(),
+            branches: vec![ChangesReviewMenuOption {
+                value: "main".to_owned(),
+                label: "main".to_owned(),
+                selected: true,
+                disabled: false,
+            }],
+            scope: ChangesReviewScopeKind::Uncommitted,
+            scope_label: "Uncommitted".to_owned(),
+            target_label: "—".to_owned(),
+            targets: Vec::new(),
+            comparison_label: "Working tree · main".to_owned(),
+            counts_label: "2 files (+3 -1)".to_owned(),
+            layout: ChangesReviewDiffLayout::Unified,
+            files: vec![
+                ChangesReviewFileRow {
+                    path: "src/lib.rs".to_owned(),
+                    label: "M src/lib.rs (+2 -1)".to_owned(),
+                    is_binary: false,
+                    checked_for_commit: true,
+                    is_conflict: false,
+                },
+                ChangesReviewFileRow {
+                    path: "notes.txt".to_owned(),
+                    label: "? notes.txt (+1 -0)".to_owned(),
+                    is_binary: false,
+                    checked_for_commit: false,
+                    is_conflict: false,
+                },
+            ],
+            commit_candidates: vec![
+                ChangesReviewFileRow {
+                    path: "src/lib.rs".to_owned(),
+                    label: "M src/lib.rs (+2 -1)".to_owned(),
+                    is_binary: false,
+                    checked_for_commit: true,
+                    is_conflict: false,
+                },
+                ChangesReviewFileRow {
+                    path: "notes.txt".to_owned(),
+                    label: "? notes.txt (+1 -0)".to_owned(),
+                    is_binary: false,
+                    checked_for_commit: false,
+                    is_conflict: false,
+                },
+            ],
+            selected_path: Some("src/lib.rs".to_owned()),
+            diff_revision: "rev-1".to_owned(),
+            diff_text: "@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n".to_owned(),
+            selected_is_binary: false,
+            can_change_branch: true,
+            can_commit: true,
+            banner_notice: None,
+            banner_error: None,
+        }
+    }
+
+    #[test]
+    fn parse_split_diff_aligns_removed_and_added_runs() {
+        let diff = "\
+@@ -1,3 +1,4 @@
+ keep
+-old1
+-old2
++new1
+";
+        let (left, right) = WorkspaceChangesSurface::parse_split_diff(diff, 3);
+        assert_eq!(left.lines.len(), right.lines.len());
+        assert_eq!(left.lines[2].kind, DiffKind::Removed);
+        assert_eq!(left.lines[2].text, "-old1");
+        assert_eq!(right.lines[2].kind, DiffKind::Added);
+        assert_eq!(right.lines[2].text, "+new1");
+        assert_eq!(left.lines[3].kind, DiffKind::Removed);
+        assert_eq!(left.lines[3].text, "-old2");
+        assert_eq!(right.lines[3].kind, DiffKind::Equal);
+        assert_eq!(right.lines[3].text, "");
+    }
+
+    #[test]
+    fn sync_review_switches_layouts_and_checkbox_drawer() {
+        let mut host = ContentHost::new(WorkspaceChangesSurface::build_content()).unwrap();
+        let mut surface = WorkspaceChangesSurface::new();
+        let mut model = sample_review_model();
+
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        assert!(host.get(CHANGES_DIFF_RICH_ID).is_some());
+        assert!(host.get(CHANGES_DIFF_SPLIT_ID).is_none());
+
+        model.layout = ChangesReviewDiffLayout::SideBySide;
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        let split = host
+            .get(CHANGES_DIFF_SPLIT_ID)
+            .and_then(|c| c.component::<SplitViewContent>())
+            .and_then(|s| s.config())
+            .expect("split view mounted");
+        assert_eq!(split.axis, Axis::Horizontal);
+
+        model.layout = ChangesReviewDiffLayout::Stacked;
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        let stacked = host
+            .get(CHANGES_DIFF_SPLIT_ID)
+            .and_then(|c| c.component::<SplitViewContent>())
+            .and_then(|s| s.config())
+            .expect("stacked view mounted");
+        assert_eq!(stacked.axis, Axis::Vertical);
+
+        surface.commit_drawer_open = true;
+        surface.last_drawer_sig.clear();
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        let cb0 = host
+            .get(ComponentId(CHANGES_COMMIT_CHECKBOX_BASE))
+            .and_then(|c| c.component::<CheckboxContent>())
+            .expect("first commit checkbox");
+        assert_eq!(cb0.model().checked, CheckState::Checked);
+        let cb1 = host
+            .get(ComponentId(CHANGES_COMMIT_CHECKBOX_BASE + 1))
+            .and_then(|c| c.component::<CheckboxContent>())
+            .expect("second commit checkbox");
+        assert_eq!(cb1.model().checked, CheckState::Unchecked);
+    }
+
+    #[test]
+    fn sync_review_not_repository_and_error_states() {
+        let mut host = ContentHost::new(WorkspaceChangesSurface::build_content()).unwrap();
+        let mut surface = WorkspaceChangesSurface::new();
+        let mut model = sample_review_model();
+        model.status = ChangesReviewStatusKind::NotRepository("Not a Git repository.".to_owned());
+        model.files.clear();
+        model.commit_candidates.clear();
+        model.can_change_branch = false;
+        model.can_commit = false;
+
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        let text = host
+            .get(CHANGES_STATUS_TEXT_ID)
+            .and_then(|c| c.component::<TextContent>())
+            .map(|t| t.text().to_owned())
+            .unwrap_or_default();
+        assert!(text.contains("Not a Git repository"));
+        assert!(host.get(CHANGES_STATUS_RETRY_BTN_ID).is_none());
+
+        model.status = ChangesReviewStatusKind::Error("helper failed".to_owned());
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        assert!(host.get(CHANGES_STATUS_RETRY_BTN_ID).is_some());
     }
 }

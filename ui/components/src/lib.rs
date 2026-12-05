@@ -18,7 +18,11 @@ pub use artifact::{
     ArtifactIntent, ArtifactTransferStatus, ArtifactViewKind, ArtifactViewModel,
     ArtifactViewerSurface,
 };
-pub use changes::{ChangeRowModel, ChangesIntent, ChangesViewModel, WorkspaceChangesSurface};
+pub use changes::{
+    ChangeRowModel, ChangesIntent, ChangesReviewDiffLayout, ChangesReviewFileRow,
+    ChangesReviewIntent, ChangesReviewMenuOption, ChangesReviewScopeKind, ChangesReviewStatusKind,
+    ChangesReviewViewModel, ChangesViewModel, WorkspaceChangesSurface,
+};
 pub use child_run::{ChildRunIntent, ChildRunSurface, ChildRunSurfaceStatus};
 pub use composer::{
     ComposerIntent, ComposerSurface, DraftProjectBarModel, DraftProjectOption,

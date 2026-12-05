@@ -38,7 +38,8 @@ use tokio::sync::mpsc;
 pub use workspace_registry::WorkspaceRegistration;
 pub use workspace_service::HTTPWorkspaceServiceEndpoint;
 pub use workspace_subprocess::{
-    SubprocessWorkspaceServiceEndpoint, UnavailableWorkspaceServiceEndpoint,
+    SubprocessAuthorityPolicy, SubprocessWorkspaceServiceEndpoint,
+    UnavailableWorkspaceServiceEndpoint,
 };
 
 // Connection history belongs to this observation, never to another endpoint/view.

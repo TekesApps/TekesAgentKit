@@ -32,12 +32,15 @@ pub use tasks_sidechat::{
 };
 pub use tekes_agent_presentation::SidebarWorkspaceEntry;
 pub use workspace::{
-    ChangesSnapshot, ChangesViewMode, FileTransferError, FileTransferProcessManager,
-    FileTransferReceipt, FileTransferRequest, FileTransferSource, HTTPWorkspaceServiceEndpoint,
-    LoadedArtifact, LoadedArtifactContent, ManagedFileTransferProvider, ManagedTransferTarget,
-    SubprocessWorkspaceServiceEndpoint, UnavailableWorkspaceServiceEndpoint, WorkspaceBinding,
-    WorkspaceChangedItem, WorkspaceFileTransferProvider, WorkspaceFileTransferState,
-    WorkspaceFilesStatus, WorkspaceTreeItem, sha256_prefixed,
+    ChangesScope, ChangesSnapshot, ChangesViewMode, DiffLayoutMode, FileTransferError,
+    FileTransferProcessManager, FileTransferReceipt, FileTransferRequest, FileTransferSource,
+    GitReviewSnapshot, HTTPWorkspaceServiceEndpoint, LoadedArtifact, LoadedArtifactContent,
+    ManagedFileTransferProvider, ManagedTransferTarget, ParsedFileDiff, SessionTurnOption,
+    SubprocessAuthorityPolicy, SubprocessWorkspaceServiceEndpoint,
+    UnavailableWorkspaceServiceEndpoint, WorkspaceBinding, WorkspaceChangedItem,
+    WorkspaceFileTransferProvider, WorkspaceFileTransferState, WorkspaceFilesStatus,
+    WorkspaceGitBranch, WorkspaceGitCommit, WorkspaceGitFileChange, WorkspaceGitRepository,
+    WorkspaceGitStatusState, WorkspaceTreeItem, parse_multi_file_unified_diff, sha256_prefixed,
 };
 
 use tekes_agent_contract::{ArtifactSelectionReference, SessionAddress};
