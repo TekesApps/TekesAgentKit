@@ -91,6 +91,18 @@ impl WorkspaceChangesAdapter {
         }
     }
 
+    fn normalize_turn_id(raw: &str) -> String {
+        if let Ok(parts) = serde_json::from_str::<Vec<String>>(raw)
+            && let Some(last) = parts.last()
+        {
+            return last.strip_prefix("turn:").unwrap_or(last).to_owned();
+        }
+        if let Some((_, tail)) = raw.rsplit_once(":turn:") {
+            return tail.to_owned();
+        }
+        raw.strip_prefix("turn:").unwrap_or(raw).to_owned()
+    }
+
     fn sync_session_turns(workbench: &SharedAgentWorkbench, ws: &WorkspaceBinding) {
         let Some(run) = workbench.run_binding() else {
             ws.set_session_turns(None, Vec::new());
@@ -104,12 +116,7 @@ impl WorkspaceChangesAdapter {
             .iter()
             .enumerate()
             .map(|(idx, turn)| {
-                let normalized_id = turn
-                    .id
-                    .rsplit(":turn:")
-                    .next()
-                    .unwrap_or(&turn.id)
-                    .to_owned();
+                let normalized_id = Self::normalize_turn_id(&turn.id);
                 let preview: String = turn.input.split_whitespace().collect::<Vec<_>>().join(" ");
                 let short: String = preview.chars().take(28).collect();
                 let label = if short.is_empty() {
@@ -461,5 +468,26 @@ impl WorkspaceChangesContainer {
             false,
         )?;
         Ok(container.title("Review").switcher_icon("tekes-tab-diffs"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkspaceChangesAdapter;
+
+    #[test]
+    fn normalize_turn_id_extracts_numeric_turn_from_scoped_json_and_plain_formats() {
+        assert_eq!(
+            WorkspaceChangesAdapter::normalize_turn_id(
+                r#"["kernel-kernel-local","sess-123","turn:1"]"#
+            ),
+            "1"
+        );
+        assert_eq!(
+            WorkspaceChangesAdapter::normalize_turn_id("sess:turn:2"),
+            "2"
+        );
+        assert_eq!(WorkspaceChangesAdapter::normalize_turn_id("turn:3"), "3");
+        assert_eq!(WorkspaceChangesAdapter::normalize_turn_id("4"), "4");
     }
 }
