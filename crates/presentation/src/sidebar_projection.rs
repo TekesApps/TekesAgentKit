@@ -41,6 +41,18 @@ pub struct SidebarSessionItem {
     pub archived: bool,
     pub application_archived: bool,
     pub harness_archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_snippet: Option<String>,
+}
+
+/// Optional server/endpoint body search hits and visible active page budget.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarSearchAugmentation {
+    #[serde(default)]
+    pub content_hits: BTreeMap<SessionAddress, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_limit: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +98,12 @@ pub struct SidebarProjection {
     pub groups: Vec<SidebarGroup>,
     pub archived_count: usize,
     pub archived: Option<SidebarGroup>,
+    #[serde(default)]
+    pub total_active_count: usize,
+    #[serde(default)]
+    pub visible_active_count: usize,
+    #[serde(default)]
+    pub has_more_items: bool,
 }
 
 pub fn normalize_timestamp_ms(raw: f64) -> i64 {
@@ -389,7 +407,29 @@ pub fn project_sidebar_with_workspaces(
     search_query: &str,
     now_ms: i64,
 ) -> SidebarProjection {
+    project_sidebar_with_search(
+        sources,
+        registered_workspaces,
+        pinned_addresses,
+        preferences,
+        search_query,
+        &SidebarSearchAugmentation::default(),
+        now_ms,
+    )
+}
+
+/// Project sessions, registered workspaces, body search hits/snippets, and bounded active pagination.
+pub fn project_sidebar_with_search(
+    sources: &[SidebarEndpointSource<'_>],
+    registered_workspaces: &BTreeMap<String, Vec<SidebarWorkspaceEntry>>,
+    pinned_addresses: &BTreeSet<SessionAddress>,
+    preferences: &SidebarPreferences,
+    search_query: &str,
+    augmentation: &SidebarSearchAugmentation,
+    now_ms: i64,
+) -> SidebarProjection {
     let query_lower = search_query.trim().to_lowercase();
+    let has_query = !query_lower.is_empty();
     let mut source_order = BTreeMap::<String, usize>::new();
     let mut endpoint_labels = BTreeMap::<String, String>::new();
 
@@ -433,9 +473,19 @@ pub fn project_sidebar_with_workspaces(
                 summary,
                 projection.projections.get("title").map(|v| &v.value),
             );
-            let (mut folder_key, folder_label, cwd) =
+            let (mut folder_key, mut folder_label, cwd) =
                 resolve_session_folder(source.store, session_id, projection, summary);
             folder_key.endpoint_id = endpoint_id.to_owned();
+            if let Some(entries) = registered_workspaces.get(endpoint_id)
+                && let Some(reg) = entries.iter().find(|entry| {
+                    non_empty_str(summary.get("workspaceId"))
+                        .is_some_and(|id| entry.workspace_id == id)
+                        || (cwd.is_some() && entry.path == cwd)
+                })
+                && !reg.label.trim().is_empty()
+            {
+                folder_label = Some(reg.label.clone());
+            }
             let activity = thread_activity(source.store, session_id);
             let updated_at_ms =
                 normalize_timestamp_ms(summary["updatedAt"].as_f64().unwrap_or(0.0));
@@ -455,6 +505,14 @@ pub fn project_sidebar_with_workspaces(
             let archived = application_archived || harness_archived;
             let parent_session_id =
                 non_empty_str(summary.get("parentSessionId")).map(str::to_owned);
+            let body_snippet = if has_query {
+                augmentation
+                    .content_hits
+                    .get(&address)
+                    .map(|s| s.trim().to_owned())
+            } else {
+                None
+            };
 
             let item = SidebarSessionItem {
                 address,
@@ -475,9 +533,10 @@ pub fn project_sidebar_with_workspaces(
                 archived,
                 application_archived,
                 harness_archived,
+                search_snippet: body_snippet.as_ref().filter(|s| !s.is_empty()).cloned(),
             };
 
-            if !matches_search(&item, &query_lower) {
+            if has_query && !matches_search(&item, &query_lower) && body_snippet.is_none() {
                 continue;
             }
             if item.archived {
@@ -496,7 +555,11 @@ pub fn project_sidebar_with_workspaces(
         sort_pinned_items(&mut active_pinned, &preferences.pin_order, preferences.sort);
         let key = SidebarGroupKey::Pinned;
         Some(SidebarGroup {
-            collapsed: preferences.is_group_collapsed(&key),
+            collapsed: if has_query {
+                false
+            } else {
+                preferences.is_group_collapsed(&key)
+            },
             key,
             label: "Pinned".to_owned(),
             workspace_path: None,
@@ -505,7 +568,17 @@ pub fn project_sidebar_with_workspaces(
         })
     };
 
-    let groups = build_active_groups(
+    let total_active_count = active_unpinned.len();
+    if let Some(limit) = augmentation.page_limit
+        && active_unpinned.len() > limit
+    {
+        sort_items(&mut active_unpinned, preferences.sort);
+        active_unpinned.truncate(limit);
+    }
+    let visible_active_count = active_unpinned.len();
+    let has_more_items = total_active_count > visible_active_count;
+
+    let mut groups = build_active_groups(
         active_unpinned,
         sources,
         registered_workspaces,
@@ -516,13 +589,24 @@ pub fn project_sidebar_with_workspaces(
         sources.len() > 1,
         now_ms,
     );
+    if has_query {
+        for group in &mut groups {
+            if !group.items.is_empty() {
+                group.collapsed = false;
+            }
+        }
+    }
 
     let archived_count = archived_items.len();
     let archived = if preferences.show_archived && !archived_items.is_empty() {
         sort_items(&mut archived_items, preferences.sort);
         let key = SidebarGroupKey::Archived;
         Some(SidebarGroup {
-            collapsed: preferences.is_group_collapsed(&key),
+            collapsed: if has_query {
+                false
+            } else {
+                preferences.is_group_collapsed(&key)
+            },
             key,
             label: "Archived".to_owned(),
             workspace_path: None,
@@ -541,6 +625,9 @@ pub fn project_sidebar_with_workspaces(
         groups,
         archived_count,
         archived,
+        total_active_count,
+        visible_active_count,
+        has_more_items,
     }
 }
 
@@ -582,13 +669,15 @@ fn build_active_groups(
                 label: Option<String>,
                 workspace_path: Option<String>,
                 workspace_id: Option<String>,
+                workspace_matched_query: bool,
                 items: Vec<SidebarSessionItem>,
             }
             let mut buckets = BTreeMap::<SidebarFolderKey, FolderBucket>::new();
             let mut path_to_key = BTreeMap::<(String, String), SidebarFolderKey>::new();
 
             // Seed buckets from authoritative store workspaces and host-opened workspaces
-            // so empty projects still render cleanly as Folder sections.
+            // so empty projects still render cleanly and matching body-search items inherit
+            // canonical workspace titles/IDs even when the folder name itself does not match.
             for source in sources {
                 let endpoint_id = if source.endpoint_id.is_empty() {
                     source.store.endpoint_id.as_str()
@@ -605,14 +694,11 @@ fn build_active_groups(
                         .map(str::to_owned)
                         .or_else(|| ws_path.as_deref().and_then(path_basename))
                         .unwrap_or_else(|| ws_id.to_owned());
-                    if !query_lower.is_empty()
-                        && !label.to_lowercase().contains(query_lower)
-                        && !ws_path
+                    let matched = query_lower.is_empty()
+                        || label.to_lowercase().contains(query_lower)
+                        || ws_path
                             .as_deref()
-                            .is_some_and(|p| p.to_lowercase().contains(query_lower))
-                    {
-                        continue;
-                    }
+                            .is_some_and(|p| p.to_lowercase().contains(query_lower));
                     let fk = SidebarFolderKey {
                         endpoint_id: endpoint_id.to_owned(),
                         identity: SidebarFolderIdentity::Id(ws_id.to_owned()),
@@ -620,24 +706,23 @@ fn build_active_groups(
                     if let Some(p) = &ws_path {
                         path_to_key.insert((endpoint_id.to_owned(), p.clone()), fk.clone());
                     }
-                    buckets.entry(fk).or_insert_with(|| FolderBucket {
+                    let bucket = buckets.entry(fk).or_insert_with(|| FolderBucket {
                         label: Some(label),
                         workspace_path: ws_path,
                         workspace_id: Some(ws_id.to_owned()),
+                        workspace_matched_query: matched,
                         items: Vec::new(),
                     });
+                    bucket.workspace_matched_query |= matched;
                 }
                 if let Some(entries) = registered_workspaces.get(endpoint_id) {
                     for entry in entries {
-                        if !query_lower.is_empty()
-                            && !entry.label.to_lowercase().contains(query_lower)
-                            && !entry
+                        let matched = query_lower.is_empty()
+                            || entry.label.to_lowercase().contains(query_lower)
+                            || entry
                                 .path
                                 .as_deref()
-                                .is_some_and(|p| p.to_lowercase().contains(query_lower))
-                        {
-                            continue;
-                        }
+                                .is_some_and(|p| p.to_lowercase().contains(query_lower));
                         let existing_key = entry.path.as_deref().and_then(|p| {
                             path_to_key
                                 .get(&(endpoint_id.to_owned(), p.to_owned()))
@@ -662,8 +747,10 @@ fn build_active_groups(
                             label: Some(entry.label.clone()),
                             workspace_path: entry.path.clone(),
                             workspace_id: Some(entry.workspace_id.clone()),
+                            workspace_matched_query: matched,
                             items: Vec::new(),
                         });
+                        bucket.workspace_matched_query |= matched;
                         if bucket.workspace_path.is_none() {
                             bucket.workspace_path = entry.path.clone();
                         }
@@ -691,6 +778,7 @@ fn build_active_groups(
                     label: item.folder_label.clone(),
                     workspace_path: item.cwd.clone(),
                     workspace_id: item_ws_id,
+                    workspace_matched_query: true,
                     items: Vec::new(),
                 });
                 if bucket.label.is_none() && item.folder_label.is_some() {
@@ -700,6 +788,11 @@ fn build_active_groups(
                     bucket.workspace_path = item.cwd.clone();
                 }
                 bucket.items.push(item);
+            }
+
+            if !query_lower.is_empty() {
+                buckets
+                    .retain(|_, bucket| !bucket.items.is_empty() || bucket.workspace_matched_query);
             }
 
             if buckets.is_empty() {
@@ -1268,5 +1361,126 @@ mod tests {
         );
         assert_eq!(filtered.groups.len(), 1);
         assert_eq!(filtered.groups[0].label, "Empty Beta");
+    }
+
+    #[test]
+    fn projects_body_search_snippets_auto_expands_and_paginates_active_items() {
+        let now_ms: i64 = 1_760_100_000_000;
+        let mut store = make_store("kernel");
+        store.workspaces = vec![
+            json!({ "workspaceId": "ws-a", "path": "/repo/alpha", "title": "Project Alpha" }),
+            json!({ "workspaceId": "ws-b", "path": "/repo/beta", "title": "Project Beta" }),
+        ];
+        for (sid, ws_id, cwd, updated) in [
+            ("s1", "ws-a", "/repo/alpha", now_ms - 10_000),
+            ("s2", "ws-b", "/repo/beta", now_ms - 20_000),
+            ("s3", "ws-a", "/repo/alpha", now_ms - 30_000),
+        ] {
+            insert_session(
+                &mut store,
+                sid,
+                json!({
+                    "sessionId": sid,
+                    "title": "Shared Incident Review",
+                    "workspaceId": ws_id,
+                    "cwd": cwd,
+                    "updatedAt": updated,
+                    "running": false,
+                    "blank": false,
+                }),
+            );
+        }
+        insert_session(
+            &mut store,
+            "s-arch",
+            json!({
+                "sessionId": "s-arch",
+                "title": "Archived Hit",
+                "workspaceId": "ws-a",
+                "cwd": "/repo/alpha",
+                "updatedAt": now_ms - 5_000,
+                "running": false,
+                "blank": false,
+            }),
+        );
+
+        let app_archived = BTreeSet::from(["s-arch".to_owned()]);
+        let sources = [SidebarEndpointSource {
+            endpoint_id: "kernel",
+            endpoint_label: "Native Kernel",
+            harness_kind: "native",
+            store: &store,
+            application_archived: &app_archived,
+        }];
+        let mut prefs = SidebarPreferences::default();
+        let beta_key = SidebarGroupKey::Folder(SidebarFolderKey {
+            endpoint_id: "kernel".into(),
+            identity: SidebarFolderIdentity::Id("ws-b".into()),
+        });
+        prefs.set_group_collapsed(beta_key.clone(), true);
+
+        let mut content_hits = BTreeMap::new();
+        content_hits.insert(
+            SessionAddress {
+                endpoint_id: "kernel".into(),
+                session_id: "s2".into(),
+            },
+            "…found amber-zephyr-719 in stacktrace…".into(),
+        );
+        content_hits.insert(
+            SessionAddress {
+                endpoint_id: "kernel".into(),
+                session_id: "s-arch".into(),
+            },
+            "…archived amber-zephyr-719…".into(),
+        );
+
+        let hit_proj = project_sidebar_with_search(
+            &sources,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &prefs,
+            "amber-zephyr-719",
+            &SidebarSearchAugmentation {
+                content_hits,
+                page_limit: Some(25),
+            },
+            now_ms,
+        );
+        assert_eq!(hit_proj.groups.len(), 1);
+        assert_eq!(hit_proj.groups[0].label, "Project Beta");
+        assert!(!hit_proj.groups[0].collapsed);
+        assert_eq!(hit_proj.groups[0].items.len(), 1);
+        assert_eq!(hit_proj.groups[0].items[0].address.session_id, "s2");
+        assert_eq!(
+            hit_proj.groups[0].items[0].search_snippet.as_deref(),
+            Some("…found amber-zephyr-719 in stacktrace…")
+        );
+        // Archived item stays excluded from active groups and hidden when show_archived == false.
+        assert_eq!(hit_proj.archived_count, 1);
+        assert!(hit_proj.archived.is_none());
+
+        // Pagination slices active items deterministically without affecting archived.
+        let paged = project_sidebar_with_search(
+            &sources,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &prefs,
+            "",
+            &SidebarSearchAugmentation {
+                content_hits: BTreeMap::new(),
+                page_limit: Some(2),
+            },
+            now_ms,
+        );
+        assert_eq!(paged.total_active_count, 3);
+        assert_eq!(paged.visible_active_count, 2);
+        assert!(paged.has_more_items);
+        let beta_group = paged
+            .groups
+            .iter()
+            .find(|g| g.key == beta_key)
+            .expect("collapsed group preserved when query is empty");
+        assert!(beta_group.collapsed);
     }
 }

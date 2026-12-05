@@ -10,12 +10,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tekes_agent_contract::{SessionAddress, ThreadActionHost, ThreadActionRequest};
 use tekes_agent_presentation::{
     SidebarEndpointSource, SidebarGroupBy, SidebarGroupKey, SidebarPreferenceChange,
-    SidebarPreferences, SidebarProjection, SidebarSort, SidebarWorkspaceEntry, ThreadPreferences,
-    project_sidebar_with_workspaces,
+    SidebarPreferences, SidebarProjection, SidebarSearchAugmentation, SidebarSearchController,
+    SidebarSearchIntent, SidebarSearchKey, SidebarSearchMessages, SidebarSearchPhase, SidebarSort,
+    SidebarWorkspaceEntry, ThreadPreferences, project_sidebar_with_search,
 };
-use tekes_agent_session::{ProjectionSubscription, SessionRuntime};
+use tekes_agent_session::{ConnectionState, ProjectionSubscription, SessionRuntime};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
+
+pub const DEFAULT_SIDEBAR_PAGE_SIZE: usize = 25;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarSearchRetryTarget {
+    pub endpoint_id: String,
+    pub endpoint_label: String,
+    pub message: String,
+    pub key: SidebarSearchKey,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SidebarSearchStatus {
+    pub query: String,
+    pub searching: bool,
+    pub has_more_remote: bool,
+    pub retryable_failures: Vec<SidebarSearchRetryTarget>,
+    pub local_only_endpoints: Vec<String>,
+    pub body_search_endpoints: Vec<String>,
+    pub body_hit_count: usize,
+}
 
 #[derive(Clone)]
 struct SidebarEndpointEntry {
@@ -23,6 +45,7 @@ struct SidebarEndpointEntry {
     endpoint_label: String,
     harness_kind: String,
     run_binding: Arc<RunWorkbenchBinding>,
+    search_controller: Arc<SidebarSearchController>,
 }
 
 struct SidebarBindingState {
@@ -30,6 +53,8 @@ struct SidebarBindingState {
     watchers: BTreeMap<String, Vec<JoinHandle<()>>>,
     registered_workspaces: BTreeMap<String, Vec<SidebarWorkspaceEntry>>,
     search_query: String,
+    page_size: usize,
+    visible_limit: usize,
     fallback_preferences: SidebarPreferences,
     fallback_pins: BTreeSet<SessionAddress>,
     fallback_archived: BTreeMap<String, BTreeSet<String>>,
@@ -87,6 +112,8 @@ impl SidebarWorkbenchBinding {
             watchers: BTreeMap::new(),
             registered_workspaces: BTreeMap::new(),
             search_query: String::new(),
+            page_size: DEFAULT_SIDEBAR_PAGE_SIZE,
+            visible_limit: DEFAULT_SIDEBAR_PAGE_SIZE,
             fallback_preferences: SidebarPreferences::default(),
             fallback_pins: BTreeSet::new(),
             fallback_archived: BTreeMap::new(),
@@ -179,56 +206,107 @@ impl SidebarWorkbenchBinding {
                 })
             };
 
-        {
+        let spawn_search_watcher =
+            |search_controller: &SidebarSearchController,
+             state_w: Arc<Mutex<SidebarBindingState>>,
+             wake_w: Arc<dyn UiWakeNotifier>| {
+                let mut rx = search_controller.subscribe();
+                self.handle.spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        {
+                            let mut g = state_w.lock().expect("sidebar state lock");
+                            g.revision = g.revision.saturating_add(1);
+                        }
+                        wake_w.wake();
+                    }
+                })
+            };
+
+        let existing_same = {
+            let guard = self.state.lock().expect("sidebar state lock");
+            guard
+                .endpoints
+                .iter()
+                .find(|entry| entry.endpoint_id == endpoint_id)
+                .map(|entry| Arc::ptr_eq(&entry.run_binding, &run_binding))
+        };
+
+        if let Some(true) = existing_same {
             let mut guard = self.state.lock().expect("sidebar state lock");
             if let Some(existing) = guard
                 .endpoints
                 .iter_mut()
                 .find(|entry| entry.endpoint_id == endpoint_id)
             {
-                let same_binding = Arc::ptr_eq(&existing.run_binding, &run_binding);
                 existing.endpoint_label = endpoint_label;
                 existing.harness_kind = harness_kind;
                 existing.run_binding = Arc::clone(&run_binding);
-                if !same_binding {
-                    if let Some(old_watchers) = guard.watchers.remove(&endpoint_id) {
-                        for w in old_watchers {
-                            w.abort();
-                        }
-                    }
-                    let watcher = spawn_watcher(
-                        rx,
-                        runtime,
-                        run_binding,
-                        state_clone,
-                        wake_clone,
-                        prefs_clone,
-                        initial_ready,
-                    );
-                    guard.watchers.entry(endpoint_id).or_default().push(watcher);
-                }
                 guard.revision = guard.revision.saturating_add(1);
-                drop(guard);
-                self.wake.wake();
-                return;
             }
-            guard.endpoints.push(SidebarEndpointEntry {
-                endpoint_id: endpoint_id.clone(),
-                endpoint_label,
-                harness_kind,
-                run_binding: Arc::clone(&run_binding),
-            });
+            drop(guard);
+            self.wake.wake();
+            return;
+        }
+
+        let search_controller = {
+            let _enter = self.handle.enter();
+            Arc::new(
+                SidebarSearchController::new_with_messages(
+                    Arc::clone(&runtime),
+                    SidebarSearchMessages {
+                        unavailable: "Endpoint offline — filtering titles & folders locally".into(),
+                        unsupported:
+                            "Body search unavailable on this endpoint — filtering titles & folders locally"
+                                .into(),
+                    },
+                )
+                .expect("sidebar search controller requires tokio runtime"),
+            )
+        };
+
+        let initial_query = {
+            let mut guard = self.state.lock().expect("sidebar state lock");
+            if let Some(old_watchers) = guard.watchers.remove(&endpoint_id) {
+                for w in old_watchers {
+                    w.abort();
+                }
+            }
             let watcher = spawn_watcher(
                 rx,
                 runtime,
-                run_binding,
-                state_clone,
-                wake_clone,
+                Arc::clone(&run_binding),
+                Arc::clone(&state_clone),
+                Arc::clone(&wake_clone),
                 prefs_clone,
                 initial_ready,
             );
-            guard.watchers.entry(endpoint_id).or_default().push(watcher);
+            let search_watcher = spawn_search_watcher(&search_controller, state_clone, wake_clone);
+            if let Some(existing) = guard
+                .endpoints
+                .iter_mut()
+                .find(|entry| entry.endpoint_id == endpoint_id)
+            {
+                existing.endpoint_label = endpoint_label;
+                existing.harness_kind = harness_kind;
+                existing.run_binding = run_binding;
+                existing.search_controller = Arc::clone(&search_controller);
+            } else {
+                guard.endpoints.push(SidebarEndpointEntry {
+                    endpoint_id: endpoint_id.clone(),
+                    endpoint_label,
+                    harness_kind,
+                    run_binding,
+                    search_controller: Arc::clone(&search_controller),
+                });
+            }
+            guard
+                .watchers
+                .insert(endpoint_id, vec![watcher, search_watcher]);
             guard.revision = guard.revision.saturating_add(1);
+            guard.search_query.clone()
+        };
+        if !initial_query.trim().is_empty() {
+            let _ = search_controller.set_query(initial_query);
         }
         self.wake.wake();
     }
@@ -341,16 +419,153 @@ impl SidebarWorkbenchBinding {
     }
 
     pub fn set_search_query(&self, query: String) {
-        {
+        let controllers: Vec<Arc<SidebarSearchController>> = {
             let mut guard = self.state.lock().expect("sidebar state lock");
             if guard.search_query == query {
                 return;
             }
             guard.search_query = query.clone();
+            guard.visible_limit = guard.page_size;
             guard.revision = guard.revision.saturating_add(1);
+            guard
+                .endpoints
+                .iter()
+                .map(|entry| Arc::clone(&entry.search_controller))
+                .collect()
+        };
+        for controller in controllers {
+            let _ = controller.set_query(query.clone());
         }
         self.trigger_archived_search_if_enabled(&query);
         self.wake.wake();
+    }
+
+    pub fn set_page_size(&self, page_size: usize) {
+        let normalized = page_size.max(1);
+        {
+            let mut guard = self.state.lock().expect("sidebar state lock");
+            guard.page_size = normalized;
+            guard.visible_limit = normalized;
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        self.wake.wake();
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.state.lock().expect("sidebar state lock").page_size
+    }
+
+    pub fn visible_limit(&self) -> usize {
+        self.state.lock().expect("sidebar state lock").visible_limit
+    }
+
+    pub fn load_more(&self) {
+        {
+            let mut guard = self.state.lock().expect("sidebar state lock");
+            guard.visible_limit = guard.visible_limit.saturating_add(guard.page_size);
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        self.wake.wake();
+    }
+
+    pub fn retry_search(&self, endpoint_id: &str, key: &SidebarSearchKey) -> bool {
+        let controller = self
+            .state
+            .lock()
+            .expect("sidebar state lock")
+            .endpoints
+            .iter()
+            .find(|entry| entry.endpoint_id == endpoint_id)
+            .map(|entry| Arc::clone(&entry.search_controller));
+        let Some(controller) = controller else {
+            return false;
+        };
+        let ok = controller
+            .retry(&SidebarSearchIntent::Retry { key: key.clone() })
+            .is_ok();
+        if ok {
+            self.bump();
+        }
+        ok
+    }
+
+    pub fn search_status(&self) -> Option<SidebarSearchStatus> {
+        let (query, endpoints) = {
+            let guard = self.state.lock().expect("sidebar state lock");
+            (guard.search_query.clone(), guard.endpoints.clone())
+        };
+        if query.trim().is_empty() {
+            return None;
+        }
+        let has_real_endpoint = endpoints.iter().any(|ep| ep.endpoint_id != "unconfigured");
+        let mut status = SidebarSearchStatus {
+            query: query.clone(),
+            ..Default::default()
+        };
+        for ep in endpoints {
+            if has_real_endpoint && ep.endpoint_id == "unconfigured" {
+                continue;
+            }
+            let snapshot = ep.search_controller.snapshot();
+            if snapshot.query != query {
+                let supported = ep.run_binding.runtime().inspect(|s| {
+                    s.connection == ConnectionState::Ready
+                        && s.ready()
+                        && s.endpoint_capabilities.supports("session.search")
+                });
+                if supported {
+                    status.body_search_endpoints.push(ep.endpoint_label);
+                } else {
+                    status.local_only_endpoints.push(ep.endpoint_label);
+                }
+                continue;
+            }
+            match &snapshot.input.phase {
+                SidebarSearchPhase::Searching => {
+                    status.searching = true;
+                    status.body_search_endpoints.push(ep.endpoint_label);
+                }
+                SidebarSearchPhase::Complete { has_more } => {
+                    status.has_more_remote |= *has_more;
+                    status.body_hit_count =
+                        status.body_hit_count.saturating_add(snapshot.hits.len());
+                    status.body_search_endpoints.push(ep.endpoint_label);
+                }
+                SidebarSearchPhase::Failed {
+                    message,
+                    has_more,
+                    retryable,
+                } => {
+                    status.has_more_remote |= *has_more;
+                    if *retryable {
+                        status.body_search_endpoints.push(ep.endpoint_label.clone());
+                        if let Some(key) = snapshot.input.key.clone() {
+                            status.retryable_failures.push(SidebarSearchRetryTarget {
+                                endpoint_id: ep.endpoint_id,
+                                endpoint_label: ep.endpoint_label,
+                                message: message.clone(),
+                                key,
+                            });
+                        }
+                    } else {
+                        status.local_only_endpoints.push(ep.endpoint_label);
+                    }
+                }
+                SidebarSearchPhase::Idle => {
+                    let supported = ep.run_binding.runtime().inspect(|s| {
+                        s.connection == ConnectionState::Ready
+                            && s.ready()
+                            && s.endpoint_capabilities.supports("session.search")
+                    });
+                    if supported {
+                        status.body_search_endpoints.push(ep.endpoint_label);
+                    } else {
+                        status.local_only_endpoints.push(ep.endpoint_label);
+                    }
+                }
+            }
+        }
+        Some(status)
     }
 
     fn update_preferences(&self, update: impl FnOnce(&mut SidebarPreferences)) {
@@ -607,6 +822,7 @@ impl SidebarWorkbenchBinding {
             endpoints,
             registered_workspaces,
             query,
+            visible_limit,
             fallback_prefs,
             fallback_pins,
             fallback_archived,
@@ -616,11 +832,26 @@ impl SidebarWorkbenchBinding {
                 guard.endpoints.clone(),
                 guard.registered_workspaces.clone(),
                 guard.search_query.clone(),
+                guard.visible_limit,
                 guard.fallback_preferences.clone(),
                 guard.fallback_pins.clone(),
                 guard.fallback_archived.clone(),
             )
         };
+
+        let mut content_hits = BTreeMap::new();
+        if !query.trim().is_empty() {
+            for ep in &endpoints {
+                let snapshot = ep.search_controller.snapshot();
+                if snapshot.query == query
+                    && matches!(snapshot.input.phase, SidebarSearchPhase::Complete { .. })
+                {
+                    for m in &snapshot.hits {
+                        content_hits.insert(m.address.clone(), m.hit.snippet.clone());
+                    }
+                }
+            }
+        }
 
         let (preferences, mut pinned_addresses, per_endpoint_archived) =
             if let Some(store) = &self.preferences_store {
@@ -679,12 +910,17 @@ impl SidebarWorkbenchBinding {
             })
             .collect();
 
-        project_sidebar_with_workspaces(
+        let augmentation = SidebarSearchAugmentation {
+            content_hits,
+            page_limit: Some(visible_limit),
+        };
+        project_sidebar_with_search(
             &sources,
             &registered_workspaces,
             &pinned_addresses,
             &preferences,
             &query,
+            &augmentation,
             now_epoch_ms(),
         )
     }

@@ -612,6 +612,18 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                                 }
                             }
                         }
+                        SidebarIntent::RetrySearch(targets) => {
+                            if let Some(sb) = &sidebar_binding {
+                                for (endpoint_id, key) in targets {
+                                    sb.retry_search(&endpoint_id, &key);
+                                }
+                            }
+                        }
+                        SidebarIntent::LoadMore => {
+                            if let Some(sb) = &sidebar_binding {
+                                sb.load_more();
+                            }
+                        }
                         SidebarIntent::OpenSettings => {
                             *self.selected.borrow_mut() = ShowcaseComponent::Settings;
                             workbench.bump_revision();

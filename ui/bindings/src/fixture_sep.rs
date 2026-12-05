@@ -99,6 +99,24 @@ fn append_row(line: &mut SessionLine, kind: &str, data: Value) {
     }));
 }
 
+fn extract_content_text(value: &Value) -> String {
+    if let Some(s) = value.as_str() {
+        return s.to_owned();
+    }
+    if let Some(arr) = value.as_array() {
+        return arr
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    String::new()
+}
+
 fn summary_value(id: &str, line: &SessionLine) -> Value {
     let mut obj = json!({
         "sessionId": id,
@@ -1475,26 +1493,54 @@ impl SessionEndpoint for ConnectedFixtureEndpoint {
                 Ok(json!({ "updated": true }))
             }
             "session.search" => {
-                let query = payload["query"].as_str().unwrap_or("").to_lowercase();
+                let raw_query = payload["query"].as_str().unwrap_or("");
+                let query = raw_query.trim().to_lowercase();
                 let guard = self.fixture.inner.lock().expect("fixture lock");
-                let items: Vec<Value> = guard
-                    .sessions
-                    .iter()
-                    .filter(|(id, line)| {
-                        query.is_empty()
-                            || id.to_lowercase().contains(&query)
-                            || line.meta.title.to_lowercase().contains(&query)
-                    })
-                    .map(|(id, line)| {
-                        json!({
+                let mut items: Vec<Value> = Vec::new();
+                for (id, line) in &guard.sessions {
+                    let snippet =
+                        if query.is_empty() || line.meta.title.to_lowercase().contains(&query) {
+                            Some(line.meta.title.clone())
+                        } else if id.to_lowercase().contains(&query) {
+                            Some(id.clone())
+                        } else {
+                            line.rows.iter().rev().find_map(|row| {
+                                let kind = row.event.kind.as_str();
+                                let data = &row.event.data;
+                                let text = match kind {
+                                    "user/message" => extract_content_text(&data["content"]),
+                                    "assistant/message" => {
+                                        extract_content_text(&data["message"]["content"])
+                                    }
+                                    _ => String::new(),
+                                };
+                                let lower = text.to_lowercase();
+                                let pos = lower.find(&query)?;
+                                let before = lower[..pos].chars().count();
+                                let start = before.saturating_sub(40);
+                                let count = query.chars().count().saturating_add(80);
+                                let mut excerpt: String =
+                                    text.chars().skip(start).take(count).collect();
+                                if start > 0 {
+                                    excerpt.insert(0, '…');
+                                }
+                                if text.chars().count() > start + count {
+                                    excerpt.push('…');
+                                }
+                                Some(excerpt)
+                            })
+                        };
+                    if let Some(snippet) = snippet {
+                        items.push(json!({
                             "sessionId": id,
+                            "snippet": snippet,
                             "title": line.meta.title,
                             "cwd": line.meta.cwd,
                             "workspaceId": line.meta.workspace_id,
-                        })
-                    })
-                    .collect();
-                Ok(json!({ "items": items }))
+                        }));
+                    }
+                }
+                Ok(json!({ "items": items, "hasMore": false }))
             }
             "session.cancel" => {
                 let id = string(&payload, "sessionId")?.to_owned();

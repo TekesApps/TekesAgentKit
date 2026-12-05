@@ -25,7 +25,10 @@ pub use settings::{
     HarnessSettingField, HarnessSettingKind, HarnessSettingsBinding, HarnessSettingsState,
     MASKED_SECRET_DISPLAY,
 };
-pub use sidebar::SidebarWorkbenchBinding;
+pub use sidebar::{
+    DEFAULT_SIDEBAR_PAGE_SIZE, SidebarSearchRetryTarget, SidebarSearchStatus,
+    SidebarWorkbenchBinding,
+};
 pub use tasks_sidechat::{
     ChildRunBinding, ChildRunStatus, ChildRunViewSnapshot, QueuedPromptItem, SideChatAccess,
     SideChatBinding, SideChatViewSnapshot, TaskRowEntry, project_queued_prompts, project_tasks,

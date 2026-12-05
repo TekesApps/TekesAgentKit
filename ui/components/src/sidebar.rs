@@ -13,11 +13,11 @@ use crate::ui_helpers::{
 use std::collections::{BTreeMap, BTreeSet};
 use tekes_agent_contract::SessionAddress;
 use tekes_agent_presentation::{
-    SidebarGroup, SidebarGroupBy, SidebarGroupKey, SidebarProjection, SidebarSessionItem,
-    SidebarSessionKind, SidebarSort,
+    SidebarGroup, SidebarGroupBy, SidebarGroupKey, SidebarProjection, SidebarSearchKey,
+    SidebarSessionItem, SidebarSessionKind, SidebarSort,
 };
 use tekes_ui_controls::{
-    ButtonVariant, ScrollArea,
+    ButtonVariant, DraftRevision, ExternalSelection, ExternalUndo, ScrollArea,
     composition::{
         Button, Component, ComponentId, Content, ContentActionKind, ContentActionPayload,
         ContentActionRecord, ContentActionSource, ContentHost, ContentRole, DisclosureContent,
@@ -36,6 +36,25 @@ pub struct SidebarConnectionStatus {
     pub endpoint_id: String,
     pub message: String,
     pub can_reconnect: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarSearchRetryTargetModel {
+    pub endpoint_id: String,
+    pub endpoint_label: String,
+    pub message: String,
+    pub key: SidebarSearchKey,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SidebarSearchStatusModel {
+    pub query: String,
+    pub searching: bool,
+    pub has_more_remote: bool,
+    pub retryable_failures: Vec<SidebarSearchRetryTargetModel>,
+    pub local_only_endpoints: Vec<String>,
+    pub body_search_endpoints: Vec<String>,
+    pub body_hit_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +95,8 @@ pub enum SidebarIntent {
     ArchiveSession(SessionAddress),
     UnarchiveSession(SessionAddress),
     ReconnectEndpoint(String),
+    RetrySearch(Vec<(String, SidebarSearchKey)>),
+    LoadMore,
     OpenSettings,
 }
 
@@ -147,6 +168,10 @@ pub struct SidebarSurface {
     archived_notice_target: Option<(SessionAddress, String)>,
     last_connection_sig: Option<String>,
     connection_endpoint_id: Option<String>,
+    last_search_status_sig: Option<String>,
+    search_retry_targets: Vec<(String, SidebarSearchKey)>,
+    last_pagination_sig: Option<String>,
+    search_synced_rev: u64,
 }
 
 impl Default for SidebarSurface {
@@ -182,6 +207,10 @@ impl SidebarSurface {
             archived_notice_target: None,
             last_connection_sig: None,
             connection_endpoint_id: None,
+            last_search_status_sig: None,
+            search_retry_targets: Vec::new(),
+            last_pagination_sig: None,
+            search_synced_rev: 0,
         }
     }
 
@@ -334,12 +363,22 @@ impl SidebarSurface {
             StackContent::vertical(0.0, Vec::new()),
         );
 
+        let search_status_slot = Content::new(
+            SIDEBAR_SEARCH_STATUS_SLOT_ID,
+            StackContent::vertical(0.0, Vec::new()),
+        );
+
         let groups_stack = Content::new(
             SIDEBAR_GROUPS_STACK_ID,
             StackContent::vertical(Spacing::Tight.value(), Vec::new()),
         );
 
         let list_scroll = ScrollContent::new(ScrollArea::default(), groups_stack).scrollbar(true);
+
+        let pagination_slot = Content::new(
+            SIDEBAR_PAGINATION_SLOT_ID,
+            StackContent::vertical(0.0, Vec::new()),
+        );
 
         let archived_notice_slot = Content::new(
             SIDEBAR_ARCHIVED_NOTICE_ROW_ID,
@@ -379,7 +418,9 @@ impl SidebarSurface {
             vec![
                 top_bar,
                 search_slot,
+                search_status_slot,
                 Content::new(SIDEBAR_LIST_SCROLL_ID, list_scroll),
+                pagination_slot,
                 archived_notice_slot,
                 rename_slot,
                 connection_slot,
@@ -600,29 +641,79 @@ impl SidebarSurface {
         }
     }
 
+    fn compact_snippet(snippet: &str) -> String {
+        let normalized: String = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+        let count = normalized.graphemes(true).count();
+        if count > 88 {
+            let truncated: String = normalized.graphemes(true).take(87).collect();
+            format!("{truncated}\u{2026}")
+        } else {
+            normalized
+        }
+    }
+
+    fn search_meta_line(item: &SidebarSessionItem) -> String {
+        let project = item
+            .folder_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unassigned");
+        let endpoint = item.endpoint_label.trim();
+        if endpoint.is_empty() {
+            project.to_owned()
+        } else {
+            format!("{project} \u{00b7} {endpoint}")
+        }
+    }
+
     fn row_content(
         key: ListItemKey,
         icon_name: &str,
         title: String,
         endpoint_badge: Option<&str>,
+        meta_line: Option<&str>,
+        snippet: Option<&str>,
     ) -> Content {
-        let decor_base = SIDEBAR_ROW_DECOR_BASE + key.0 * 4;
+        let decor_base = SIDEBAR_ROW_DECOR_BASE + key.0 * 8;
         let row_id = ComponentId(decor_base);
         let icon_id = ComponentId(decor_base + 1);
         let title_id = ComponentId(decor_base + 2);
         let badge_id = ComponentId(decor_base + 3);
-        let mut children = vec![
+        let top_row_id = ComponentId(decor_base + 4);
+        let meta_id = ComponentId(decor_base + 5);
+        let snippet_id = ComponentId(decor_base + 6);
+
+        let mut top_children = vec![
             plain_icon(icon_id, icon_name),
             Content::new(title_id, TextContent::new(title)),
         ];
-        if let Some(badge) = endpoint_badge {
-            children.push(Content::new(badge_id, caption_text(badge)));
+        if snippet.is_none()
+            && let Some(badge) = endpoint_badge
+        {
+            top_children.push(Content::new(badge_id, caption_text(badge)));
         }
-        Content::new(
-            row_id,
-            StackContent::horizontal(Spacing::Tight.value(), children)
-                .with_flexible_child(title_id),
-        )
+        let top_row = StackContent::horizontal(Spacing::Tight.value(), top_children)
+            .with_flexible_child(title_id);
+
+        if let Some(snippet_text) = snippet {
+            let mut lines = vec![Content::new(top_row_id, top_row)];
+            if let Some(meta) = meta_line
+                && !meta.trim().is_empty()
+            {
+                lines.push(Content::new(meta_id, caption_text(meta.to_owned())));
+            }
+            lines.push(Content::new(
+                snippet_id,
+                caption_text(snippet_text.to_owned()),
+            ));
+            Content::new(
+                row_id,
+                StackContent::vertical(Spacing::Micro.value(), lines),
+            )
+        } else {
+            Content::new(row_id, top_row)
+        }
     }
 
     fn set_search_visible(&self, host: &mut ContentHost, visible: bool) {
@@ -976,6 +1067,153 @@ impl SidebarSurface {
         }
     }
 
+    pub fn sync_search_status(
+        &mut self,
+        host: &mut ContentHost,
+        status: Option<&SidebarSearchStatusModel>,
+    ) {
+        if let Some(s) = status
+            && !s.query.is_empty()
+            && self.search_query != s.query
+        {
+            self.search_query = s.query.clone();
+            self.search_open = true;
+            self.set_search_visible(host, true);
+            if let Some(field) = host
+                .get_mut(SIDEBAR_SEARCH_ID)
+                .and_then(|c| c.component_mut::<SearchFieldContent>())
+                && field.query() != self.search_query
+            {
+                let baseline = field.input().external_baseline();
+                self.search_synced_rev = self.search_synced_rev.saturating_add(1).max(1);
+                let _ = field.apply_query(
+                    &baseline,
+                    &DraftRevision {
+                        identity: "sidebar-search".to_owned(),
+                        version: self.search_synced_rev,
+                        payload: self.search_query.clone(),
+                    },
+                    ExternalSelection::Preserve,
+                    ExternalUndo::Transaction,
+                );
+            }
+        }
+
+        let (summary_text, retry_targets, sig) = if let Some(s) = status {
+            let mut parts: Vec<String> = Vec::new();
+            let mut sig_parts: Vec<String> = Vec::new();
+            let retry_targets: Vec<(String, SidebarSearchKey)> = s
+                .retryable_failures
+                .iter()
+                .map(|t| (t.endpoint_id.clone(), t.key.clone()))
+                .collect();
+
+            if s.searching {
+                parts.push("Searching conversations\u{2026}".to_owned());
+            }
+            if !s.retryable_failures.is_empty() {
+                let fail_msgs: Vec<String> = s
+                    .retryable_failures
+                    .iter()
+                    .map(|f| format!("{} search failed: {}", f.endpoint_label, f.message))
+                    .collect();
+                parts.push(fail_msgs.join("; "));
+            }
+            if !s.local_only_endpoints.is_empty() {
+                let locals = s.local_only_endpoints.join(", ");
+                if s.body_search_endpoints.is_empty() {
+                    parts.push(format!("Local filter only (titles & folders): {locals}"));
+                } else {
+                    parts.push(format!("Local filter (titles & folders): {locals}"));
+                }
+            }
+            if s.has_more_remote {
+                parts.push("More matches are available. Refine your search.".to_owned());
+            }
+
+            let text = parts.join(" \u{00b7} ");
+            sig_parts.push(s.searching.to_string());
+            sig_parts.push(s.has_more_remote.to_string());
+            for t in &s.retryable_failures {
+                sig_parts.push(format!(
+                    "{}:{}:{}:{}",
+                    t.endpoint_id, t.key.generation, t.key.connection_epoch, t.message
+                ));
+            }
+            sig_parts.push(s.local_only_endpoints.join(","));
+            sig_parts.push(s.body_search_endpoints.join(","));
+            let sig = if text.is_empty() && retry_targets.is_empty() {
+                String::new()
+            } else {
+                format!("{text}|{}", sig_parts.join("|"))
+            };
+            (text, retry_targets, sig)
+        } else {
+            (String::new(), Vec::new(), String::new())
+        };
+
+        self.search_retry_targets = retry_targets;
+        if self.last_search_status_sig.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+        self.last_search_status_sig = Some(sig);
+
+        let children = if summary_text.is_empty() && self.search_retry_targets.is_empty() {
+            Vec::new()
+        } else {
+            let mut items = Vec::new();
+            if !summary_text.is_empty() {
+                items.push(Content::new(
+                    SIDEBAR_SEARCH_STATUS_TEXT_ID,
+                    caption_text(summary_text),
+                ));
+            }
+            if !self.search_retry_targets.is_empty() {
+                let mut retry_btn =
+                    Button::new("Retry search").with_accessible_name("Retry sidebar search");
+                retry_btn.set_variant(ButtonVariant::Panel);
+                items.push(Content::new(SIDEBAR_SEARCH_RETRY_BTN_ID, retry_btn));
+            }
+            vec![card_panel(
+                SIDEBAR_SEARCH_STATUS_PANEL_ID,
+                Content::new(
+                    SIDEBAR_SEARCH_STATUS_STACK_ID,
+                    StackContent::vertical(Spacing::Tight.value(), items),
+                ),
+                Insets::new(6.0, 8.0, 6.0, 8.0),
+            )]
+        };
+        replace_stack_children(host, SIDEBAR_SEARCH_STATUS_SLOT_ID, children);
+    }
+
+    fn sync_pagination(&mut self, host: &mut ContentHost, projection: &SidebarProjection) {
+        let sig = if projection.has_more_items {
+            let remaining = projection
+                .total_active_count
+                .saturating_sub(projection.visible_active_count);
+            format!("more:{remaining}")
+        } else {
+            String::new()
+        };
+        if self.last_pagination_sig.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+        self.last_pagination_sig = Some(sig);
+
+        let children = if projection.has_more_items {
+            let remaining = projection
+                .total_active_count
+                .saturating_sub(projection.visible_active_count);
+            let label = format!("Show more ({remaining} more)");
+            let mut btn = Button::new(label.clone()).with_accessible_name("Show more threads");
+            btn.set_variant(ButtonVariant::Quiet);
+            vec![Content::new(SIDEBAR_LOAD_MORE_BTN_ID, btn)]
+        } else {
+            Vec::new()
+        };
+        replace_stack_children(host, SIDEBAR_PAGINATION_SLOT_ID, children);
+    }
+
     pub fn sync_connection_status(
         &mut self,
         host: &mut ContentHost,
@@ -1183,10 +1421,14 @@ impl SidebarSurface {
                         let icon_name = Self::icon_for(item);
                         let title = title.clone();
                         let badge = Self::badge_for(item, view_model);
+                        let snippet = item.search_snippet.as_deref().map(Self::compact_snippet);
+                        let meta_line = snippet.as_ref().map(|_| Self::search_meta_line(item));
                         let row_sig = format!(
-                            "{}:{icon_name}:{title}:{}",
+                            "{}:{icon_name}:{title}:{}:{}:{}",
                             key.0,
-                            badge.as_deref().unwrap_or("")
+                            badge.as_deref().unwrap_or(""),
+                            meta_line.as_deref().unwrap_or(""),
+                            snippet.as_deref().unwrap_or(""),
                         );
                         list_sig.push_str(&row_sig);
                         list_sig.push('|');
@@ -1206,6 +1448,8 @@ impl SidebarSurface {
                                 icon_name,
                                 title,
                                 badge.as_deref(),
+                                meta_line.as_deref(),
+                                snippet.as_deref(),
                             )),
                         });
                     }
@@ -1367,10 +1611,14 @@ impl SidebarSurface {
                     let icon_name = Self::icon_for(item);
                     let title = title.clone();
                     let badge = Self::badge_for(item, view_model);
+                    let snippet = item.search_snippet.as_deref().map(Self::compact_snippet);
+                    let meta_line = snippet.as_ref().map(|_| Self::search_meta_line(item));
                     let row_sig = format!(
-                        "{}:{icon_name}:{title}:{}",
+                        "{}:{icon_name}:{title}:{}:{}:{}",
                         key.0,
-                        badge.as_deref().unwrap_or("")
+                        badge.as_deref().unwrap_or(""),
+                        meta_line.as_deref().unwrap_or(""),
+                        snippet.as_deref().unwrap_or(""),
                     );
                     list_sig.push_str(&row_sig);
                     list_sig.push('|');
@@ -1388,6 +1636,8 @@ impl SidebarSurface {
                             icon_name,
                             title,
                             badge.as_deref(),
+                            meta_line.as_deref(),
+                            snippet.as_deref(),
                         ))
                     };
                     updated_row_sigs.push((key, row_sig));
@@ -1656,6 +1906,8 @@ impl SidebarSurface {
                     .insert(mounted.list_menu_id, fallback_archived);
             }
         }
+
+        self.sync_pagination(host, &view_model.projection);
     }
 
     fn dispatch_menu_action(
@@ -2001,6 +2253,16 @@ impl SidebarSurface {
                     id if id == SIDEBAR_RETRY_BTN_ID => {
                         let ep = self.connection_endpoint_id.clone().unwrap_or_default();
                         out.push(SidebarIntent::ReconnectEndpoint(ep));
+                    }
+                    id if id == SIDEBAR_SEARCH_RETRY_BTN_ID
+                        && !self.search_retry_targets.is_empty() =>
+                    {
+                        out.push(SidebarIntent::RetrySearch(
+                            self.search_retry_targets.clone(),
+                        ));
+                    }
+                    id if id == SIDEBAR_LOAD_MORE_BTN_ID => {
+                        out.push(SidebarIntent::LoadMore);
                     }
                     id if id == SIDEBAR_SETTINGS_BTN_ID => out.push(SidebarIntent::OpenSettings),
                     _ => {}
