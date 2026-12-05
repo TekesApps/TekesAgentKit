@@ -6,8 +6,8 @@ use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tekes_agent_components_ui::{
-    ResponsiveWidthMode, SIDEBAR_SHELL_ID, SidebarConnectionStatus, SidebarIntent, SidebarSurface,
-    SidebarViewModel,
+    ResponsiveWidthMode, SIDEBAR_SHELL_ID, SidebarConnectionStatus, SidebarIntent,
+    SidebarSearchRetryTargetModel, SidebarSearchStatusModel, SidebarSurface, SidebarViewModel,
 };
 use tekes_agent_contract::SessionAddress;
 use tekes_agent_presentation::{
@@ -123,18 +123,45 @@ impl AgentContainerAdapter for SidebarAdapter {
                 .run_binding()
                 .and_then(|r| r.active_session_address())
         });
-        let view_model = if let Some(sidebar_binding) = workbench.sidebar_binding() {
-            SidebarViewModel {
-                projection: sidebar_binding.projection(),
-                selected_session,
-                show_endpoint_badges: sidebar_binding.endpoint_count() > 1,
-            }
+        let (view_model, search_status) = if let Some(sidebar_binding) = workbench.sidebar_binding()
+        {
+            let status = sidebar_binding
+                .search_status()
+                .map(|s| SidebarSearchStatusModel {
+                    query: s.query,
+                    searching: s.searching,
+                    has_more_remote: s.has_more_remote,
+                    retryable_failures: s
+                        .retryable_failures
+                        .into_iter()
+                        .map(|t| SidebarSearchRetryTargetModel {
+                            endpoint_id: t.endpoint_id,
+                            endpoint_label: t.endpoint_label,
+                            message: t.message,
+                            key: t.key,
+                        })
+                        .collect(),
+                    local_only_endpoints: s.local_only_endpoints,
+                    body_search_endpoints: s.body_search_endpoints,
+                    body_hit_count: s.body_hit_count,
+                });
+            (
+                SidebarViewModel {
+                    projection: sidebar_binding.projection(),
+                    selected_session,
+                    show_endpoint_badges: sidebar_binding.endpoint_count() > 1,
+                },
+                status,
+            )
         } else if let Some((projection, show_endpoint_badges)) = self.project_from_runs(workbench) {
-            SidebarViewModel {
-                projection,
-                selected_session,
-                show_endpoint_badges,
-            }
+            (
+                SidebarViewModel {
+                    projection,
+                    selected_session,
+                    show_endpoint_badges,
+                },
+                None,
+            )
         } else {
             return;
         };
@@ -161,6 +188,8 @@ impl AgentContainerAdapter for SidebarAdapter {
             });
         self.surface
             .sync_connection_status(host, offline_status.as_ref());
+        self.surface
+            .sync_search_status(host, search_status.as_ref());
         self.surface.sync(host, &view_model, width_mode);
     }
 
@@ -314,6 +343,18 @@ impl AgentContainerAdapter for SidebarAdapter {
                                 run.reconnect();
                             }
                         }
+                    }
+                }
+                SidebarIntent::RetrySearch(targets) => {
+                    if let Some(sb) = &sidebar_binding {
+                        for (endpoint_id, key) in targets {
+                            sb.retry_search(&endpoint_id, &key);
+                        }
+                    }
+                }
+                SidebarIntent::LoadMore => {
+                    if let Some(sb) = &sidebar_binding {
+                        sb.load_more();
                     }
                 }
                 SidebarIntent::OpenSettings => {
