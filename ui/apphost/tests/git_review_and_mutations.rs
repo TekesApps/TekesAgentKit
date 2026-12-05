@@ -15,7 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tekes_agent_apphost::{AgentRunContainer, SharedAgentWorkbench, WorkspaceChangesContainer};
 use tekes_agent_components_ui::{
-    CHANGES_COMMIT_BTN_ID, CHANGES_DIFF_RICH_ID, CHANGES_NEW_BRANCH_BTN_ID, CHANGES_STATUS_TEXT_ID,
+    CHANGES_COMMIT_BTN_ID, CHANGES_COMMIT_CHECKBOX_BASE, CHANGES_COMMIT_TOGGLE_BTN_ID,
+    CHANGES_DIFF_RICH_ID, CHANGES_NEW_BRANCH_BTN_ID, CHANGES_STATUS_TEXT_ID,
+    ChangesReviewDiffLayout, ChangesReviewFileRow, ChangesReviewMenuOption, ChangesReviewScopeKind,
+    ChangesReviewStatusKind, ChangesReviewViewModel, ResponsiveWidthMode, WorkspaceChangesSurface,
 };
 use tekes_agent_contract::{
     ArtifactSelectionResolution, EndpointConnector, Error, Result, WorkspaceMethod,
@@ -28,7 +31,15 @@ use tekes_agent_ui_bindings::{
     RunWorkbenchBinding, SessionTurnOption, UiWakeNotifier, WorkspaceBinding,
     WorkspaceGitStatusState,
 };
-use tekes_ui_controls::composition::{Button, TextContent};
+use tekes_ui_controls::composition::{
+    Button, ComponentId, ContentEvent, ContentHost, ContentRole, TextContent,
+};
+use tekes_ui_scene::{Point, Rect, Scene, Size};
+use tekes_ui_text::{
+    coretext::{CoreTextFonts, CoreTextShaper},
+    traits::Shaper,
+};
+use tekes_ui_tokens::{Palette, Rgba, Theme, proposal};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -897,4 +908,249 @@ fn non_repository_renders_honest_state_and_disables_git_mutations() {
             .unwrap();
         assert!(commit_btn.is_disabled());
     });
+}
+
+struct ReviewRenderTextBackend(CoreTextShaper);
+
+impl ReviewRenderTextBackend {
+    fn new() -> Self {
+        Self(CoreTextShaper::new(CoreTextFonts::new()))
+    }
+}
+
+impl tekes_ui_controls::TextSurfaceTextRenderer for ReviewRenderTextBackend {
+    fn push_visible(
+        &mut self,
+        _: &mut Scene,
+        _: &tekes_ui_text::Paragraph,
+        _: Point,
+        _: Rgba,
+        _: Rect,
+    ) {
+    }
+}
+
+impl tekes_ui_controls::TextSurfaceHost for ReviewRenderTextBackend {
+    fn shape_surface(
+        &mut self,
+        text: &str,
+        role: proposal::TextRole,
+        width: Option<f32>,
+    ) -> std::rc::Rc<tekes_ui_text::Paragraph> {
+        std::rc::Rc::new(self.0.shape(
+            text,
+            &TextStyle::system(role.style().size),
+            &ShapeOptions {
+                width: width.map(f64::from),
+                line_spacing: 0.0,
+            },
+        ))
+    }
+}
+
+impl tekes_ui_controls::ButtonTextRenderer for ReviewRenderTextBackend {
+    fn measure(&mut self, text: &str, role: proposal::TextRole, width: f32) -> Size {
+        let p = tekes_ui_controls::TextSurfaceHost::shape_surface(self, text, role, Some(width));
+        Size::new(p.width as f32, p.height as f32)
+    }
+
+    fn draw(
+        &mut self,
+        _: &mut Scene,
+        _: &str,
+        _: proposal::TextRole,
+        _: Rect,
+        _: tekes_ui_controls::ButtonTextAlign,
+        _: Rgba,
+    ) {
+    }
+
+    fn text_surface_host(&mut self) -> Option<&mut dyn tekes_ui_controls::TextSurfaceHost> {
+        Some(self)
+    }
+
+    fn icon_renderer(&mut self) -> Option<&mut dyn tekes_ui_controls::layout_view::IconRenderer> {
+        Some(self)
+    }
+}
+
+impl tekes_ui_controls::layout_view::IconRenderer for ReviewRenderTextBackend {
+    fn draw_icon(&mut self, _: &mut Scene, _: &str, _: Rect, _: Rgba) {}
+
+    fn prepare_icon(
+        &mut self,
+        _: &str,
+        _: f32,
+        _: f32,
+        _: Rgba,
+    ) -> std::result::Result<
+        tekes_ui_controls::composition::IconImage,
+        tekes_ui_controls::composition::IconRenderError,
+    > {
+        Ok(tekes_ui_controls::composition::IconImage::new(
+            tekes_ui_scene::ImageId(1),
+            std::rc::Rc::new(()),
+        ))
+    }
+}
+
+use tekes_ui_text::{ShapeOptions, TextStyle};
+
+#[test]
+fn rendered_commit_drawer_publishes_clickable_checkboxes_with_valid_geometry() {
+    let mut host = ContentHost::new(WorkspaceChangesSurface::build_content()).unwrap();
+    host.set_action_events(true);
+    let mut surface = WorkspaceChangesSurface::new();
+    let mut text = ReviewRenderTextBackend::new();
+    let area = Rect::new(0.0, 0.0, 460.0, 800.0);
+    let palette = Palette::from(Theme::LIGHT);
+
+    let mut model = ChangesReviewViewModel {
+        connection_id: "local-wse".to_owned(),
+        workspace_id: "ws-render".to_owned(),
+        status: ChangesReviewStatusKind::Ready,
+        repository_label: "alpha".to_owned(),
+        repositories: vec![ChangesReviewMenuOption {
+            value: "/tmp/alpha".to_owned(),
+            label: "alpha (main)".to_owned(),
+            selected: true,
+            disabled: false,
+        }],
+        branch_label: "main".to_owned(),
+        branches: vec![ChangesReviewMenuOption {
+            value: "main".to_owned(),
+            label: "main".to_owned(),
+            selected: true,
+            disabled: false,
+        }],
+        scope: ChangesReviewScopeKind::Uncommitted,
+        scope_label: "Uncommitted".to_owned(),
+        target_label: "—".to_owned(),
+        targets: Vec::new(),
+        comparison_label: "HEAD -> Working tree".to_owned(),
+        counts_label: "2 files (+2 -1)".to_owned(),
+        layout: ChangesReviewDiffLayout::Unified,
+        files: vec![
+            ChangesReviewFileRow {
+                path: "tracked.rs".to_owned(),
+                label: "M tracked.rs (+1 -1)".to_owned(),
+                is_binary: false,
+                checked_for_commit: true,
+                is_conflict: false,
+            },
+            ChangesReviewFileRow {
+                path: "keep_dirty.txt".to_owned(),
+                label: "? keep_dirty.txt (+1 -0)".to_owned(),
+                is_binary: false,
+                checked_for_commit: false,
+                is_conflict: false,
+            },
+        ],
+        commit_candidates: vec![
+            ChangesReviewFileRow {
+                path: "tracked.rs".to_owned(),
+                label: "M tracked.rs (+1 -1)".to_owned(),
+                is_binary: false,
+                checked_for_commit: true,
+                is_conflict: false,
+            },
+            ChangesReviewFileRow {
+                path: "keep_dirty.txt".to_owned(),
+                label: "? keep_dirty.txt (+1 -0)".to_owned(),
+                is_binary: false,
+                checked_for_commit: false,
+                is_conflict: false,
+            },
+        ],
+        selected_path: Some("tracked.rs".to_owned()),
+        diff_revision: "rev-1".to_owned(),
+        diff_text: "@@ -1 +1 @@\n-a\n+b\n".to_owned(),
+        selected_is_binary: false,
+        can_change_branch: true,
+        can_commit: true,
+        banner_notice: None,
+        banner_error: None,
+    };
+
+    surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+    host.render(&mut Scene::new(), &mut text, area, area, palette)
+        .unwrap();
+
+    // Click `Files (1/2)` to open the selective commit drawer.
+    let toggle_center = host
+        .semantics()
+        .into_iter()
+        .find(|n| n.id == CHANGES_COMMIT_TOGGLE_BTN_ID)
+        .map(|n| n.frame.center())
+        .expect("commit toggle button published");
+    let _ = host.event(&ContentEvent::PointerMove(toggle_center));
+    let down = host.event(&ContentEvent::PointerDown(toggle_center));
+    assert!(down.consumed, "toggle button should accept PointerDown");
+    // Simulate pointer-down dispatch calling sync_review only when records exist:
+    assert!(host.drain_action_records().is_empty());
+    let up = host.event(&ContentEvent::PointerUp(toggle_center));
+    assert!(up.activated, "toggle button should activate on PointerUp");
+    let records = host.drain_action_records();
+    let intents = surface.handle_review_actions(&host, &model, &records);
+    assert!(intents.is_empty());
+    surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+    host.render(&mut Scene::new(), &mut text, area, area, palette)
+        .unwrap();
+
+    // Verify both checkboxes appear in semantics with enabled=true and non-empty geometry bounds.
+    let sem = host.semantics();
+    let scope = host.semantic_scope();
+    let geom = scope
+        .geometry_snapshot()
+        .expect("current geometry snapshot after opening drawer");
+
+    let cb0 = sem
+        .iter()
+        .find(|n| n.id == ComponentId(CHANGES_COMMIT_CHECKBOX_BASE))
+        .expect("first checkbox semantic node");
+    let cb1 = sem
+        .iter()
+        .find(|n| n.id == ComponentId(CHANGES_COMMIT_CHECKBOX_BASE + 1))
+        .expect("second checkbox semantic node");
+    assert_eq!(cb0.semantics.role, ContentRole::Checkbox);
+    assert_eq!(cb0.semantics.name, "M tracked.rs (+1 -1)");
+    assert!(
+        !cb0.semantics.disabled,
+        "first checkbox must not be disabled"
+    );
+    assert_eq!(cb1.semantics.role, ContentRole::Checkbox);
+    assert_eq!(cb1.semantics.name, "? keep_dirty.txt (+1 -0)");
+    assert!(
+        !cb1.semantics.disabled,
+        "second checkbox must not be disabled"
+    );
+
+    let cb1_bounds = geom
+        .bounds(cb1.id, None, cb1.frame)
+        .expect("cb1 geometry bounds lookup")
+        .expect("cb1 should have non-empty visible geometry");
+    assert!(cb1_bounds.size.width > 0.0 && cb1_bounds.size.height > 0.0);
+
+    // Click second checkbox center and verify SetCommitPathChecked intent.
+    let cb1_center = cb1_bounds.center();
+    let d1 = host.event(&ContentEvent::PointerDown(cb1_center));
+    assert!(d1.consumed, "checkbox PointerDown must be consumed");
+    let u1 = host.event(&ContentEvent::PointerUp(cb1_center));
+    assert!(u1.activated, "checkbox PointerUp must activate");
+    let records = host.drain_action_records();
+    let intents = surface.handle_review_actions(&host, &model, &records);
+    assert!(
+        intents.iter().any(|i| matches!(
+            i,
+            tekes_agent_components_ui::ChangesReviewIntent::SetCommitPathChecked {
+                path,
+                checked: true
+            } if path == "keep_dirty.txt"
+        )),
+        "expected SetCommitPathChecked for keep_dirty.txt, got: {intents:?}"
+    );
+    model.commit_candidates[1].checked_for_commit = true;
+    surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+    host.render(&mut Scene::new(), &mut text, area, area, palette)
+        .unwrap();
 }

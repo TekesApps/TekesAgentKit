@@ -370,6 +370,9 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
         workbench: &SharedAgentWorkbench,
         records: Vec<ContentActionRecord>,
     ) {
+        if records.is_empty() {
+            return;
+        }
         let Some(ws) = workbench.workspace_binding() else {
             return;
         };
