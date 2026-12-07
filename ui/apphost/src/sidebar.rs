@@ -112,6 +112,10 @@ impl SidebarAdapter {
 }
 
 impl AgentContainerAdapter for SidebarAdapter {
+    fn navigation_independent(&self) -> bool {
+        true
+    }
+
     fn sync_from_workbench(
         &mut self,
         host: &mut ContentHost,

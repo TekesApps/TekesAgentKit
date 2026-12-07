@@ -61,6 +61,11 @@ impl ArtifactViewerAdapter {
     ) -> Option<(Arc<WorkspaceBinding>, Option<String>)> {
         if let Some(key) = &self.bound_key {
             let req = workbench.artifact_request_for_key(key)?;
+            if workbench.uses_scoped_navigation()
+                && workbench.active_workspace_id().as_deref() != Some(req.workspace_id.as_str())
+            {
+                return workbench.workspace_binding().map(|ws| (ws, None));
+            }
             let ws = workbench.workspace_binding_for(&req.workspace_id)?;
             return Some((ws, Some(req.path)));
         }

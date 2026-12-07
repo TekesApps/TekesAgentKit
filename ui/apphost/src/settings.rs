@@ -175,6 +175,10 @@ impl HarnessSettingsAdapter {
 }
 
 impl AgentContainerAdapter for HarnessSettingsAdapter {
+    fn navigation_independent(&self) -> bool {
+        true
+    }
+
     fn sync_from_workbench(
         &mut self,
         host: &mut ContentHost,

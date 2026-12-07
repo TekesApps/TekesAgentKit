@@ -3,6 +3,7 @@
 
 use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
+use std::sync::Arc;
 use tekes_agent_components_ui::{
     ComposerIntent, ComposerSurface, DraftProjectBarModel, DraftProjectOption,
     DraftSessionPresetBarModel, DraftSessionPresetOption, RUN_CONTAINER_SHELL_ID,
@@ -173,11 +174,15 @@ impl AgentContainerAdapter for AgentRunAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
+        let navigation_confirmed = workbench.navigation_actions_allowed();
         workbench.pump_composer_requests();
         let Some(run) = workbench.run_binding() else {
             return;
         };
-        let snapshot = run.run_snapshot();
+        let mut snapshot = run.run_snapshot();
+        if !navigation_confirmed && snapshot.can_submit {
+            Arc::make_mut(&mut snapshot).can_submit = false;
+        }
         if !self.composer_only {
             let active_session = run.current_scope().map(|scope| scope.session_id);
             let session_error = run.error_for_session(active_session.as_deref());
@@ -284,7 +289,11 @@ impl AgentContainerAdapter for AgentRunAdapter {
         let Some(run) = workbench.run_binding() else {
             return;
         };
-        for intent in self.transcript.drain_link_actions(host) {
+        let links = self.transcript.drain_link_actions(host);
+        if !workbench.navigation_actions_allowed() {
+            return;
+        }
+        for intent in links {
             if let TranscriptIntent::OpenLink(link) = intent {
                 workbench.open_transcript_link(&link, run.current_scope());
             }

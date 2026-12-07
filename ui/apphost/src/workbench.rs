@@ -14,7 +14,8 @@ use tekes_agent_ui_bindings::{
     WorkspaceBinding,
 };
 use tekes_ui_app_host::{
-    ContainerOpenRequest, NavigationActivation, NavigationActivationKind, navigation,
+    ContainerOpenRequest, NavigationActivation, NavigationActivationKind, NavigationStatus,
+    navigation,
 };
 use tekes_ui_platform_macos::{WakeResult, WindowWake};
 
@@ -62,6 +63,12 @@ type ProjectChangedHookFn = Rc<dyn Fn(&ActiveProjectContext)>;
 type OpenSettingsHookFn = Rc<dyn Fn()>;
 type HostPollHookFn = Rc<dyn Fn(&SharedAgentWorkbench)>;
 
+struct ScopedNavigation {
+    scope: String,
+    project: Option<ActiveProjectContext>,
+    ready: bool,
+}
+
 struct WorkbenchInner {
     revision: u64,
     active_session: Option<SessionAddress>,
@@ -86,6 +93,7 @@ struct WorkbenchInner {
     workspace: Option<Arc<WorkspaceBinding>>,
     artifact_targets: BTreeMap<(String, String), String>,
     latest_quote: Option<ArtifactSelectionReference>,
+    scoped_navigation: Option<ScopedNavigation>,
     pending_navigation: VecDeque<navigation::Entry>,
     pending_container_opens: VecDeque<ContainerOpenRequest>,
     open_artifact_requests: BTreeMap<String, ArtifactOpenRequest>,
@@ -168,6 +176,7 @@ impl SharedAgentWorkbench {
                 workspace: None,
                 artifact_targets: BTreeMap::new(),
                 latest_quote: None,
+                scoped_navigation: None,
                 pending_navigation: VecDeque::new(),
                 pending_container_opens: VecDeque::new(),
                 open_artifact_requests: BTreeMap::new(),
@@ -733,6 +742,9 @@ impl SharedAgentWorkbench {
 
     /// Deliver any pending Composer quotes/attachments into the active `RunWorkbenchBinding`.
     pub fn pump_composer_requests(&self) {
+        if !self.navigation_actions_allowed() {
+            return;
+        }
         let run = self.run_binding();
         let (quotes, attachments) = {
             let mut inner = self.inner.borrow_mut();
@@ -751,12 +763,18 @@ impl SharedAgentWorkbench {
             (quotes, attachments)
         };
         if let Some(run) = run {
+            let scoped = self.uses_scoped_navigation();
+            let selected = run.current_destination();
             for q in quotes {
-                self.set_latest_quote(q.reference.clone());
-                run.apply_quote(q);
+                if !scoped || q.destination.is_some() && q.destination == selected {
+                    self.set_latest_quote(q.reference.clone());
+                    run.apply_quote(q);
+                }
             }
             for (dest, path) in attachments {
-                run.attach_file_path(dest, path);
+                if !scoped || dest.is_some() && dest == selected {
+                    run.attach_file_path(dest, path);
+                }
             }
         }
     }
@@ -794,6 +812,89 @@ impl SharedAgentWorkbench {
 
     pub fn active_session(&self) -> Option<SessionAddress> {
         self.inner.borrow().active_session.clone()
+    }
+
+    /// Bind this window's navigation scope to the active project. Call after selecting the project.
+    pub fn set_navigation_scope(&self, scope: &str) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.scoped_navigation.as_ref().is_some_and(|current| {
+            current.scope == scope && current.project == inner.active_project
+        }) {
+            return;
+        }
+        inner.scoped_navigation = Some(ScopedNavigation {
+            scope: scope.to_owned(),
+            project: inner.active_project.clone(),
+            ready: false,
+        });
+        inner.pending_turn_reveal = None;
+        inner.last_revealed_turn = None;
+        drop(inner);
+        self.bump_revision();
+    }
+
+    /// Pass this window's AppHost navigation status through `NavigationOptions::on_status_change`.
+    pub fn update_navigation_status(&self, status: &NavigationStatus) {
+        let (scope, ready) = match status {
+            NavigationStatus::Ready { scope, .. } => (scope, true),
+            NavigationStatus::Recovering { scope } => (scope, false),
+            NavigationStatus::Failed(failure) => (&failure.scope, false),
+        };
+        let mut inner = self.inner.borrow_mut();
+        let Some(current) = inner.scoped_navigation.as_mut() else {
+            return;
+        };
+        if current.scope == *scope && current.ready != ready {
+            current.ready = ready;
+            drop(inner);
+            self.bump_revision();
+        }
+    }
+
+    pub(crate) fn uses_scoped_navigation(&self) -> bool {
+        self.inner.borrow().scoped_navigation.is_some()
+    }
+
+    /// Scoped windows allow target-dependent actions only after AppHost has opened the expected
+    /// scope and the current selection still belongs to the active project.
+    pub fn navigation_actions_allowed(&self) -> bool {
+        {
+            let inner = self.inner.borrow();
+            match &inner.scoped_navigation {
+                None => return true,
+                Some(nav) if !nav.ready || nav.project != inner.active_project => return false,
+                Some(_) => {}
+            }
+        }
+        let Some(run) = self.run_binding() else {
+            return false;
+        };
+        if let Some(address) = run.active_session_address() {
+            return self.session_in_active_project(&address);
+        }
+        run.is_new_thread_draft()
+            && run.active_draft_target().is_some_and(|draft| {
+                self.active_project().is_some_and(|project| {
+                    draft.endpoint_id == project.endpoint_id
+                        && draft.workspace_id == project.workspace_id
+                        && draft.cwd == project.cwd
+                })
+            })
+    }
+
+    pub(crate) fn session_in_active_project(&self, address: &SessionAddress) -> bool {
+        self.active_project().is_some_and(|project| {
+            project.endpoint_id == address.endpoint_id
+                && self
+                    .run_binding_for(&address.endpoint_id)
+                    .is_some_and(|run| {
+                        run.has_session(&address.session_id)
+                            && run.session_cwd(&address.session_id).is_some_and(|cwd| {
+                                Self::canonicalize_project_cwd(&cwd, project.is_remote)
+                                    == project.cwd
+                            })
+                    })
+        })
     }
 
     fn allocate_unique_nav_id(inner: &mut WorkbenchInner, base: String) -> String {
@@ -931,6 +1032,10 @@ impl SharedAgentWorkbench {
     }
 
     pub fn apply_navigation_activation(&self, activation: &NavigationActivation) -> bool {
+        let scoped = self.uses_scoped_navigation();
+        if scoped && activation.entry.route != "agent-session" {
+            return false;
+        }
         let Some(session_id) = activation
             .entry
             .params
@@ -950,7 +1055,13 @@ impl SharedAgentWorkbench {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| self.run_binding().map(|r| r.endpoint_id()))
+            .or_else(|| {
+                if scoped {
+                    None
+                } else {
+                    self.run_binding().map(|r| r.endpoint_id())
+                }
+            })
             .unwrap_or_default();
         if endpoint_id.is_empty() {
             return false;
@@ -967,10 +1078,28 @@ impl SharedAgentWorkbench {
             endpoint_id,
             session_id,
         };
+        if scoped {
+            if !self.session_in_active_project(&target) {
+                self.set_navigation_notice(Some(
+                    "The saved session is unavailable in the current project.".to_owned(),
+                ));
+                return false;
+            }
+            if activation.kind == NavigationActivationKind::Restore
+                && self
+                    .run_binding()
+                    .and_then(|run| run.active_session_address())
+                    .is_some_and(|current| {
+                        current != target && self.session_in_active_project(&current)
+                    })
+            {
+                return true;
+            }
+        }
 
         match activation.kind {
             NavigationActivationKind::Restore => {
-                if let Some(current) = self.active_session() {
+                if !scoped && let Some(current) = self.active_session() {
                     if current != target {
                         let nav_id =
                             format!("visit:{}:{}", current.endpoint_id, current.session_id);
@@ -997,7 +1126,15 @@ impl SharedAgentWorkbench {
                 true
             }
             NavigationActivationKind::Push => {
-                if self.active_session().as_ref() == Some(&target) {
+                let already_selected = if scoped {
+                    self.run_binding()
+                        .and_then(|run| run.active_session_address())
+                        .as_ref()
+                        == Some(&target)
+                } else {
+                    self.active_session().as_ref() == Some(&target)
+                };
+                if already_selected {
                     let mut inner = self.inner.borrow_mut();
                     inner.navigation_notice = None;
                     if let Some(k) = turn_key {
@@ -1305,6 +1442,9 @@ impl SharedAgentWorkbench {
                 self.last_observed_ws_revision.set(ws_rev);
             } else {
                 inner.active_workspace_id = Some(ctx.workspace_id.clone());
+                if inner.scoped_navigation.is_some() {
+                    inner.workspace = None;
+                }
             }
             inner.revision = inner.revision.saturating_add(1);
             inner.project_changed_hook.clone()
@@ -1539,7 +1679,23 @@ impl SharedAgentWorkbench {
     }
 
     pub fn pop_navigation(&self) -> Option<navigation::Entry> {
-        self.inner.borrow_mut().pending_navigation.pop_front()
+        loop {
+            let entry = self.inner.borrow_mut().pending_navigation.pop_front()?;
+            if !self.uses_scoped_navigation() {
+                return Some(entry);
+            }
+            if let (Some(endpoint_id), Some(session_id)) = (
+                entry.params.get("endpointId").and_then(|v| v.as_str()),
+                entry.params.get("sessionId").and_then(|v| v.as_str()),
+            ) && entry.route == "agent-session"
+                && self.session_in_active_project(&SessionAddress {
+                    endpoint_id: endpoint_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                })
+            {
+                return Some(entry);
+            }
+        }
     }
 
     pub fn pop_container_open_request(&self) -> Option<ContainerOpenRequest> {

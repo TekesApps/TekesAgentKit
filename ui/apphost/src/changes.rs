@@ -358,7 +358,10 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
             return;
         };
         Self::sync_session_turns(workbench, &ws);
-        let model = Self::review_view_model(&ws);
+        let mut model = Self::review_view_model(&ws);
+        let navigation_confirmed = workbench.navigation_actions_allowed();
+        model.can_change_branch &= navigation_confirmed;
+        model.can_commit &= navigation_confirmed;
         self.surface
             .set_diff_context_lines(workbench.diff_context_lines());
         self.surface.sync_review(host, &model, width_mode);

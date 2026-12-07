@@ -47,6 +47,12 @@ impl SideChatAdapter {
         let wake: Arc<dyn tekes_agent_ui_bindings::UiWakeNotifier> = workbench.wake_hub();
         if let Some(bound_key) = &self.bound_key {
             let req = workbench.sidechat_request_for_key(bound_key)?;
+            if workbench.uses_scoped_navigation()
+                && !workbench.session_in_active_project(&req.parent_scope.address())
+            {
+                self.initialized = false;
+                return None;
+            }
             let run = workbench
                 .run_binding_for(&req.parent_scope.endpoint_id)
                 .or_else(|| workbench.run_binding())?;
@@ -58,7 +64,10 @@ impl SideChatAdapter {
         }
         let run = workbench.run_binding()?;
         let binding = SideChatBinding::new(Arc::clone(run.runtime()), run.handle().clone(), wake);
-        if let Some(req) = workbench.pop_pending_sidechat() {
+        if let Some(req) = workbench.pop_pending_sidechat()
+            && (!workbench.uses_scoped_navigation()
+                || workbench.session_in_active_project(&req.parent_scope.address()))
+        {
             binding.create_for_parent(req.parent_scope, Some(&req.title));
         }
         workbench.attach_sidechat_binding(key, Arc::clone(&binding));
@@ -77,10 +86,39 @@ impl AgentContainerAdapter for SideChatAdapter {
             self.skip_first_sync = false;
             return;
         }
+        if !workbench.navigation_actions_allowed() {
+            self.surface.sync(
+                host,
+                None,
+                None,
+                &SideChatSurfaceAccess::Unknown("Navigation target is not confirmed.".into()),
+                None,
+                None,
+                width_mode,
+            );
+            return;
+        }
         let Some(binding) = self.ensure_binding(workbench) else {
             return;
         };
         let view = binding.view_snapshot();
+        if workbench.uses_scoped_navigation()
+            && view
+                .chat
+                .as_ref()
+                .is_some_and(|chat| !workbench.session_in_active_project(&chat.parent.address()))
+        {
+            self.surface.sync(
+                host,
+                None,
+                None,
+                &SideChatSurfaceAccess::Unknown("SideChat belongs to another project.".into()),
+                None,
+                None,
+                width_mode,
+            );
+            return;
+        }
         let access = match view.access {
             SideChatAccess::Available => SideChatSurfaceAccess::Available,
             SideChatAccess::Creating => SideChatSurfaceAccess::Creating,
@@ -112,14 +150,25 @@ impl AgentContainerAdapter for SideChatAdapter {
         let Some(binding) = workbench.sidechat_binding(self.binding_key()) else {
             return;
         };
+        let scoped = workbench.uses_scoped_navigation();
+        if scoped
+            && binding
+                .view_snapshot()
+                .chat
+                .is_some_and(|chat| !workbench.session_in_active_project(&chat.parent.address()))
+        {
+            return;
+        }
         for intent in self.surface.handle_actions(host, &records) {
             match intent {
                 SideChatIntent::CreateBranch => {
                     if let Some(run) = workbench.run_binding() {
-                        let parent = run
-                            .current_scope()
-                            .unwrap_or_else(|| RunScope::main(run.endpoint_id(), "session-alpha"));
-                        binding.create_for_parent(parent, Some("临时分支"));
+                        let parent = run.current_scope().or_else(|| {
+                            (!scoped).then(|| RunScope::main(run.endpoint_id(), "session-alpha"))
+                        });
+                        if let Some(parent) = parent {
+                            binding.create_for_parent(parent, Some("临时分支"));
+                        }
                     }
                 }
                 SideChatIntent::CloseDiscard => {

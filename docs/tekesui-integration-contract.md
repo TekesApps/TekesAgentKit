@@ -22,6 +22,11 @@
 - 每个 destination（主会话 `Run`、各 `SideChat`）保留独立的 `TextFieldContent` 与阅读视图实例；`preedit` 期间不写入 Agent 草稿，禁止 `Send`、会话切换与外部值覆盖。
 - `AppHost` 执行 `focus ↔ others` 互换或隐藏恢复时仅改变布局位置，`ManagedAgentContainer` 保持底层 `ContentHost`、`ReadingController` 锚点及活跃 `preedit` 原样存活，仅按容器宽度断点自适应工具栏与卡片排布。
 
+## 项目级导航
+
+- 宿主切换项目后调用 `SharedAgentWorkbench::set_navigation_scope`，并通过 `NavigationOptions::on_status_change` 转发状态到 `update_navigation_status`。
+- 依赖目标的容器只在 AppHost 确认该项目的导航范围、且当前会话或新建草稿属于该项目时接受操作。侧栏和设置可用于恢复。历史条目通过明确的 endpoint ID、会话 ID 和运行时项目归属核对后才能激活。
+
 ## 验证分层
 
 证据始终分六层独立记录，互不替代：

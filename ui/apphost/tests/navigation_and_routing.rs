@@ -31,7 +31,7 @@ use tekes_agent_ui_bindings::{
 };
 use tekes_ui_app_host::{
     AppWindow, ContainerOpenRequest, NavigationActivation, NavigationActivationKind,
-    NavigationOptions, OthersOptions, PresentationOptions,
+    NavigationOptions, NavigationStatus, OthersOptions, PresentationOptions, navigation,
 };
 use tekes_ui_controls::composition::{
     Component, ContentAction, ContentActionKind, ContentActionRecord, ContentActionSource,
@@ -607,6 +607,100 @@ fn wait_for_run_tools(
         "timed out waiting for `{sid}` transcript tools & summary artifacts: {:?}",
         run.run_snapshot().transcript
     );
+}
+
+#[test]
+fn scoped_navigation_keeps_warm_switches_and_stale_history_in_their_own_projects() {
+    let dir = make_temp_test_dir("scoped-history");
+    let project_a = dir.join("a");
+    let project_b = dir.join("b");
+    std::fs::create_dir(&project_a).unwrap();
+    std::fs::create_dir(&project_b).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (workbench, run, runtime, _) =
+        setup_nav_runtime(rt.handle(), &project_a, &project_b, "child-session");
+    let address = |id: &str| SessionAddress {
+        endpoint_id: "local".into(),
+        session_id: id.to_owned(),
+    };
+    let entry = |id: &str| navigation::Entry {
+        id: format!("visit:{id}"),
+        route: "agent-session".into(),
+        params: json!({ "endpointId": "local", "sessionId": id }),
+    };
+    let ready = |scope: &str, current| NavigationStatus::Ready {
+        scope: scope.into(),
+        revision: 1,
+        current: Some(current),
+    };
+
+    workbench.set_navigation_scope("project-a");
+    workbench.select_session(address("sess-a"));
+    assert!(!workbench.navigation_actions_allowed());
+    workbench.update_navigation_status(&ready("project-a", entry("sess-a")));
+    assert!(workbench.navigation_actions_allowed());
+
+    // A and B share an endpoint. The queued A entry must never reach B's history store.
+    workbench.select_session(address("sess-b"));
+    assert!(!workbench.navigation_actions_allowed());
+    workbench.set_navigation_scope("project-b");
+    workbench.update_navigation_status(&ready("project-a", entry("sess-a")));
+    assert!(!workbench.navigation_actions_allowed());
+    assert_eq!(
+        workbench.pop_navigation().unwrap().params["sessionId"],
+        "sess-b"
+    );
+    assert!(workbench.pop_navigation().is_none());
+
+    // An old current entry or a direct Back activation must not silently select A in B.
+    assert!(
+        !workbench.apply_navigation_activation(&NavigationActivation {
+            kind: NavigationActivationKind::Restore,
+            entry: entry("sess-a"),
+        })
+    );
+    assert!(
+        !workbench.apply_navigation_activation(&NavigationActivation {
+            kind: NavigationActivationKind::Back,
+            entry: entry("sess-a"),
+        })
+    );
+    assert_eq!(run.active_session_address(), Some(address("sess-b")));
+    assert!(workbench.pop_navigation().is_none());
+    workbench.update_navigation_status(&ready("project-b", entry("sess-a")));
+    assert!(workbench.navigation_actions_allowed());
+
+    // Opening another project alone leaves the Run selection pointing at B. Even if AppHost
+    // opened A's history successfully, sending must stay disabled until a target is selected.
+    workbench.activate_project("local", project_a.to_str().unwrap(), false);
+    workbench.set_navigation_scope("project-a");
+    workbench.update_navigation_status(&ready("project-a", entry("sess-a")));
+    assert!(!workbench.navigation_actions_allowed());
+    assert!(
+        workbench.apply_navigation_activation(&NavigationActivation {
+            kind: NavigationActivationKind::Back,
+            entry: entry("sess-a"),
+        })
+    );
+    assert_eq!(run.active_session_address(), Some(address("sess-a")));
+    assert!(workbench.navigation_actions_allowed());
+
+    // A scope can open without a workspace service. Its panels must not use the previous
+    // project's resolved workspace binding after entering the new project.
+    let unavailable = dir.join("unavailable-workspace");
+    workbench.begin_new_thread_in_project("local", unavailable.to_str().unwrap(), false);
+    workbench.set_navigation_scope("unavailable");
+    workbench.update_navigation_status(&NavigationStatus::Ready {
+        scope: "unavailable".into(),
+        revision: 0,
+        current: None,
+    });
+    assert!(workbench.workspace_binding().is_none());
+    assert!(workbench.navigation_actions_allowed());
+    assert!(run.is_new_thread_draft());
+
+    rt.block_on(runtime.stop()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
