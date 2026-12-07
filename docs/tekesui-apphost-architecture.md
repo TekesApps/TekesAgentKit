@@ -1,6 +1,6 @@
 # AgentKit × TekesUI `AppHost` 容器架构规范
 
-状态：正式设计基线（通过精确公开提交 `2aacab216a9cf8fceb9dbbb8115707ef41a1f06e`、`pinType: exact-commit` 消费 `TekesUI` `0.4.13` 包族；旧公开 tag `v0.4.13` 仍指向 `effa355710424bd0211ea91c7433418cdaeb9b24`）。
+状态：正式设计基线（通过精确公开提交 `0aa1b0668535c863380e61c44b58616c191f1095`、`pinType: exact-commit` 消费 `TekesUI` `0.4.13` 包族；旧公开 tag `v0.4.13` 仍指向 `effa355710424bd0211ea91c7433418cdaeb9b24`）。
 
 ## 1. 四层所有权与边界
 
