@@ -69,6 +69,20 @@ struct ScopedNavigation {
     ready: bool,
 }
 
+impl ScopedNavigation {
+    fn matches_project(&self, active: Option<&ActiveProjectContext>) -> bool {
+        match (self.project.as_ref(), active) {
+            (Some(expected), Some(active)) => {
+                expected.cwd == active.cwd
+                    && expected.is_remote == active.is_remote
+                    && (!active.is_remote || expected.endpoint_id == active.endpoint_id)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 struct WorkbenchInner {
     revision: u64,
     active_session: Option<SessionAddress>,
@@ -672,7 +686,7 @@ impl SharedAgentWorkbench {
             self.last_observed_sidebar_revision.set(sidebar_rev);
             self.last_observed_ws_revision.set(ws_rev);
             self.last_observed_aux_revision.set(aux_rev);
-            let desired_project: Option<(String, String)> = {
+            let desired_project = {
                 let mut inner = self.inner.borrow_mut();
                 inner.revision = inner.revision.saturating_add(1);
                 if bg_changed
@@ -709,11 +723,18 @@ impl SharedAgentWorkbench {
                             });
                         }
                         run.session_cwd(&scope_addr.session_id).and_then(|cwd| {
-                            let canonical = Self::canonicalize_project_cwd(&cwd, false);
+                            let is_remote = inner.scoped_navigation.is_some()
+                                && Self::known_remote_endpoint(
+                                    &inner.known_projects,
+                                    &scope_addr.endpoint_id,
+                                );
+                            let canonical = Self::canonicalize_project_cwd(&cwd, is_remote);
                             let needs_switch = inner.active_project.as_ref().is_none_or(|p| {
-                                p.endpoint_id != scope_addr.endpoint_id || p.cwd != canonical
+                                p.endpoint_id != scope_addr.endpoint_id
+                                    || p.cwd != canonical
+                                    || inner.scoped_navigation.is_some() && p.is_remote != is_remote
                             });
-                            needs_switch.then_some((scope_addr.endpoint_id, canonical))
+                            needs_switch.then_some((scope_addr.endpoint_id, canonical, is_remote))
                         })
                     } else if run.is_new_thread_draft() {
                         inner.active_session = None;
@@ -723,7 +744,11 @@ impl SharedAgentWorkbench {
                             let needs_switch = inner.active_project.as_ref().is_none_or(|p| {
                                 p.endpoint_id != draft.endpoint_id || p.cwd != canonical
                             });
-                            needs_switch.then_some((draft.endpoint_id, canonical))
+                            needs_switch.then_some((
+                                draft.endpoint_id,
+                                canonical,
+                                inner.scoped_navigation.is_some() && draft.is_remote,
+                            ))
                         })
                     } else {
                         None
@@ -732,8 +757,8 @@ impl SharedAgentWorkbench {
                     None
                 }
             };
-            if let Some((ep, cwd)) = desired_project {
-                let _ = self.activate_project(&ep, &cwd, false);
+            if let Some((ep, cwd, is_remote)) = desired_project {
+                let _ = self.activate_project(&ep, &cwd, is_remote);
             }
             return self.inner.borrow().revision;
         }
@@ -818,7 +843,7 @@ impl SharedAgentWorkbench {
     pub fn set_navigation_scope(&self, scope: &str) {
         let mut inner = self.inner.borrow_mut();
         if inner.scoped_navigation.as_ref().is_some_and(|current| {
-            current.scope == scope && current.project == inner.active_project
+            current.scope == scope && current.matches_project(inner.active_project.as_ref())
         }) {
             return;
         }
@@ -862,7 +887,9 @@ impl SharedAgentWorkbench {
             let inner = self.inner.borrow();
             match &inner.scoped_navigation {
                 None => return true,
-                Some(nav) if !nav.ready || nav.project != inner.active_project => return false,
+                Some(nav) if !nav.ready || !nav.matches_project(inner.active_project.as_ref()) => {
+                    return false;
+                }
                 Some(_) => {}
             }
         }
@@ -932,12 +959,7 @@ impl SharedAgentWorkbench {
         let session_cwd = target_run.session_cwd(&address.session_id);
         self.set_active_session(address.clone());
         if let Some(cwd) = session_cwd {
-            let is_remote = self
-                .inner
-                .borrow()
-                .known_projects
-                .get(&(address.endpoint_id.clone(), cwd.clone()))
-                .is_some_and(|p| p.is_remote);
+            let is_remote = self.session_project_is_remote(&address.endpoint_id, &cwd);
             let _ = self.activate_project(&address.endpoint_id, &cwd, is_remote);
         }
     }
@@ -958,12 +980,7 @@ impl SharedAgentWorkbench {
         }
         target_run.select_session(&address.session_id);
         if let Some(cwd) = target_run.session_cwd(&address.session_id) {
-            let is_remote = self
-                .inner
-                .borrow()
-                .known_projects
-                .get(&(address.endpoint_id.clone(), cwd.clone()))
-                .is_some_and(|p| p.is_remote);
+            let is_remote = self.session_project_is_remote(&address.endpoint_id, &cwd);
             let _ = self.activate_project(&address.endpoint_id, &cwd, is_remote);
         }
         self.notify_wakes();
@@ -1330,26 +1347,52 @@ impl SharedAgentWorkbench {
         }
     }
 
+    fn known_remote_endpoint(
+        projects: &BTreeMap<(String, String), ActiveProjectContext>,
+        endpoint_id: &str,
+    ) -> bool {
+        projects
+            .values()
+            .any(|project| project.endpoint_id == endpoint_id && project.is_remote)
+    }
+
+    fn session_project_is_remote(&self, endpoint_id: &str, cwd: &str) -> bool {
+        let inner = self.inner.borrow();
+        if inner.scoped_navigation.is_some() {
+            Self::known_remote_endpoint(&inner.known_projects, endpoint_id)
+        } else {
+            inner
+                .known_projects
+                .get(&(endpoint_id.to_owned(), cwd.to_owned()))
+                .is_some_and(|project| project.is_remote)
+        }
+    }
+
     pub fn active_project(&self) -> Option<ActiveProjectContext> {
         self.inner.borrow().active_project.clone()
     }
 
     pub fn known_projects(&self) -> Vec<ActiveProjectContext> {
-        let (mut known, runs) = {
+        let (mut known, runs, scoped) = {
             let inner = self.inner.borrow();
             let runs = inner
                 .run_order
                 .iter()
                 .filter_map(|id| inner.run_bindings.get(id).cloned())
                 .collect::<Vec<_>>();
-            (inner.known_projects.clone(), runs)
+            (
+                inner.known_projects.clone(),
+                runs,
+                inner.scoped_navigation.is_some(),
+            )
         };
         for run in runs {
             let endpoint_id = run.endpoint_id();
+            let is_remote = scoped && Self::known_remote_endpoint(&known, &endpoint_id);
             let snap = run.effective_sidebar_snapshot();
             for proj in snap.sessions.values() {
                 if let Some(raw_cwd) = proj.summary.as_ref().and_then(Self::extract_summary_cwd) {
-                    let ctx = Self::make_project_context(&endpoint_id, &raw_cwd, false);
+                    let ctx = Self::make_project_context(&endpoint_id, &raw_cwd, is_remote);
                     if !ctx.cwd.is_empty() {
                         known
                             .entry((ctx.endpoint_id.clone(), ctx.cwd.clone()))

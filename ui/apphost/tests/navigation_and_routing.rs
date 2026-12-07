@@ -334,6 +334,7 @@ fn setup_nav_runtime(
     proj_a: &std::path::Path,
     proj_b: &std::path::Path,
     child_id: &str,
+    endpoint_id: &str,
 ) -> (
     SharedAgentWorkbench,
     Arc<RunWorkbenchBinding>,
@@ -484,7 +485,7 @@ fn setup_nav_runtime(
         inventory_tx,
     }));
     let endpoint = Arc::new(NavTestEndpoint {
-        id: "local".to_owned(),
+        id: endpoint_id.to_owned(),
         host: serde_json::from_value(json!({
             "protocolVersion": 4,
             "product": { "name": "Kernel", "version": "0.9.24" },
@@ -505,7 +506,7 @@ fn setup_nav_runtime(
 
     let (runtime, controller) = rt_handle.block_on(async {
         let runtime = Arc::new(SessionRuntime::spawn(
-            "local",
+            endpoint_id,
             Arc::new(NavTestConnector(endpoint)) as Arc<dyn EndpointConnector>,
         ));
         runtime.wait_ready(Duration::from_secs(5)).await.unwrap();
@@ -529,7 +530,7 @@ fn setup_nav_runtime(
     let run = {
         let _guard = rt_handle.enter();
         RunWorkbenchBinding::new(
-            "local",
+            endpoint_id,
             Arc::clone(&runtime),
             controller,
             rt_handle.clone(),
@@ -548,9 +549,9 @@ fn setup_nav_runtime(
         Ok(ws)
     });
     workbench.attach_run_binding(Arc::clone(&run));
-    let _ = workbench.register_open_project("local", &pa, false);
-    let _ = workbench.register_open_project("local", &pb, false);
-    let _ = workbench.activate_project("local", &pa, false);
+    let _ = workbench.register_open_project(endpoint_id, &pa, false);
+    let _ = workbench.register_open_project(endpoint_id, &pb, false);
+    let _ = workbench.activate_project(endpoint_id, &pa, false);
 
     (workbench, run, runtime, state)
 }
@@ -617,8 +618,13 @@ fn scoped_navigation_keeps_warm_switches_and_stale_history_in_their_own_projects
     std::fs::create_dir(&project_a).unwrap();
     std::fs::create_dir(&project_b).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (workbench, run, runtime, _) =
-        setup_nav_runtime(rt.handle(), &project_a, &project_b, "child-session");
+    let (workbench, run, runtime, _) = setup_nav_runtime(
+        rt.handle(),
+        &project_a,
+        &project_b,
+        "child-session",
+        "local",
+    );
     let address = |id: &str| SessionAddress {
         endpoint_id: "local".into(),
         session_id: id.to_owned(),
@@ -685,6 +691,24 @@ fn scoped_navigation_keeps_warm_switches_and_stale_history_in_their_own_projects
     assert_eq!(run.active_session_address(), Some(address("sess-a")));
     assert!(workbench.navigation_actions_allowed());
 
+    // A local harness change keeps the folder's ready scope and changes the business target.
+    let (_pi_fixture, pi, pi_runtime, _) =
+        setup_nav_runtime(rt.handle(), &project_a, &project_b, "child-session", "pi");
+    workbench.attach_run_binding(Arc::clone(&pi));
+    let pi_address = SessionAddress {
+        endpoint_id: "pi".into(),
+        session_id: "sess-a".into(),
+    };
+    workbench.select_session(pi_address.clone());
+    assert!(workbench.navigation_actions_allowed());
+    assert_eq!(pi.active_session_address(), Some(pi_address));
+    assert!(
+        !workbench.apply_navigation_activation(&NavigationActivation {
+            kind: NavigationActivationKind::Back,
+            entry: entry("sess-a"),
+        })
+    );
+
     // A scope can open without a workspace service. Its panels must not use the previous
     // project's resolved workspace binding after entering the new project.
     let unavailable = dir.join("unavailable-workspace");
@@ -699,6 +723,41 @@ fn scoped_navigation_keeps_warm_switches_and_stale_history_in_their_own_projects
     assert!(workbench.navigation_actions_allowed());
     assert!(run.is_new_thread_draft());
 
+    rt.block_on(pi_runtime.stop()).unwrap();
+    rt.block_on(runtime.stop()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn discovered_remote_session_uses_its_reported_path_despite_a_local_symlink() {
+    let dir = make_temp_test_dir("remote-project");
+    let startup = dir.join("startup");
+    let local_dir = dir.join("local");
+    let reported_remote = dir.join("same-name-as-local-symlink");
+    std::fs::create_dir(&startup).unwrap();
+    std::fs::create_dir(&local_dir).unwrap();
+    std::os::unix::fs::symlink(&local_dir, &reported_remote).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (workbench, run, runtime, _) =
+        setup_nav_runtime(rt.handle(), &startup, &reported_remote, "child", "remote");
+    workbench.activate_project("remote", "/configured-remote-directory", true);
+    workbench.set_navigation_scope("remote-startup");
+    workbench.select_session(SessionAddress {
+        endpoint_id: "remote".into(),
+        session_id: "sess-b".into(),
+    });
+    workbench.sync_background_revision();
+    let project = workbench.active_project().unwrap();
+    assert!(project.is_remote);
+    assert_eq!(project.cwd, reported_remote.to_str().unwrap());
+    workbench.set_navigation_scope("remote-session");
+    workbench.update_navigation_status(&NavigationStatus::Ready {
+        scope: "remote-session".into(),
+        revision: 0,
+        current: None,
+    });
+    assert_eq!(run.active_session_address().unwrap().session_id, "sess-b");
+    assert!(workbench.navigation_actions_allowed());
     rt.block_on(runtime.stop()).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -716,7 +775,8 @@ fn history_back_forward_restores_session_draft_destination_and_turn_reveal() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let child_id = "b437cf34-5661-45e2-a674-113b27c92f89";
-    let (wb, run, runtime, state) = setup_nav_runtime(rt.handle(), &proj_a, &proj_b, child_id);
+    let (wb, run, runtime, state) =
+        setup_nav_runtime(rt.handle(), &proj_a, &proj_b, child_id, "local");
 
     let addr_a = SessionAddress {
         endpoint_id: "local".to_owned(),
@@ -933,7 +993,8 @@ fn unified_tool_routing_dedups_and_avoids_stale_content() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let child_id = "b437cf34-5661-45e2-a674-113b27c92f89";
-    let (wb, run, runtime, _state) = setup_nav_runtime(rt.handle(), &proj_a, &proj_b, child_id);
+    let (wb, run, runtime, _state) =
+        setup_nav_runtime(rt.handle(), &proj_a, &proj_b, child_id, "local");
     run.open_initial_session("sess-a").unwrap();
     wait_for_journal(rt.handle(), &runtime, "sess-a");
     wait_for_run_tools(rt.handle(), &run, "sess-a");

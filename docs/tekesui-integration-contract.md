@@ -26,6 +26,7 @@
 
 - 宿主切换项目后调用 `SharedAgentWorkbench::set_navigation_scope`，并通过 `NavigationOptions::on_status_change` 转发状态到 `update_navigation_status`。
 - 依赖目标的容器只在 AppHost 确认该项目的导航范围、且当前会话或新建草稿属于该项目时接受操作。侧栏和设置可用于恢复。历史条目通过明确的 endpoint ID、会话 ID 和运行时项目归属核对后才能激活。
+- 同一个规范化本地目录可以在本地 harness 切换时沿用导航范围。远端范围绑定明确的 endpoint 和服务器目录。宿主应先为已配置的远端 endpoint 注册项目，随后发现的目录会沿用远端路径语义。
 
 ## 验证分层
 
