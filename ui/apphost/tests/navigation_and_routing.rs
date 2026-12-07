@@ -673,12 +673,11 @@ fn history_back_forward_restores_session_draft_destination_and_turn_reveal() {
         .navigation_targets(vec!["agent-run".into()]);
     let app = AppWindow::from_containers(containers, pres)
         .unwrap()
-        .navigation(NavigationOptions {
-            directory: nav_dir,
-            history_id: "test-nav-history".to_owned(),
-            initial_entries: vec![initial_entry.clone()],
-            view_command: None,
-        })
+        .navigation(
+            NavigationOptions::scoped(nav_dir, "test-nav-history")
+                .unwrap()
+                .initial_entries(vec![initial_entry.clone()]),
+        )
         .container_factories(factories)
         .unwrap();
     let (_menus, mut hosted) = app.into_window_handler().unwrap();
@@ -1094,12 +1093,11 @@ fn unified_tool_routing_dedups_and_avoids_stale_content() {
         .navigation_targets(vec!["agent-run".into()]);
     let app = AppWindow::from_containers(containers, pres)
         .unwrap()
-        .navigation(NavigationOptions {
-            directory: dir_path.join("nav2"),
-            history_id: "test-routing".to_owned(),
-            initial_entries: vec![initial_entry],
-            view_command: None,
-        })
+        .navigation(
+            NavigationOptions::scoped(dir_path.join("nav2"), "test-routing")
+                .unwrap()
+                .initial_entries(vec![initial_entry]),
+        )
         .container_factories(vec![
             ArtifactViewerContainer::factory("artifact-viewer", wb.clone(), None),
             ChildRunContainer::factory("child-run", wb.clone()),

@@ -1,11 +1,11 @@
 # AgentKit × TekesUI：AppHost 容器接入契约
 
-状态：基于不可变公开 `TekesUI v0.4.1`（`4ed5b2912e34312a0e0d9e9780d09482b58a0cc6`）的原生 `AppHost` 容器体系，完整架构定义见 [AppHost 架构规范](tekesui-apphost-architecture.md)。
+状态：基于[固定公开提交](../ui/tekesui-source.json)提供的 `TekesUI`的原生 `AppHost` 容器体系，完整架构定义见 [AppHost 架构规范](tekesui-apphost-architecture.md)。
 
 ## 依赖与隔离
 
 - Headless / Web 工作区（根目录 `Cargo.toml`）通过 `exclude = ["ui"]` 保持完全独立，不引入任何 `tekes-ui-*` 依赖。
-- `ui/Cargo.toml` 明确固定指向 `TekesUI` 公开不可变 commit `4ed5b2912e34312a0e0d9e9780d09482b58a0cc6`（tag `v0.4.1`），记录于 `ui/tekesui-source.json` 并由 `scripts/check-ui-boundaries.py` 静态校验，不依赖未提交的兄弟工作树。
+- `ui/Cargo.toml` 明确固定指向 `TekesUI` 公开不可变提交，提交号记录于 [`ui/tekesui-source.json`](../ui/tekesui-source.json) 并由 `scripts/check-ui-boundaries.py` 静态校验，不依赖未提交的兄弟工作树。
 - 严格禁止任何 Swift 源码或工具链；`ui/` 全工作区强制 `#![forbid(unsafe_code)]`（工作区 `unsafe_code = "forbid"`），平台 `objc2` 封装完全留在 TekesUI 内部。
 
 ## 所有权与数据流
