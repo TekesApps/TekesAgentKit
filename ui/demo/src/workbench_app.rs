@@ -547,22 +547,14 @@ pub fn build_topology_a_app(
     let settings_file = rt.data_root.join("settings/agentkit.toml");
     let settings_owner = build_agent_settings_owner(settings_file)?;
 
-    let nav_dir = rt.data_root.join("navigation");
-    std::fs::create_dir_all(&nav_dir)?;
-
     let initial_session = rt
         .run_binding
         .current_scope()
         .unwrap_or_else(|| RunScope::main(rt.run_binding.endpoint_id(), DEFAULT_MAIN_SESSION_ID));
 
-    let app = AppWindow::from_containers(containers, presentation)?
-        .app_name("Tekes")
-        .window_title("Tekes")
-        .theme(options.theme)
-        .navigation(NavigationOptions {
-            directory: nav_dir,
-            history_id: "topology-a-workbench".to_owned(),
-            initial_entries: vec![navigation::Entry {
+    let navigation =
+        NavigationOptions::scoped(rt.data_root.join("navigation"), "topology-a-workbench")?
+            .initial_entries(vec![navigation::Entry {
                 id: format!(
                     "visit-0:{}:{}",
                     initial_session.endpoint_id, initial_session.session_id
@@ -572,9 +564,12 @@ pub fn build_topology_a_app(
                     "endpointId": initial_session.endpoint_id,
                     "sessionId": initial_session.session_id,
                 }),
-            }],
-            view_command: None,
-        })
+            }]);
+    let app = AppWindow::from_containers(containers, presentation)?
+        .app_name("Tekes")
+        .window_title("Tekes")
+        .theme(options.theme)
+        .navigation(navigation)
         .shared_settings(settings_owner)
         .container_factories(factories)?;
 

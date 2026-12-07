@@ -412,28 +412,26 @@ pub fn build_topology_b_app(rt: &DomainStudioRuntime, promote_agent: bool) -> Re
 
     let settings_file = rt.data_root.join("settings/studio.toml");
     let settings_owner = build_agent_settings_owner(settings_file)?;
-    let nav_dir = rt.data_root.join("navigation");
-    std::fs::create_dir_all(&nav_dir)?;
 
     let scope = rt
         .run_binding
         .current_scope()
         .unwrap_or_else(|| RunScope::main("fixture", DEFAULT_MAIN_SESSION_ID));
 
+    let navigation = NavigationOptions::scoped(
+        rt.data_root.join("navigation"),
+        "topology-b-studio",
+    )?
+    .initial_entries(vec![navigation::Entry {
+        id: format!("visit-0:cad-chassis-mk4:{}", scope.session_id),
+        route: "domain-cad".to_owned(),
+        params: serde_json::json!({ "model": "chassis-mk4", "sessionId": scope.session_id }),
+    }]);
     let app = AppWindow::from_containers(containers, presentation)?
         .app_name("Tekes Studio")
         .window_title("Tekes Studio")
         .theme(Theme::LIGHT)
-        .navigation(NavigationOptions {
-            directory: nav_dir,
-            history_id: "topology-b-studio".to_owned(),
-            initial_entries: vec![navigation::Entry {
-                id: format!("visit-0:cad-chassis-mk4:{}", scope.session_id),
-                route: "domain-cad".to_owned(),
-                params: serde_json::json!({ "model": "chassis-mk4", "sessionId": scope.session_id }),
-            }],
-            view_command: None,
-        })
+        .navigation(navigation)
         .shared_settings(settings_owner)
         .container_factories(factories)?;
 

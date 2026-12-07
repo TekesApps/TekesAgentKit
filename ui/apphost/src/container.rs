@@ -51,6 +51,11 @@ impl ResourceContextOps for NoopResources {}
 
 /// Per-container projection adapter invoked ONLY inside that container's own `ContainerContent` hooks.
 pub trait AgentContainerAdapter {
+    /// Sidebar and settings actions can run while the window's navigation target is unresolved.
+    fn navigation_independent(&self) -> bool {
+        false
+    }
+
     /// Update `host` from `workbench` when `workbench.revision()` changed or width mode changed.
     fn sync_from_workbench(
         &mut self,
@@ -197,14 +202,18 @@ impl<A: AgentContainerAdapter + 'static> ManagedAgentContainer<A> {
         Ok(LocalContainer::from_source(id, source)
             .content_padding(Spacing::Loose.value())
             .on_action(move |host, records| {
-                action_adapter
-                    .borrow_mut()
-                    .handle_actions(host, &action_workbench, records);
+                let mut adapter = action_adapter.borrow_mut();
+                if adapter.navigation_independent() || action_workbench.navigation_actions_allowed()
+                {
+                    adapter.handle_actions(host, &action_workbench, records);
+                }
             })
             .on_command(move |host, command| {
-                cmd_adapter
-                    .borrow_mut()
-                    .handle_command(host, &cmd_workbench, command)
+                let mut adapter = cmd_adapter.borrow_mut();
+                if adapter.navigation_independent() || cmd_workbench.navigation_actions_allowed() {
+                    adapter.handle_command(host, &cmd_workbench, command)?;
+                }
+                Ok(())
             }))
     }
 
@@ -324,9 +333,12 @@ impl<A: AgentContainerAdapter + 'static> ContainerContent for ManagedAgentContai
     }
 
     fn on_toolbar_action(&mut self, action: &LocalToolbarAction) -> Result<bool> {
-        self.adapter
-            .borrow_mut()
-            .handle_toolbar_action(&mut self.host, &self.workbench, action)
+        let mut adapter = self.adapter.borrow_mut();
+        if adapter.navigation_independent() || self.workbench.navigation_actions_allowed() {
+            adapter.handle_toolbar_action(&mut self.host, &self.workbench, action)
+        } else {
+            Ok(false)
+        }
     }
 
     fn on_navigation_entry(&mut self, activation: &NavigationActivation) -> Result<()> {

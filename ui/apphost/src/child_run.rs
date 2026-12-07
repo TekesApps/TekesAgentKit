@@ -69,6 +69,12 @@ impl ChildRunAdapter {
             }
         };
 
+        if workbench.uses_scoped_navigation()
+            && !workbench.session_in_active_project(&parent_scope.address())
+        {
+            self.initialized = false;
+            return None;
+        }
         if let Ok(binding) = ChildRunBinding::open_for_child(
             Arc::clone(run.runtime()),
             parent_scope,
@@ -99,10 +105,16 @@ impl AgentContainerAdapter for ChildRunAdapter {
             return;
         };
         let view = binding.view_snapshot();
-        let status = match view.status {
-            ChildRunStatus::Loading => ChildRunSurfaceStatus::Loading,
-            ChildRunStatus::Ready => ChildRunSurfaceStatus::Ready,
-            ChildRunStatus::Missing(reason) => ChildRunSurfaceStatus::Missing(reason),
+        let status = if workbench.uses_scoped_navigation()
+            && !workbench.session_in_active_project(&view.parent_scope.address())
+        {
+            ChildRunSurfaceStatus::Missing("Trace belongs to another project.".into())
+        } else {
+            match view.status {
+                ChildRunStatus::Loading => ChildRunSurfaceStatus::Loading,
+                ChildRunStatus::Ready => ChildRunSurfaceStatus::Ready,
+                ChildRunStatus::Missing(reason) => ChildRunSurfaceStatus::Missing(reason),
+            }
         };
         self.surface.sync(
             host,
@@ -123,6 +135,11 @@ impl AgentContainerAdapter for ChildRunAdapter {
         let Some(binding) = workbench.child_run_binding(self.binding_key()) else {
             return;
         };
+        if workbench.uses_scoped_navigation()
+            && !workbench.session_in_active_project(&binding.view_snapshot().parent_scope.address())
+        {
+            return;
+        }
         for intent in self.surface.handle_actions(&records) {
             match intent {
                 ChildRunIntent::LoadEarlier => binding.load_earlier(),
