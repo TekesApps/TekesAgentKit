@@ -333,6 +333,28 @@ fn phase2_artifact_multiple_factory_quote_staleness_png_gpu_and_cap_std_fs() {
         );
     });
 
+    // A standalone binding belongs to the original session's project. It must
+    // survive the first render and a return trip without leaking to a peer.
+    let project = workbench.active_project().unwrap();
+    assert_eq!(workbench.active_workspace_id(), Some(ws.workspace_id()));
+    for (endpoint, cwd, visible) in [
+        ("peer", project.cwd.as_str(), false),
+        (project.endpoint_id.as_str(), "/another-project", false),
+        (project.endpoint_id.as_str(), project.cwd.as_str(), true),
+    ] {
+        workbench.activate_project(endpoint, cwd, false).unwrap();
+        workbench.set_artifact_target("viewer-code", "src/lib.rs");
+        ArtifactViewerContainer::build("viewer-code", workbench.clone(), None)
+            .unwrap()
+            .with_host(&mut |h| {
+                assert_eq!(
+                    h.get(ARTIFACT_CODE_EDITOR_ID).is_some(),
+                    visible,
+                    "{endpoint} {cwd}"
+                );
+            });
+    }
+
     // Keep ImageContent / ImageLoadStatus exercised cleanly too.
     let _ = (ImageContent::loading, ImageLoadStatus::Ready);
 
