@@ -344,7 +344,8 @@ fn project_switch_updates_files_artifact_and_draft_target() {
             .unwrap()
             .component::<TextContent>()
             .unwrap();
-        assert_eq!(header.text(), "ws-proj-a");
+        assert_eq!(ws_a.workspace_id(), "ws-proj-a");
+        assert_eq!(header.text(), "proj-a");
         let tree = h
             .get(FILES_TREE_ID)
             .unwrap()
@@ -387,7 +388,7 @@ fn project_switch_updates_files_artifact_and_draft_target() {
             .unwrap()
             .component::<TextContent>()
             .unwrap();
-        assert_eq!(header.text(), "ws-proj-b");
+        assert_eq!(header.text(), "proj-b");
         let tree = h
             .get(FILES_TREE_ID)
             .unwrap()

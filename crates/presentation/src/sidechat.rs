@@ -125,6 +125,12 @@ impl Drop for MutationGuard {
     }
 }
 impl SideChatController {
+    /// Read current creation authority without acquiring a lease or opening a chat.
+    pub fn can_create(runtime: &SessionRuntime, parent: &RunScope) -> bool {
+        let epoch = runtime.inspect(|s| s.connection_epoch);
+        validate_creation_scope(runtime, parent, epoch).is_ok()
+    }
+
     pub fn new(runtime: Arc<SessionRuntime>) -> Self {
         Self {
             runtime,

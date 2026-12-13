@@ -4,10 +4,10 @@
 use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
 use tekes_agent_components_ui::{
-    ComposerIntent, ComposerSurface, DraftProjectBarModel, DraftProjectOption,
-    DraftSessionPresetBarModel, DraftSessionPresetOption, RUN_CONTAINER_SHELL_ID,
-    RUN_CONTAINER_STACK_ID, ResponsiveWidthMode, TRANSCRIPT_ROOT_ID, TranscriptIntent,
-    TranscriptSurface,
+    COMPOSER_CARD_ID, COMPOSER_EDITOR_ID, ComposerIntent, ComposerSurface, DraftProjectBarModel,
+    DraftProjectOption, DraftSessionPresetBarModel, DraftSessionPresetOption,
+    RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID, ResponsiveWidthMode, TRANSCRIPT_ROOT_ID,
+    TranscriptIntent, TranscriptSurface,
 };
 use tekes_agent_presentation::{ActionablePrompt, ComposerDestination};
 use tekes_agent_ui_bindings::{
@@ -33,6 +33,8 @@ pub const RUN_TOOLBAR_SESSION_PRESET_CMD: u64 = 9105;
 
 struct AgentRunAdapter {
     transcript: TranscriptSurface,
+    preview: Option<tekes_agent_ui_bindings::HistoryPreview>,
+    preview_renderer: Option<u64>,
     composer: ComposerSurface,
     has_toolbar: bool,
     transcript_only: bool,
@@ -48,6 +50,8 @@ impl AgentRunAdapter {
     ) -> Self {
         Self {
             transcript: TranscriptSurface::localized(locale),
+            preview: None,
+            preview_renderer: None,
             composer: ComposerSurface::localized(locale),
             has_toolbar,
             transcript_only,
@@ -186,6 +190,17 @@ impl AgentContainerAdapter for AgentRunAdapter {
         };
         let snapshot = run.run_snapshot();
         if !self.composer_only {
+            self.preview = run.attachment_preview(&snapshot).filter(|_| {
+                snapshot
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| workbench.panel_parent_is_current(&r.scope))
+            });
+            self.transcript.set_attachment_preview(
+                self.preview
+                    .as_ref()
+                    .map(|p| (p.key.clone(), p.state.clone())),
+            );
             let active_session = run.current_scope().map(|scope| scope.session_id);
             let session_error = run.error_for_session(active_session.as_deref());
             self.transcript.set_session_error(session_error);
@@ -286,6 +301,11 @@ impl AgentContainerAdapter for AgentRunAdapter {
             } else {
                 None
             };
+            self.composer.set_attachment_statuses(
+                host,
+                workbench.accepts_attachments(),
+                run.attachment_statuses(&snapshot.draft),
+            );
             self.composer
                 .set_format_composer_text(workbench.format_composer_text());
             self.composer
@@ -328,6 +348,14 @@ impl AgentContainerAdapter for AgentRunAdapter {
         let snapshot = run.run_snapshot();
 
         if !self.composer_only {
+            if let Some(key) = self
+                .transcript
+                .attachment_request(host, &records, &snapshot)
+                && let Some(scope) = run.current_scope()
+                && workbench.panel_parent_is_current(&scope)
+            {
+                run.toggle_attachment_preview(key);
+            }
             for intent in self.transcript.handle_actions(host, &snapshot, &records) {
                 match intent {
                     TranscriptIntent::LoadEarlier(scope) => run.load_earlier(&scope),
@@ -404,13 +432,22 @@ impl AgentContainerAdapter for AgentRunAdapter {
         }
 
         if !self.transcript_only {
+            if let Some(dest) = snapshot.selection.as_ref().map(|s| &s.destination) {
+                for id in self.composer.attachment_retries(host, &records) {
+                    run.retry_attachment(dest, id);
+                }
+            }
             for intent in self.composer.handle_actions(host, &snapshot, &records) {
                 match intent {
                     ComposerIntent::EditText { destination, text } => {
                         run.set_draft_text(&destination, text);
                     }
                     ComposerIntent::Send { destination } => {
-                        run.submit_destination(&destination);
+                        if !run.controller().has_draft_attachments(&destination)
+                            || workbench.attachment_destination_is_current(&destination)
+                        {
+                            run.submit_destination(&destination);
+                        }
                     }
                     ComposerIntent::Cancel {
                         scope,
@@ -418,7 +455,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     } => run.cancel_scope_at_epoch(connection_epoch, &scope),
                     ComposerIntent::Reconnect => run.reconnect(),
                     ComposerIntent::PickFileReference { destination } => {
-                        workbench.pick_file_reference(destination);
+                        workbench.pick_composer_files(destination);
                     }
                     ComposerIntent::RemoveArtifact {
                         destination,
@@ -468,6 +505,62 @@ impl AgentContainerAdapter for AgentRunAdapter {
             .then(|| AgentRunContainer::build_toolbar_items(workbench))
     }
 
+    fn prepare_resources(
+        &mut self,
+        host: &mut ContentHost,
+        context: &mut tekes_ui_app_host::ContainerRenderContext<'_>,
+    ) -> Result<()> {
+        use tekes_ui_controls::composition::{
+            ImageContent, ImageLoadStatus, ImageSemantics, RichContent,
+        };
+        let Some(preview) = &self.preview else {
+            return Ok(());
+        };
+        let (Some(bitmap), Some((id, rich_id))) =
+            (&preview.bitmap, self.transcript.preview_mount())
+        else {
+            return Ok(());
+        };
+        let Some(image) = host
+            .get_mut(id)
+            .and_then(|c| c.component_mut::<ImageContent>())
+        else {
+            return Ok(());
+        };
+        let renderer = context.renderer.resource_identity();
+        if image.status() == ImageLoadStatus::Ready && self.preview_renderer == Some(renderer) {
+            return Ok(());
+        }
+        let lease =
+            context
+                .renderer
+                .register_bitmap_image(&bitmap.pixels, bitmap.width, bitmap.height)?;
+        let size = image.logical_size();
+        let request = image.begin_load().expect("mounted image");
+        image
+            .complete(
+                request,
+                tekes_ui_controls::composition::ImageLoadOutcome::Ready {
+                    lease: lease.clone(),
+                    logical_size: size,
+                },
+            )
+            .expect("valid preview image");
+        if let Some(key) = &preview.key.attachment_id
+            && let Some(rich) = host
+                .get_mut(rich_id)
+                .and_then(|node| node.component_mut::<RichContent>())
+        {
+            rich.set_markdown_image(
+                key,
+                ImageContent::ready(lease, size, ImageSemantics::Alternative(key.clone()))
+                    .expect("valid markdown image"),
+            );
+        }
+        self.preview_renderer = Some(renderer);
+        Ok(())
+    }
+
     fn handle_toolbar_action(
         &mut self,
         _host: &mut ContentHost,
@@ -493,6 +586,44 @@ impl AgentContainerAdapter for AgentRunAdapter {
 
 pub struct AgentRunContainer;
 
+fn with_native_attachments(
+    container: LocalContainer,
+    workbench: SharedAgentWorkbench,
+) -> LocalContainer {
+    use tekes_agent_ui_bindings::LocalAttachment;
+    use tekes_ui_app_host::ExternalInput;
+    if !workbench.accepts_attachments() {
+        return container;
+    }
+    container
+        .on_external_input(COMPOSER_EDITOR_ID, move |host, inputs| {
+            if ComposerSurface::composing(host) || inputs.is_empty() {
+                return false;
+            }
+            let Some(run) = workbench.run_binding() else {
+                return false;
+            };
+            let Some(dest) = run.current_destination() else {
+                return false;
+            };
+            if !workbench.attachment_destination_is_current(&dest) {
+                return false;
+            }
+            let inputs = inputs
+                .into_iter()
+                .map(|source| match source {
+                    ExternalInput::File(path) => LocalAttachment::File(path),
+                    ExternalInput::Image { media_type, bytes } => {
+                        LocalAttachment::Image { media_type, bytes }
+                    }
+                    ExternalInput::Rejected(message) => LocalAttachment::Rejected(message),
+                })
+                .collect();
+            run.stage_attachments(&dest, inputs)
+        })
+        .external_drop_target(COMPOSER_CARD_ID)
+}
+
 impl AgentRunContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
         let locale = workbench.locale();
@@ -512,11 +643,11 @@ impl AgentRunContainer {
             id,
             RUN_CONTAINER_SHELL_ID,
             root,
-            workbench,
+            workbench.clone(),
             adapter,
             true,
         )?;
-        Ok(container
+        Ok(with_native_attachments(container, workbench)
             .title(locale.text("Conversation", "对话"))
             .switcher_icon("tekes-side-chat")
             .content_padding(0.0))
@@ -801,11 +932,11 @@ impl ComposerContainer {
             id,
             tekes_ui_controls::composition::ComponentId(12),
             adapter.composer.content(),
-            workbench,
+            workbench.clone(),
             adapter,
             false,
         )?;
-        Ok(container
+        Ok(with_native_attachments(container, workbench)
             .title(locale.text("Composer", "输入消息"))
             .switcher_icon("tekes-send")
             .content_padding(0.0))
@@ -821,6 +952,66 @@ mod tests {
     use tekes_agent_session::SessionRuntime;
     use tekes_agent_ui_bindings::FixtureSessionEndpoint;
     use tekes_ui_controls::composition::{ContentAction, ContentActionKind, ContentActionSource};
+
+    #[tokio::test]
+    async fn native_picker_reentry_and_reused_chip_ids_cannot_attach_or_remove_in_another_draft() {
+        use tekes_agent_components_ui::{COMPOSER_ATTACH_BTN_ID, COMPOSER_CHIP_BASE};
+        use tekes_ui_controls::composition::ComponentId;
+        let wb = SharedAgentWorkbench::new();
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "fixture",
+            Arc::new(FixtureSessionEndpoint::new()),
+        ));
+        let controller = Arc::new(RunController::new(runtime.clone()).unwrap());
+        let run = RunWorkbenchBinding::new(
+            "fixture",
+            runtime,
+            controller,
+            tokio::runtime::Handle::current(),
+            wb.wake_hub(),
+        );
+        wb.attach_run_binding(run.clone());
+        wb.begin_new_thread_in_project("fixture", "/project-a", false);
+        let original = run.current_destination().unwrap();
+        let selected = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let file = selected.clone();
+        let switch = run.clone();
+        wb.set_local_files_picker(move |_| {
+            switch.select_session(tekes_agent_ui_bindings::SECONDARY_SESSION_ID);
+            vec![file.clone()]
+        });
+        wb.pick_composer_files(original);
+        assert!(run.draft_snapshot().artifacts.is_empty());
+        wb.begin_new_thread_in_project("fixture", "/project-a", false);
+        wb.set_local_files_picker(move |_| {
+            vec![
+                selected.clone(),
+                selected.with_file_name("src").join("run.rs"),
+            ]
+        });
+        let mut adapter = AgentRunAdapter::new(wb.locale(), false, false, true);
+        let mut host = ContentHost::with_actions(adapter.composer.content()).unwrap();
+        let activate = |host: &ContentHost, target: ComponentId| ContentActionRecord {
+            action: ContentAction {
+                target,
+                kind: ContentActionKind::Activate,
+                source: ContentActionSource::Programmatic,
+            },
+            mount: host.get(target).unwrap().mount_identity(),
+            payload: None,
+        };
+        adapter.sync_from_workbench(&mut host, &wb, ResponsiveWidthMode::Expanded);
+        let pick = activate(&host, COMPOSER_ATTACH_BTN_ID);
+        adapter.handle_actions(&mut host, &wb, vec![pick]);
+        adapter.sync_from_workbench(&mut host, &wb, ResponsiveWidthMode::Expanded);
+        let artifacts = run.draft_snapshot().artifacts;
+        assert_eq!(artifacts.len(), 2);
+        let remove = activate(&host, ComponentId(COMPOSER_CHIP_BASE));
+        adapter.handle_actions(&mut host, &wb, vec![remove.clone()]);
+        adapter.sync_from_workbench(&mut host, &wb, ResponsiveWidthMode::Expanded);
+        adapter.handle_actions(&mut host, &wb, vec![remove]);
+        assert_eq!(run.draft_snapshot().artifacts, artifacts[1..]);
+    }
 
     #[tokio::test]
     async fn clean_start_offers_settings_instead_of_demo_setup_or_reconnect() {

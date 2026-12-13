@@ -176,6 +176,10 @@ struct MockState {
     select_model_error: Option<Value>,
     select_model_delay: Option<Duration>,
     prompt_calls: Vec<Value>,
+    upload_calls: Vec<Value>,
+    reject_upload: Option<usize>,
+    history: Vec<Value>,
+    preview_calls: Vec<Value>,
     session_models_map: BTreeMap<String, (String, String, Option<String>)>,
     inventory_items: Vec<Value>,
     next_session_num: u64,
@@ -251,15 +255,16 @@ impl SessionEndpoint for PresetMockEndpoint {
                     .chain(stream::pending()),
             )),
             StreamTarget::SessionJournal { address, .. } => {
+                let history = self.state.lock().unwrap().history.clone();
                 let frame = json!({
                     "type": "snapshot",
                     "snapshot": {
                         "sessionId": address.session_id,
                         "generation": "g1",
                         "historyRevision": "rev-1",
-                        "throughSequence": -1,
+                        "throughSequence": history.len() as i64 - 1,
                         "windowLimit": 200,
-                        "entries": [],
+                        "entries": history,
                         "hasMoreBefore": false
                     }
                 });
@@ -347,6 +352,26 @@ impl SessionEndpoint for PresetMockEndpoint {
                     st.session_models_map.insert(sid.clone(), (p, m, e));
                 }
                 Ok(json!({ "sessionId": sid }))
+            }
+            "attachments.policy" => Ok(
+                json!({"inlineMediaTypes":["image/png"],"maxAttachmentsPerMessage":3,"maxImagePixels":16}),
+            ),
+            "session.uploadFile" => {
+                let mut state = self.state.lock().unwrap();
+                state.upload_calls.push(payload.clone());
+                let n = state.upload_calls.len();
+                if state.reject_upload == Some(n) {
+                    return Err(AgentError::Remote(json!({"message":"upload rejected"})));
+                }
+                Ok(
+                    json!({"receiptId":format!("receipt-{n}"),"file":{"name":payload["name"],"bytes":3,"attachmentId":format!("public-{n}")}}),
+                )
+            }
+            "session.attachment" => {
+                self.state.lock().unwrap().preview_calls.push(payload);
+                Ok(
+                    json!({"attachment":{"attachmentId":"img-1","bytes":IMAGE.len()},"data":ENCODED_IMAGE}),
+                )
             }
             "session.prompt" => {
                 self.state.lock().unwrap().prompt_calls.push(payload);
@@ -1002,4 +1027,226 @@ fn disabled_session_preset_control_keeps_legacy_four_item_toolbar() {
         }
         other => panic!("expected group, got {other:?}"),
     }
+}
+
+#[test]
+fn new_thread_attachment_retry_reuses_materialized_session_and_only_successful_receipts() {
+    use tekes_agent_components_ui::composer::AttachmentStatus;
+    use tekes_agent_ui_bindings::LocalAttachment;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        reject_upload: Some(2),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&[
+            "session.create",
+            "session.prompt",
+            "attachments.policy",
+            "session.uploadFile",
+        ]),
+        Arc::clone(&state),
+    );
+    let root = std::env::temp_dir().join(format!("agent-upload-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let first = root.join("notes.txt");
+    let second = root.join("readme.txt");
+    std::fs::write(&first, b"one").unwrap();
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/project-a", false);
+    let draft = run.current_destination().unwrap();
+    run.set_draft_text(&draft, "inspect both".into());
+    run.stage_attachments(
+        &draft,
+        vec![
+            LocalAttachment::File(first.clone()),
+            LocalAttachment::File(second.clone()),
+        ],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(wait_until(wait, || run
+        .attachment_statuses(&run.draft_snapshot())
+        .values()
+        .any(|s| matches!(s, AttachmentStatus::Failed { .. }))));
+    run.submit_destination(&draft);
+    let failed = run.draft_snapshot().artifacts[1].id().to_owned();
+    std::fs::write(&second, b"two").unwrap();
+    run.retry_attachment(&draft, &failed);
+    let b = wb.register_open_project("kernel-local", "/tmp/project-b", false);
+    wb.retarget_draft_project("kernel-local", &b.workspace_id);
+    assert!(run.draft_snapshot().artifacts.is_empty());
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/project-a", false);
+    assert!(wait_until(wait, || run
+        .attachment_statuses(&run.draft_snapshot())
+        .is_empty()));
+    assert_eq!(run.draft_snapshot().artifacts.len(), 2);
+    assert!(state.lock().unwrap().create_calls.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+    run.submit_destination(&draft);
+    assert!(wait_until(wait, || run
+        .attachment_statuses(&run.draft_snapshot())
+        .values()
+        .any(|s| matches!(s, AttachmentStatus::UploadFailed(_)))));
+    assert_eq!(run.draft_snapshot().text, "inspect both");
+    assert!(state.lock().unwrap().prompt_calls.is_empty());
+    let dest = run.current_destination().unwrap();
+    assert!(matches!(dest, ComposerDestination::Run { .. }));
+    assert!(wait_until(wait, || run.run_snapshot().can_submit));
+    run.submit_destination(&dest);
+    assert!(wait_until(wait, || !state
+        .lock()
+        .unwrap()
+        .prompt_calls
+        .is_empty()));
+    let s = state.lock().unwrap();
+    assert_eq!(s.create_calls.len(), 1);
+    assert_eq!(run.error_for_session(Some("different-session")), None);
+    assert_eq!(run.error_for_session(Some("created-1")), None);
+    assert_eq!(s.upload_calls.len(), 3);
+    assert!(s.upload_calls.iter().all(|v| v["sessionId"] == "created-1"));
+    assert_eq!(s.upload_calls[0]["data"], "b25l");
+    assert_eq!(s.upload_calls[2]["data"], "dHdv");
+    assert_eq!(
+        s.prompt_calls[0]["content"],
+        json!([
+            {"type":"text","text":"inspect both"},
+            {"type":"file","receiptId":"receipt-1"},
+            {"type":"file","receiptId":"receipt-3"}
+        ])
+    );
+}
+
+#[test]
+fn unavailable_upload_never_sends_path_or_partial_prompt() {
+    use tekes_agent_ui_bindings::LocalAttachment;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&["session.create", "session.prompt", "attachments.policy"]),
+        Arc::clone(&state),
+    );
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/project", false);
+    let dest = run.current_destination().unwrap();
+    run.set_draft_text(&dest, "read this".into());
+    run.stage_attachments(
+        &dest,
+        vec![LocalAttachment::File(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+        )],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(wait_until(wait, || run
+        .attachment_statuses(&run.draft_snapshot())
+        .is_empty()));
+    run.submit_destination(&dest);
+    assert!(wait_until(wait, || !run
+        .attachment_statuses(&run.draft_snapshot())
+        .is_empty()));
+    let failed = run.draft_snapshot();
+    assert_eq!(failed.text, "read this");
+    assert_eq!(failed.artifacts.len(), 1);
+    assert!(state.lock().unwrap().prompt_calls.is_empty());
+    let dest = run.current_destination().unwrap();
+    run.remove_artifact(&dest, failed.artifacts[0].id());
+    assert!(wait_until(wait, || run.run_snapshot().can_submit));
+    run.submit_destination(&dest);
+    assert!(wait_until(wait, || !state
+        .lock()
+        .unwrap()
+        .prompt_calls
+        .is_empty()));
+    assert_eq!(
+        state.lock().unwrap().prompt_calls[0]["content"],
+        json!([{"type":"text","text":"read this"}])
+    );
+}
+
+// One translucent RGBA pixel. The expected request and rendered pixel check both directions.
+const IMAGE: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 104, 112, 96, 104, 0, 0, 3,
+    69, 1, 65, 36, 230, 91, 93, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const ENCODED_IMAGE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNocGBoAAADRQFBJOZbXQAAAABJRU5ErkJggg==";
+
+#[test]
+fn pasted_image_only_is_inline_and_reopened_history_preview_is_scoped() {
+    use tekes_agent_components_ui::transcript::AttachmentKey;
+    use tekes_agent_presentation::TranscriptAttachmentDisplayItem;
+    use tekes_agent_ui_bindings::LocalAttachment;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let caps = caps_for(&[
+        "session.create",
+        "session.prompt",
+        "attachments.policy",
+        "session.attachment",
+    ]);
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (wb, run) = setup_binding(&rt, caps.clone(), Arc::clone(&state));
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/project", false);
+    let dest = run.current_destination().unwrap();
+    run.stage_attachments(
+        &dest,
+        vec![LocalAttachment::Image {
+            media_type: "image/png".into(),
+            bytes: IMAGE.to_vec(),
+        }],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(wait_until(wait, || run
+        .attachment_statuses(&run.draft_snapshot())
+        .is_empty()));
+    run.submit_destination(&dest);
+    assert!(wait_until(wait, || !state
+        .lock()
+        .unwrap()
+        .prompt_calls
+        .is_empty()));
+    assert_eq!(
+        state.lock().unwrap().prompt_calls[0]["content"],
+        json!([
+            {"type":"image","mediaType":"image/png","data":ENCODED_IMAGE,"name":"Clipboard.png"}
+        ])
+    );
+    drop(wb);
+    drop(run);
+    state.lock().unwrap().history = vec![
+        json!({"event":{"seq":0,"time":1700000000000_f64,"type":"turn/start","data":{"turn":1}}}),
+        json!({"event":{"seq":1,"time":1700000000001_f64,"type":"user/message","data":{"turn":1,"id":"image-only","content":[{"type":"image","attachment":{"attachmentId":"img-1","bytes":IMAGE.len(),"width":1,"height":1,"mediaType":"image/png","name":"Clipboard.png"}}]}}}),
+    ];
+    let (_wb, run) = setup_binding(&rt, caps, Arc::clone(&state));
+    run.open_initial_session("created-1").unwrap();
+    assert!(wait_until(wait, || run
+        .run_snapshot()
+        .transcript
+        .items
+        .iter()
+        .any(|i| !i.attachments.is_empty())));
+    let snap = run.run_snapshot();
+    let item = snap
+        .transcript
+        .items
+        .iter()
+        .find(|i| !i.attachments.is_empty())
+        .unwrap();
+    assert!(state.lock().unwrap().preview_calls.is_empty());
+    run.toggle_attachment_preview(AttachmentKey {
+        item_id: item.id.clone(),
+        location: TranscriptAttachmentDisplayItem::MessageAttachment {
+            attachment_index: 0,
+        },
+        attachment_id: Some("img-1".into()),
+    });
+    assert!(wait_until(wait, || run
+        .attachment_preview(&snap)
+        .is_some_and(|p| p.bitmap.is_some())));
+    let preview = run.attachment_preview(&snap).unwrap();
+    assert_eq!(preview.bitmap.unwrap().pixels, [64, 32, 0, 128]);
+    assert_eq!(
+        state.lock().unwrap().preview_calls,
+        vec![json!({"sessionId":"created-1","attachmentId":"img-1"})]
+    );
+    run.select_session("other");
+    assert!(run.attachment_preview(&run.run_snapshot()).is_none());
 }

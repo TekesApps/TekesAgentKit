@@ -195,12 +195,26 @@ impl SessionRuntime {
         data: &[u8],
         rpc_id: &str,
     ) -> Result<UploadReceipt> {
+        let epoch = self.inspect(|s| s.connection_epoch);
+        self.upload_bytes_at_epoch(epoch, id, name, media_type, data, rpc_id)
+            .await
+    }
+
+    pub async fn upload_bytes_at_epoch(
+        &self,
+        epoch: u64,
+        id: &str,
+        name: &str,
+        media_type: &str,
+        data: &[u8],
+        rpc_id: &str,
+    ) -> Result<UploadReceipt> {
         use base64::Engine;
         require(
             !data.is_empty() && data.len() <= MAX_UPLOAD_BYTES,
             "upload limit",
         )?;
-        let value=self.call_optional("session.uploadFile",json!({"sessionId":id,"name":name,"mediaType":media_type,"data":base64::engine::general_purpose::STANDARD.encode(data)}),rpc_id).await?;
+        let value=self.call_optional_at_epoch_with_validation(epoch,"session.uploadFile",json!({"sessionId":id,"name":name,"mediaType":media_type,"data":base64::engine::general_purpose::STANDARD.encode(data)}),rpc_id,|| Ok(())).await?;
         let receipt: UploadReceipt = serde_json::from_value(value)?;
         require(
             receipt.file.bytes == data.len() as u64 && !receipt.receipt_id.is_empty(),

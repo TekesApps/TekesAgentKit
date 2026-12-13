@@ -9,11 +9,14 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tekes_agent_apphost::{ArtifactViewerContainer, SharedAgentWorkbench, WorkspaceFilesContainer};
+use tekes_agent_apphost::{
+    AgentLocale, ArtifactViewerContainer, SharedAgentWorkbench, WorkspaceFilesContainer,
+};
 use tekes_agent_components_ui::{
     ARTIFACT_BODY_SLOT_ID, ARTIFACT_HEADER_ID, ARTIFACT_TRANSFER_BAR_ID,
-    ARTIFACT_TRANSFER_PRIMARY_BTN_ID, FILES_HEADER_ID, FILES_HIDDEN_BTN_ID, FILES_PARENT_BTN_ID,
-    FILES_STATUS_PANEL_ID, FILES_STATUS_RETRY_BTN_ID, FILES_TREE_ID,
+    ARTIFACT_TRANSFER_PRIMARY_BTN_ID, FILES_FOOTER_TEXT_ID, FILES_HEADER_ID, FILES_HIDDEN_BTN_ID,
+    FILES_PARENT_BTN_ID, FILES_SEARCH_ID, FILES_STATUS_PANEL_ID, FILES_STATUS_RETRY_BTN_ID,
+    FILES_STATUS_TEXT_ID, FILES_TREE_ID,
 };
 use tekes_agent_contract::{SessionAddress, WorkspaceServiceEndpoint};
 use tekes_agent_presentation::RunController;
@@ -24,7 +27,9 @@ use tekes_agent_ui_bindings::{
     ReadOnlyFsWorkspaceEndpoint, RunWorkbenchBinding, SubprocessWorkspaceServiceEndpoint,
     UnavailableWorkspaceServiceEndpoint, WorkspaceBinding, WorkspaceFilesStatus, sha256_prefixed,
 };
-use tekes_ui_controls::composition::{Button, TextContent, TreeContent};
+use tekes_ui_controls::composition::{
+    Button, ComponentId, ContentHost, SearchFieldContent, TextContent, TreeContent,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -343,6 +348,97 @@ fn files_navigation_hidden_search_errors_and_same_path_two_host_isolation() {
 }
 
 #[test]
+fn localized_files_follow_bound_project_directory_search_and_unresolved_switch() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (url, _state) = rt.block_on(spawn_mock_http_wse("host-a", "FROM_HOST_A"));
+    let endpoint = HTTPWorkspaceServiceEndpoint::new("conn-host-a", &url, None).unwrap();
+    let ws = WorkspaceBinding::new(
+        "opaque-id",
+        Arc::new(endpoint),
+        rt.handle().clone(),
+        Arc::new(NoopWakeNotifier),
+    );
+    let workbench = SharedAgentWorkbench::new();
+    workbench.set_locale(AgentLocale::ZhHans);
+    workbench
+        .activate_project("host-a", "/private/项目甲", true)
+        .unwrap();
+    workbench.attach_workspace_binding(Arc::clone(&ws));
+
+    fn text(host: &ContentHost, id: ComponentId) -> &str {
+        host.get(id)
+            .unwrap()
+            .component::<TextContent>()
+            .unwrap()
+            .text()
+    }
+    let inspect = |check: &mut dyn FnMut(&mut ContentHost)| {
+        let mut files = WorkspaceFilesContainer::build("files", workbench.clone()).unwrap();
+        files.with_host(check);
+    };
+    inspect(&mut |h| {
+        assert_eq!(text(h, FILES_HEADER_ID), "项目甲");
+        assert_eq!(text(h, FILES_STATUS_TEXT_ID), "正在加载工作区文件…");
+    });
+    ws.navigate_to_dir("nested").unwrap();
+    ws.toggle_show_hidden();
+    inspect(&mut |h| {
+        assert_eq!(text(h, FILES_HEADER_ID), "nested");
+        let parent = h
+            .get(FILES_PARENT_BTN_ID)
+            .unwrap()
+            .component::<Button>()
+            .unwrap();
+        assert_eq!(parent.label(), "上一级");
+        assert!(!parent.is_disabled());
+        let hidden = h
+            .get(FILES_HIDDEN_BTN_ID)
+            .unwrap()
+            .component::<Button>()
+            .unwrap();
+        assert_eq!(hidden.label(), "隐藏文件 ✓");
+        assert_eq!(hidden.accessible_name(), "不显示隐藏文件");
+        assert_eq!(text(h, FILES_FOOTER_TEXT_ID), "仅显示此目录中的部分文件");
+    });
+    ws.go_to_parent_dir().unwrap();
+    ws.set_file_search_query("no-match".into());
+    inspect(&mut |h| {
+        assert_eq!(text(h, FILES_HEADER_ID), "项目甲");
+        assert_eq!(
+            h.get(FILES_SEARCH_ID)
+                .unwrap()
+                .component::<SearchFieldContent>()
+                .unwrap()
+                .query(),
+            "no-match"
+        );
+        assert_eq!(text(h, FILES_STATUS_TEXT_ID), "没有匹配的文件");
+    });
+    ws.navigate_to_dir("locked").unwrap_err();
+    inspect(&mut |h| {
+        assert!(text(h, FILES_STATUS_TEXT_ID).starts_with("无权访问："));
+        assert_eq!(
+            h.get(FILES_STATUS_RETRY_BTN_ID)
+                .unwrap()
+                .component::<Button>()
+                .unwrap()
+                .label(),
+            "重试"
+        );
+    });
+    ws.navigate_to_dir("nested").unwrap();
+    workbench
+        .activate_project("host-b", "/private/项目乙", true)
+        .unwrap();
+    inspect(&mut |h| {
+        assert_eq!(text(h, FILES_HEADER_ID), "工作区");
+        assert_eq!(text(h, FILES_STATUS_TEXT_ID), "工作区不可用");
+        assert!(h.get(FILES_TREE_ID).is_none());
+        assert!(h.get(FILES_STATUS_RETRY_BTN_ID).is_none());
+    });
+}
+
+#[test]
 fn files_and_artifact_containers_surface_status_and_transfer_bar() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let wake = Arc::new(NoopWakeNotifier);
@@ -371,8 +467,8 @@ fn files_and_artifact_containers_surface_status_and_transfer_bar() {
     };
     let workbench = SharedAgentWorkbench::new();
     workbench.attach_run_binding(run);
-    workbench.register_open_project("fixture", "/tmp/ws-main", false);
-    workbench.activate_project("fixture", "/tmp/ws-main", false);
+    workbench.register_open_project("fixture", "/tmp/Current project", false);
+    workbench.activate_project("fixture", "/tmp/Current project", false);
 
     // Mount UnavailableWorkspaceServiceEndpoint -> Files Container shows honest error + Retry.
     let unavail: Arc<dyn WorkspaceServiceEndpoint> = Arc::new(
@@ -423,7 +519,8 @@ fn files_and_artifact_containers_surface_status_and_transfer_bar() {
             .unwrap()
             .component::<TextContent>()
             .unwrap();
-        assert_eq!(header.text(), "ws-local");
+        assert_eq!(workbench.active_workspace_id().as_deref(), Some("ws-local"));
+        assert_eq!(header.text(), "Current project");
         let hidden_btn = h
             .get(FILES_HIDDEN_BTN_ID)
             .unwrap()

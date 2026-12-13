@@ -724,6 +724,8 @@ impl tekes_agent_presentation::SubmissionPreparation for RunSubmissionPreparatio
 }
 
 struct NewThreadSubmissionPreparation {
+    staging: crate::attachments::Staging,
+    controller: Arc<RunController>,
     inner: RunSubmissionPreparation,
     skip_initial_model_select: bool,
     runtime: Arc<SessionRuntime>,
@@ -740,25 +742,33 @@ impl SubmissionPreparation for NewThreadSubmissionPreparation {
         ticket: &PreparedSubmission,
         scope: &RunScope,
     ) -> Result<()> {
+        self.staging.follow_creation(ticket.destination(), scope);
         let lease = self.runtime.acquire_history(&scope.session_id).await?;
         let epoch = runtime.inspect(|s| s.connection_epoch);
         let old_lease = {
             let mut guard = self.ui.lock().expect("run ui lock");
-            guard.active_draft_target = None;
-            if !self.cwd.trim().is_empty() {
-                guard.default_cwd = self.cwd.clone();
+            if current_selected_session_id(&self.controller).as_deref()
+                != Some(scope.session_id.as_str())
+            {
+                None
+            } else {
+                guard.active_draft_target = None;
+                if !self.cwd.trim().is_empty() {
+                    guard.default_cwd = self.cwd.clone();
+                }
+                guard
+                    .session_controls
+                    .entry(scope.session_id.clone())
+                    .or_insert_with(|| self.default_controls.clone());
+                guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
+                let lease_gen = guard.history_lease_generation;
+                guard.published_lease_generation = guard.published_lease_generation.max(lease_gen);
+                guard.desired_history_session = Some(scope.session_id.clone());
+                guard.history_acquire_attempted =
+                    Some((lease_gen, epoch, scope.session_id.clone()));
+                guard.revision = guard.revision.saturating_add(1);
+                guard.history_lease.replace(lease)
             }
-            guard
-                .session_controls
-                .entry(scope.session_id.clone())
-                .or_insert_with(|| self.default_controls.clone());
-            guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
-            let lease_gen = guard.history_lease_generation;
-            guard.published_lease_generation = guard.published_lease_generation.max(lease_gen);
-            guard.desired_history_session = Some(scope.session_id.clone());
-            guard.history_acquire_attempted = Some((lease_gen, epoch, scope.session_id.clone()));
-            guard.revision = guard.revision.saturating_add(1);
-            guard.history_lease.replace(lease)
         };
         drop(old_lease);
         if self.skip_initial_model_select {
@@ -787,6 +797,8 @@ impl SubmissionPreparation for NewThreadSubmissionPreparation {
 
 /// Coordinates one `SessionRuntime` + `RunController` with UI containers via `UiWakeNotifier`.
 pub struct RunWorkbenchBinding {
+    staging: crate::attachments::Staging,
+    preview: crate::attachments::PreviewSlot,
     runtime: Arc<SessionRuntime>,
     controller: Arc<RunController>,
     handle: Handle,
@@ -936,6 +948,8 @@ impl RunWorkbenchBinding {
             ui,
             selection_publish,
             _watcher: watcher,
+            staging: Default::default(),
+            preview: Default::default(),
         })
     }
 
@@ -1609,7 +1623,15 @@ impl RunWorkbenchBinding {
             endpoint_id: target.endpoint_id.clone(),
             workspace_id: target.workspace_id.clone(),
         };
+        let keep_separate = saved_draft
+            .artifacts
+            .iter()
+            .any(|a| matches!(a, ComposerArtifact::Attachment { .. }))
+            || self.controller.has_draft_attachments(&next_dest);
         self.begin_new_thread_draft(target);
+        if keep_separate {
+            return;
+        }
         if !saved_draft.text.is_empty()
             || !saved_draft.artifacts.is_empty()
             || !saved_draft.annotations.is_empty()
@@ -2069,6 +2091,98 @@ impl RunWorkbenchBinding {
         self.wake.wake();
     }
 
+    pub fn attachment_preview(&self, snapshot: &RunSnapshot) -> Option<crate::HistoryPreview> {
+        self.preview.current(snapshot)
+    }
+
+    pub fn toggle_attachment_preview(
+        &self,
+        key: tekes_agent_components_ui::transcript::AttachmentKey,
+    ) {
+        let snapshot = self.controller.snapshot();
+        let preview = self.preview.clone();
+        let request = preview.toggle(&snapshot, &key);
+        self.bump_ui();
+        let Some(id) = request else {
+            return;
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            preview.load(id, &runtime, snapshot, key).await;
+            let mut guard = ui.lock().expect("run ui lock");
+            guard.revision = guard.revision.saturating_add(1);
+            drop(guard);
+            wake.wake();
+        });
+    }
+
+    /// Stage only an explicitly selected local source. Workspace paths remain text references.
+    pub fn stage_attachments(
+        &self,
+        destination: &ComposerDestination,
+        inputs: Vec<crate::LocalAttachment>,
+    ) -> bool {
+        let snapshot = self.controller.snapshot();
+        let Some(baseline) = tekes_agent_presentation::ComposerContextBaseline::read(&snapshot)
+        else {
+            return false;
+        };
+        if &baseline.selection.destination != destination || inputs.is_empty() {
+            return false;
+        }
+        let mut artifacts = baseline.artifacts.clone();
+        let mut pending = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let artifact = self.staging.insert(destination, &input);
+            pending.push((artifact.id().to_owned(), Arc::new(input)));
+            artifacts.push(artifact);
+        }
+        if !matches!(
+            self.controller
+                .patch_context(&baseline, artifacts, baseline.annotations.clone()),
+            Ok(true)
+        ) {
+            for (id, _) in pending {
+                self.staging.remove(&id);
+            }
+            return false;
+        }
+        self.read_attachments(pending);
+        true
+    }
+
+    fn read_attachments(&self, pending: Vec<(String, Arc<crate::LocalAttachment>)>) {
+        let staging = self.staging.clone();
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn_blocking(move || {
+            // One worker per batch keeps large multi-selects from decoding all images in parallel.
+            for (id, source) in pending {
+                staging.read(id, source);
+            }
+            let mut guard = ui.lock().expect("run ui lock");
+            guard.revision = guard.revision.saturating_add(1);
+            drop(guard);
+            wake.wake();
+        });
+        self.bump_ui();
+    }
+
+    pub fn retry_attachment(&self, destination: &ComposerDestination, id: &str) {
+        if let Some(source) = self.staging.retry(destination, id) {
+            self.read_attachments(vec![(id.to_owned(), source)]);
+        }
+    }
+
+    pub fn attachment_statuses(
+        &self,
+        draft: &ComposerDraft,
+    ) -> BTreeMap<String, tekes_agent_components_ui::composer::AttachmentStatus> {
+        self.staging.statuses(draft)
+    }
+
     pub fn attach_file_path(&self, destination: Option<ComposerDestination>, path: String) {
         let snapshot = self.controller.snapshot();
         let Some(target) =
@@ -2118,6 +2232,7 @@ impl RunWorkbenchBinding {
             .remove_artifact(destination, artifact_id)
             .unwrap_or(false)
         {
+            self.staging.remove(artifact_id);
             self.bump_ui();
         }
     }
@@ -2133,7 +2248,20 @@ impl RunWorkbenchBinding {
     }
 
     pub fn submit_destination(&self, destination: &ComposerDestination) {
-        let Ok(ticket) = self.controller.prepare(destination, PromptMode::Queue) else {
+        let snap = self.controller.snapshot();
+        if snap.selection.as_ref().map(|s| &s.destination) != Some(destination) {
+            return;
+        }
+        let Ok(batch) = self
+            .staging
+            .batch(destination, &snap.draft, snap.connection_epoch)
+        else {
+            return;
+        };
+        let Ok(ticket) =
+            self.controller
+                .prepare_inputs(destination, PromptMode::Queue, batch.is_some())
+        else {
             return;
         };
         let prep = self.preparation_for_destination(destination);
@@ -2208,6 +2336,8 @@ impl RunWorkbenchBinding {
                     execution,
                 };
                 let new_prep = NewThreadSubmissionPreparation {
+                    staging: self.staging.clone(),
+                    controller: Arc::clone(&controller),
                     inner: prep,
                     skip_initial_model_select,
                     runtime: Arc::clone(&runtime),
@@ -2220,10 +2350,15 @@ impl RunWorkbenchBinding {
                 let ui_ref = Arc::clone(&ui);
                 let wake_ref = Arc::clone(&wake);
                 self.handle.spawn(async move {
-                    match controller
-                        .dispatch_with(ticket, Some(create_req), &new_prep)
-                        .await
-                    {
+                    let outcome = crate::attachments::dispatch(
+                        &controller,
+                        ticket,
+                        Some(create_req),
+                        &new_prep,
+                        batch.as_ref(),
+                    )
+                    .await;
+                    match outcome {
                         Ok(receipt) => {
                             let created_sid = receipt
                                 .get("sessionId")
@@ -2239,7 +2374,9 @@ impl RunWorkbenchBinding {
                                 .or_else(|| current_selected_session_id(&controller_ref));
                             {
                                 let mut guard = ui.lock().expect("run ui lock");
-                                guard.last_error = None;
+                                if batch.is_none() {
+                                    guard.last_error = None;
+                                }
                                 guard.draft_selected_preset_id = None;
                                 guard.draft_preset_stale_notice = None;
                                 guard.default_controls.user_chose_model_controls = false;
@@ -2261,7 +2398,11 @@ impl RunWorkbenchBinding {
                             eprintln!("AgentKit submit failed: {msg}");
                             let _ = runtime;
                             let mut guard = ui.lock().expect("run ui lock");
-                            guard.last_error = Some(msg);
+                            // A staged failure is already actionable on its restored draft.
+                            // Endpoint-wide errors would leak it into every other session.
+                            if batch.is_none() {
+                                guard.last_error = Some(msg);
+                            }
                             guard.revision = guard.revision.saturating_add(1);
                         }
                     }
@@ -2272,7 +2413,15 @@ impl RunWorkbenchBinding {
                 let target_session = scope.session_id.clone();
                 let start_error_seq = current_session_error_seq(&self.ui, &target_session);
                 self.handle.spawn(async move {
-                    match controller.dispatch_with(ticket, None, &prep).await {
+                    let outcome = crate::attachments::dispatch(
+                        &controller,
+                        ticket,
+                        None,
+                        &prep,
+                        batch.as_ref(),
+                    )
+                    .await;
+                    match outcome {
                         Ok(_) => {
                             clear_session_error_if_not_newer(&ui, &target_session, start_error_seq);
                         }

@@ -29,6 +29,22 @@ pub trait SubmissionPreparation: Send + Sync {
         Ok(())
     }
 }
+/// Resolves the ordered staged artifact IDs after the actual session is known.
+/// The controller retains ownership of the prompt, command and destination.
+#[async_trait]
+pub trait StagedAttachmentResolver: Send + Sync {
+    fn materialized(&self, scope: &RunScope);
+
+    async fn resolve(
+        &self,
+        runtime: &SessionRuntime,
+        scope: &RunScope,
+        ids: &[&str],
+    ) -> Result<Vec<Value>>;
+
+    fn validate_dispatch(&self, runtime: &SessionRuntime) -> Result<()>;
+}
+
 struct NoPreparation;
 #[async_trait]
 impl SubmissionPreparation for NoPreparation {
@@ -378,6 +394,13 @@ impl RunController {
         self.shared.refresh();
         result.map(|_| ())
     }
+    pub fn has_draft_attachments(&self, destination: &ComposerDestination) -> bool {
+        self.shared
+            .core
+            .lock()
+            .expect("presentation lock")
+            .has_draft_attachments(destination)
+    }
     pub fn edit(&self, destination: &ComposerDestination, draft: ComposerDraft) -> Result<()> {
         self.shared.validate_destination(destination)?;
         self.shared
@@ -519,12 +542,23 @@ impl RunController {
         destination: &ComposerDestination,
         mode: PromptMode,
     ) -> Result<PreparedSubmission> {
+        self.prepare_inputs(destination, mode, false)
+    }
+
+    /// Only for hosts providing a resolver at dispatch. Ordinary compile/prepare
+    /// never accepts local staged inputs.
+    pub fn prepare_inputs(
+        &self,
+        destination: &ComposerDestination,
+        mode: PromptMode,
+        allow_staged: bool,
+    ) -> Result<PreparedSubmission> {
         self.shared.validate_destination(destination)?;
         let result = {
             let mut core = self.shared.core.lock().expect("presentation lock poisoned");
-            self.shared
-                .runtime
-                .inspect(|authority| core.prepare(destination, mode, authority))
+            self.shared.runtime.inspect(|authority| {
+                core.prepare_inputs(destination, mode, authority, allow_staged)
+            })
         };
         self.shared.refresh();
         result
@@ -569,6 +603,16 @@ impl RunController {
         create: Option<CreateSessionRequest>,
         host: &dyn SubmissionPreparation,
     ) -> Result<Value> {
+        self.dispatch_with_attachments(ticket, create, host, None)
+            .await
+    }
+    pub async fn dispatch_with_attachments(
+        &self,
+        mut ticket: PreparedSubmission,
+        create: Option<CreateSessionRequest>,
+        host: &dyn SubmissionPreparation,
+        resolver: Option<&dyn StagedAttachmentResolver>,
+    ) -> Result<Value> {
         self.shared
             .core
             .lock()
@@ -594,13 +638,39 @@ impl RunController {
             };
             self.shared.core.lock().expect("presentation lock poisoned").materialize(&ticket,scope.clone())?;
             self.shared.refresh();
+            if let Some(resolver) = resolver {
+                resolver.materialized(&scope);
+                resolver.validate_dispatch(&self.shared.runtime)?;
+            }
             host.prepare(&self.shared.runtime,&ticket,&scope).await?;
+            if let Some(resolver) = resolver {
+                let ids: Vec<_> = ticket.attachment_facts().iter().map(|a| a.artifact_id()).collect();
+                let resolved = resolver.resolve(&self.shared.runtime, &scope, &ids).await?;
+                require(resolved.len() == ids.len(), "incomplete attachment batch")?;
+                let parts = match &mut ticket.plan {
+                    SubmissionPlan::Prompt { content, .. } => content,
+                    SubmissionPlan::Command { attachments, .. } => attachments,
+                };
+                for (part, value) in parts.iter_mut().filter(|p| p["type"] != "text").zip(resolved) {
+                    require(part["type"] == "staged" && matches!(value["type"].as_str(), Some("image" | "file")), "invalid staged attachment resolution")?;
+                    *part = value;
+                }
+            } else {
+                let parts = match &ticket.plan {
+                    SubmissionPlan::Prompt { content, .. } => content,
+                    SubmissionPlan::Command { attachments, .. } => attachments,
+                };
+                require(!parts.iter().any(|p| p["type"] == "staged"), "missing attachment resolver")?;
+            }
             let _history_lease = self.shared.runtime.acquire_history(&scope.session_id).await?;
             let child_parent = self.shared.child_parent(&scope)?;
             if child_parent.is_some() {
                 require(matches!(ticket.plan, SubmissionPlan::Prompt { .. }), "child commands unavailable")?;
             }
             let admit = || {
+                if let Some(resolver) = resolver {
+                    resolver.validate_dispatch(&self.shared.runtime)?;
+                }
                 host.validate_dispatch(&self.shared.runtime, &ticket, &scope)?;
                 self.shared.core.lock().expect("presentation lock poisoned").mark_dispatched(&ticket)
             };

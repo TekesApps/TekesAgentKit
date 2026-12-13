@@ -57,6 +57,7 @@ pub struct ActiveProjectContext {
 }
 
 type WorkspaceResolverFn = Rc<dyn Fn(&str, &str, bool) -> anyhow::Result<Arc<WorkspaceBinding>>>;
+type LocalFilesPickerFn = Rc<dyn Fn(Option<&str>) -> Vec<std::path::PathBuf>>;
 type LocalPathPickerFn = Rc<dyn Fn(Option<&str>) -> Option<String>>;
 type HostFolderPickerFn = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
 type ProjectChangedHookFn = Rc<dyn Fn(&ActiveProjectContext)>;
@@ -76,6 +77,7 @@ struct WorkbenchInner {
     workspace_resolver: Option<WorkspaceResolverFn>,
     local_folder_picker: Option<LocalPathPickerFn>,
     local_file_picker: Option<LocalPathPickerFn>,
+    local_files_picker: Option<LocalFilesPickerFn>,
     host_folder_picker: Option<HostFolderPickerFn>,
     project_changed_hook: Option<ProjectChangedHookFn>,
     open_settings_hook: Option<OpenSettingsHookFn>,
@@ -162,6 +164,7 @@ impl SharedAgentWorkbench {
                 workspace_resolver: None,
                 local_folder_picker: None,
                 local_file_picker: None,
+                local_files_picker: None,
                 host_folder_picker: None,
                 project_changed_hook: None,
                 open_settings_hook: None,
@@ -1137,8 +1140,66 @@ impl SharedAgentWorkbench {
         self.bump_revision();
     }
 
+    /// Opt in to local bytes via picker, file drop and focused image paste.
+    /// The original picker remains an explicit path-reference API.
+    pub fn set_local_files_picker(
+        &self,
+        picker: impl Fn(Option<&str>) -> Vec<std::path::PathBuf> + 'static,
+    ) {
+        self.inner.borrow_mut().local_files_picker = Some(Rc::new(picker));
+        self.bump_revision();
+    }
+
     pub fn has_local_file_picker(&self) -> bool {
-        self.inner.borrow().local_file_picker.is_some()
+        let inner = self.inner.borrow();
+        inner.local_file_picker.is_some() || inner.local_files_picker.is_some()
+    }
+
+    pub(crate) fn accepts_attachments(&self) -> bool {
+        self.inner.borrow().local_files_picker.is_some()
+    }
+
+    pub(crate) fn attachment_destination_is_current(&self, dest: &ComposerDestination) -> bool {
+        self.navigation_confirmed()
+            && self
+                .run_binding()
+                .is_some_and(|run| run.current_destination().as_ref() == Some(dest))
+            && match dest {
+                ComposerDestination::Run { scope } => self.panel_parent_is_current(scope),
+                ComposerDestination::NewThread {
+                    endpoint_id,
+                    workspace_id,
+                } => self.active_project().is_none_or(|p| {
+                    p.endpoint_id == *endpoint_id && p.workspace_id == *workspace_id
+                }),
+            }
+    }
+
+    pub(crate) fn pick_composer_files(&self, destination: ComposerDestination) {
+        let picker = self.inner.borrow().local_files_picker.clone();
+        let Some(picker) = picker else {
+            return self.pick_file_reference(destination);
+        };
+        if !self.attachment_destination_is_current(&destination) {
+            return;
+        }
+        let Some(run) = self.run_binding() else {
+            return;
+        };
+        let project = self.active_project().filter(|p| !p.is_remote);
+        let paths = picker(project.as_ref().map(|p| p.cwd.as_str()));
+        if !paths.is_empty()
+            && self.attachment_destination_is_current(&destination)
+            && self.run_binding().is_some_and(|r| Arc::ptr_eq(&run, &r))
+        {
+            run.stage_attachments(
+                &destination,
+                paths
+                    .into_iter()
+                    .map(tekes_agent_ui_bindings::LocalAttachment::File)
+                    .collect(),
+            );
+        }
     }
 
     /// Resolve the original destination before opening a modal picker. The panel
@@ -1468,14 +1529,23 @@ impl SharedAgentWorkbench {
                     endpoint_id: ctx.endpoint_id.clone(),
                     workspace_id: ctx.workspace_id.clone(),
                 };
-                if !saved_draft.text.is_empty()
-                    || !saved_draft.artifacts.is_empty()
-                    || !saved_draft.annotations.is_empty()
-                    || !saved_draft.settings.is_empty()
+                // Cross-endpoint retargeting never copies local bytes or replaces the receiver's attachments.
+                let separate = saved_draft.artifacts.iter().any(|a| {
+                    matches!(
+                        a,
+                        tekes_agent_presentation::ComposerArtifact::Attachment { .. }
+                    )
+                }) || next_run.controller().has_draft_attachments(&next_dest);
+                if !separate
+                    && (!saved_draft.text.is_empty()
+                        || !saved_draft.artifacts.is_empty()
+                        || !saved_draft.annotations.is_empty()
+                        || !saved_draft.settings.is_empty())
                 {
                     next_run.apply_draft_snapshot(&next_dest, saved_draft);
                 }
-                if let Some(old_dest) = prev_dest
+                if !separate
+                    && let Some(old_dest) = prev_dest
                     && matches!(
                         old_dest,
                         tekes_agent_presentation::ComposerDestination::NewThread { .. }
@@ -1640,6 +1710,19 @@ impl SharedAgentWorkbench {
             self.inner.borrow_mut().navigation_confirmed = ready;
             self.bump_revision();
         }
+    }
+
+    pub fn can_open_sidechat(&self) -> bool {
+        let (Some(address), Some(run)) = (self.active_session(), self.run_binding()) else {
+            return false;
+        };
+        let Some(parent) = run.current_scope() else {
+            return false;
+        };
+        parent.endpoint_id == address.endpoint_id
+            && parent.session_id == address.session_id
+            && self.panel_parent_is_current(&parent)
+            && tekes_agent_presentation::SideChatController::can_create(run.runtime(), &parent)
     }
 
     pub(crate) fn panel_parent_is_current(

@@ -12,9 +12,9 @@ use crate::ui_helpers::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use tekes_agent_presentation::{
-    ActionablePrompt, ConnectionPhase, RunScope, RunSnapshot, TranscriptDocument,
-    TranscriptItemKind, TranscriptToolReportWording, TranscriptToolRowInputs,
-    TranscriptToolRowWording,
+    ActionablePrompt, ConnectionPhase, RunScope, RunSnapshot, TranscriptAttachmentDisplayItem,
+    TranscriptDocument, TranscriptItem, TranscriptItemKind, TranscriptToolReportWording,
+    TranscriptToolRowInputs, TranscriptToolRowWording,
 };
 use tekes_ui_controls::{
     ButtonFramePolicy, ButtonTextAlign, ButtonTextRenderer, ButtonVariant, ReadingAnchorUpdate,
@@ -23,9 +23,9 @@ use tekes_ui_controls::{
     composition::{
         AccessibilityAction, Button, Component, ComponentId, Content, ContentActionKind,
         ContentActionPayload, ContentActionRecord, ContentEvent, ContentHost, ContentResponse,
-        ContentRole, ContentSemantics, ContentTheme, CurveSubtreeCapability, RichContent,
-        RichDocument, ScrollContent, SearchCommandKind, SearchFieldContent, StackContent,
-        TextContent,
+        ContentRole, ContentSemantics, ContentTheme, CurveSubtreeCapability, ImageContent,
+        ImageSemantics, RichContent, RichDocument, ScrollContent, SearchCommandKind,
+        SearchFieldContent, StackContent, TextContent,
     },
     layout::{Insets, MeasuredChild},
 };
@@ -284,9 +284,93 @@ struct TurnToolModel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentKey {
+    pub item_id: String,
+    pub location: TranscriptAttachmentDisplayItem,
+    pub attachment_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentPreview {
+    Loading,
+    Text(String),
+    Image { width: u32, height: u32 },
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryAttachment {
+    label: String,
+    key: Option<AttachmentKey>,
+    preview: Option<AttachmentPreview>,
+}
+
+fn history_attachments(
+    item: &TranscriptItem,
+    locale: crate::AgentLocale,
+) -> Vec<HistoryAttachment> {
+    if item.attachments.is_empty() && item.metadata.get("admittedFileReceipt").is_none() {
+        return Vec::new();
+    }
+    let files = item.admitted_file_attachments();
+    item.attachment_display_order()
+        .into_iter()
+        .filter_map(|location| {
+            let (name, bytes, attachment_id, inline) = match location {
+                TranscriptAttachmentDisplayItem::AdmittedFile { file_index } => {
+                    let file = &files.get(file_index)?.file;
+                    (
+                        file.name.as_str(),
+                        Some(file.bytes),
+                        Some(file.attachment_id.clone()),
+                        false,
+                    )
+                }
+                TranscriptAttachmentDisplayItem::MessageAttachment { attachment_index } => {
+                    let part = item.attachments.get(attachment_index)?;
+                    let image = part["type"] == "image";
+                    let source = &part["attachment"];
+                    let name = source["name"]
+                        .as_str()
+                        .or_else(|| part["name"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            if image {
+                                locale.text("Image", "图片")
+                            } else {
+                                locale.text("Attachment", "附件")
+                            }
+                        });
+                    (
+                        name,
+                        source["bytes"].as_u64(),
+                        source["attachmentId"].as_str().map(str::to_owned),
+                        image && part["data"].is_string(),
+                    )
+                }
+            };
+            let key = (!item.is_provisional && (attachment_id.is_some() || inline)).then(|| {
+                AttachmentKey {
+                    item_id: item.id.clone(),
+                    location,
+                    attachment_id,
+                }
+            });
+            let label = bytes.map_or_else(|| name.to_owned(), |n| format!("{name} · {n} B"));
+            Some(HistoryAttachment {
+                label,
+                key,
+                preview: None,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TurnRenderModel {
     turn_key: String,
     user_text: String,
+    attachments: Vec<HistoryAttachment>,
     reasoning_parts: Vec<String>,
     tools: Vec<TurnToolModel>,
     assistant_markdown: String,
@@ -325,6 +409,9 @@ impl TurnRenderModel {
 
 #[derive(Debug)]
 pub struct TranscriptSurface {
+    attachment_targets: BTreeMap<ComponentId, AttachmentKey>,
+    preview: Option<(AttachmentKey, AttachmentPreview)>,
+    preview_mount: Option<(ComponentId, ComponentId)>,
     locale: crate::AgentLocale,
     selected_key: String,
     last_dest_key: String,
@@ -375,6 +462,9 @@ impl TranscriptSurface {
     pub fn localized(locale: crate::AgentLocale) -> Self {
         Self {
             locale,
+            attachment_targets: BTreeMap::new(),
+            preview: None,
+            preview_mount: None,
             selected_key: String::new(),
             last_dest_key: String::new(),
             next_turn_slot: 0,
@@ -567,6 +657,7 @@ impl TranscriptSurface {
         if let Some(tool_ids) = self.turn_tool_action_ids.remove(turn_key) {
             for id in tool_ids {
                 self.tool_action_targets.remove(&id);
+                self.attachment_targets.remove(&id);
             }
         }
         self.turn_rich_ids.remove(turn_key);
@@ -594,6 +685,56 @@ impl TranscriptSurface {
             let row = StackContent::horizontal(0.0, vec![bubble])
                 .into_content_with_distribution(ComponentId(base + 1), MainAxisDistribution::End);
             children.push(row);
+        }
+
+        for attachment in &turn.attachments {
+            let id = ComponentId(self.next_tool_id);
+            self.next_tool_id += 1;
+            if let Some(key) = &attachment.key {
+                let action = match &attachment.preview {
+                    None => self.locale.text("Preview", "预览"),
+                    Some(AttachmentPreview::Failed(_)) => {
+                        self.locale.text("Retry preview", "重试预览")
+                    }
+                    Some(_) => self.locale.text("Hide", "收起"),
+                };
+                let mut button = Button::new(format!("{} · {action}", attachment.label));
+                button.set_variant(ButtonVariant::Quiet);
+                self.attachment_targets.insert(id, key.clone());
+                self.turn_tool_action_ids
+                    .entry(turn.turn_key.clone())
+                    .or_default()
+                    .push(id);
+                children.push(Content::new(id, button));
+            } else {
+                children.push(Content::new(id, secondary_text(attachment.label.clone())));
+            }
+            if let Some(preview) = &attachment.preview {
+                let id = ComponentId(self.next_tool_id);
+                self.next_tool_id += 1;
+                match preview {
+                    AttachmentPreview::Text(s) | AttachmentPreview::Failed(s) => {
+                        children.push(Content::new(id, secondary_text(s.clone())))
+                    }
+                    AttachmentPreview::Loading => children.push(Content::new(
+                        id,
+                        secondary_text(self.locale.text("Loading…", "加载中…").to_owned()),
+                    )),
+                    AttachmentPreview::Image { width, height } => {
+                        let scale = (480.0 / (*width as f32))
+                            .min(320.0 / (*height as f32))
+                            .min(1.0);
+                        let size = Size::new(*width as f32 * scale, *height as f32 * scale);
+                        let image = ImageContent::loading(
+                            size,
+                            ImageSemantics::Alternative(attachment.label.clone()),
+                        )
+                        .expect("validated image metadata");
+                        self.preview_mount = Some((id, ComponentId(base + 16)));
+                        children.push(Content::new(id, image));
+                    }
+                }
+            }
         }
 
         let activity_title = turn.activity_title();
@@ -712,7 +853,7 @@ impl TranscriptSurface {
         if !turn.assistant_markdown.is_empty() {
             self.rich_doc_revision = self.rich_doc_revision.saturating_add(1).max(1);
             let rich_id = ComponentId(base + 16);
-            let doc = RichDocument::from_markdown(&turn.assistant_markdown);
+            let doc = RichDocument::from_styled_markdown(&turn.assistant_markdown);
             let rich = RichContent::new(
                 format!("turn-rich-{dest_key}-{}", turn.turn_key),
                 self.rich_doc_revision,
@@ -957,6 +1098,38 @@ impl TranscriptSurface {
         }
     }
 
+    pub fn set_attachment_preview(&mut self, preview: Option<(AttachmentKey, AttachmentPreview)>) {
+        self.preview = preview;
+    }
+
+    pub fn preview_mount(&self) -> Option<(ComponentId, ComponentId)> {
+        self.preview_mount
+    }
+
+    pub fn attachment_request(
+        &self,
+        host: &ContentHost,
+        records: &[ContentActionRecord],
+        snapshot: &RunSnapshot,
+    ) -> Option<AttachmentKey> {
+        if snapshot
+            .selection
+            .as_ref()
+            .is_none_or(|s| s.destination.storage_key() != self.last_dest_key)
+        {
+            return None;
+        }
+        records
+            .iter()
+            .filter(|r| {
+                matches!(r.action.kind, ContentActionKind::Activate)
+                    && host
+                        .get(r.action.target)
+                        .is_some_and(|node| node.mount_identity() == r.mount)
+            })
+            .find_map(|r| self.attachment_targets.get(&r.action.target).cloned())
+    }
+
     fn sync_turns(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot, dest_key: &str) {
         let turns = collect_turn_models(
             snapshot,
@@ -970,7 +1143,15 @@ impl TranscriptSurface {
         let mut desired_sigs = BTreeMap::new();
         let mut turn_ids = Vec::with_capacity(turns.len());
 
-        for turn in turns {
+        for mut turn in turns {
+            if let Some((key, preview)) = &self.preview
+                && let Some(a) = turn
+                    .attachments
+                    .iter_mut()
+                    .find(|a| a.key.as_ref() == Some(key))
+            {
+                a.preview = Some(preview.clone());
+            }
             let slot = self.slot_for_turn(&turn.turn_key);
             let expanded = self.default_expand_thinking
                 ^ self.expanded_activity_turns.contains(&turn.turn_key);
@@ -1545,6 +1726,7 @@ fn collect_turn_models(
                     current = Some(TurnRenderModel {
                         turn_key: key,
                         user_text: text.into_owned(),
+                        attachments: history_attachments(item, locale),
                         reasoning_parts: Vec::new(),
                         tools: Vec::new(),
                         assistant_markdown: String::new(),
@@ -1558,6 +1740,7 @@ fn collect_turn_models(
                         TurnRenderModel {
                             turn_key: format!("fallback-turn-{idx}"),
                             user_text: String::new(),
+                            attachments: Vec::new(),
                             reasoning_parts: Vec::new(),
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
@@ -1573,6 +1756,7 @@ fn collect_turn_models(
                         TurnRenderModel {
                             turn_key: format!("fallback-turn-{idx}"),
                             user_text: String::new(),
+                            attachments: Vec::new(),
                             reasoning_parts: Vec::new(),
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
@@ -1602,6 +1786,7 @@ fn collect_turn_models(
             fallback_turns.push(TurnRenderModel {
                 turn_key: "__search-empty__".to_owned(),
                 user_text: String::new(),
+                attachments: Vec::new(),
                 reasoning_parts: Vec::new(),
                 tools: Vec::new(),
                 assistant_markdown: String::new(),
@@ -1620,6 +1805,7 @@ fn collect_turn_models(
         models.push(TurnRenderModel {
             turn_key: format!("__notice_{idx}__"),
             user_text: String::new(),
+            attachments: Vec::new(),
             reasoning_parts: Vec::new(),
             tools: Vec::new(),
             assistant_markdown: String::new(),
@@ -1636,6 +1822,11 @@ fn collect_turn_models(
             section.id.to_owned()
         };
 
+        let attachments: Vec<_> = section
+            .inputs
+            .iter()
+            .flat_map(|i| history_attachments(i.item, locale))
+            .collect();
         let user_text = section
             .inputs
             .iter()
@@ -1712,6 +1903,7 @@ fn collect_turn_models(
 
         if !query.is_empty() {
             let hit = matches_query(&user_text)
+                || attachments.iter().any(|a| matches_query(&a.label))
                 || reasoning_parts.iter().any(|r| matches_query(r))
                 || tools.iter().any(|t| {
                     matches_query(&t.header)
@@ -1727,6 +1919,7 @@ fn collect_turn_models(
         }
 
         if user_text.is_empty()
+            && attachments.is_empty()
             && reasoning_parts.is_empty()
             && tools.is_empty()
             && assistant_markdown.is_empty()
@@ -1739,6 +1932,7 @@ fn collect_turn_models(
         models.push(TurnRenderModel {
             turn_key,
             user_text,
+            attachments,
             reasoning_parts,
             tools,
             assistant_markdown,
@@ -1759,6 +1953,7 @@ fn collect_turn_models(
         models.push(TurnRenderModel {
             turn_key: "__search-empty__".to_owned(),
             user_text: String::new(),
+            attachments: Vec::new(),
             reasoning_parts: Vec::new(),
             tools: Vec::new(),
             assistant_markdown: String::new(),
