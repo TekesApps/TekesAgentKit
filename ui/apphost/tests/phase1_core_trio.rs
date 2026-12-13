@@ -591,7 +591,7 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
     let approval_read_only = LocalToolbarAction {
         id: RUN_TOOLBAR_APPROVAL_CMD,
         source: ContentActionSource::Pointer,
-        payload: menu_selection_payload("Read Only", &mut text),
+        payload: menu_selection_payload("read-only", &mut text),
     };
     assert!(AgentRunContainer::handle_toolbar_action(
         &workbench,
@@ -616,8 +616,19 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
     let approval_full_access = LocalToolbarAction {
         id: RUN_TOOLBAR_APPROVAL_CMD,
         source: ContentActionSource::Pointer,
-        payload: menu_selection_payload("Full Access", &mut text),
+        payload: menu_selection_payload("danger-full-access", &mut text),
     };
+    let revision = workbench.revision();
+    let settings = binding.draft_snapshot().settings;
+    assert!(AgentRunContainer::handle_toolbar_action(
+        &workbench,
+        &approval_full_access
+    ));
+    assert_eq!(workbench.revision(), revision);
+    assert_eq!(binding.draft_snapshot().settings, settings);
+    assert_eq!(binding.selected_preset(), "Read Only");
+
+    workbench.set_full_access_confirmation(|| true);
     assert!(AgentRunContainer::handle_toolbar_action(
         &workbench,
         &approval_full_access
@@ -765,6 +776,163 @@ fn navbar_repeated_session_switches_emit_strictly_unique_navigation_ids() {
 }
 
 #[test]
+fn transcript_thinking_status_and_reasoning_scroll_follow_the_live_turn() {
+    use tekes_agent_components_ui::AgentLocale;
+    use tekes_agent_presentation::{RunPhase, RunSnapshot, TranscriptItemKind};
+
+    let (_rt, _endpoint, binding, _workbench) = setup_workbench();
+    let mut snap = (*binding.run_snapshot()).clone();
+    let run = snap.run.as_mut().unwrap();
+    run.phase = RunPhase::Running;
+    run.can_cancel = true;
+    let turn = snap.transcript.turns.last_mut().unwrap();
+    turn.status = "running".into();
+    turn.ended_at = None;
+    let key = turn.id.clone();
+    let tool = snap
+        .transcript
+        .tools
+        .iter()
+        .find(|t| t.turn_id == key)
+        .unwrap()
+        .clone();
+    snap.transcript.tools.clear();
+    let output = snap
+        .transcript
+        .items
+        .iter()
+        .position(|item| item.turn_id == key && item.kind == TranscriptItemKind::Assistant)
+        .unwrap();
+    let item = &mut snap.transcript.items[output];
+    item.text.clear();
+    item.is_final = false;
+    item.is_provisional = true;
+    item.content_blocks = None;
+    item.reasoning = "private reasoning".into();
+
+    let mut text = TestTextBackend::new();
+    let area = Rect::new(0., 0., 720., 540.);
+    let mut render =
+        |surface: &mut TranscriptSurface, host: &mut ContentHost, snapshot: &RunSnapshot| {
+            surface.sync(host, snapshot, &[], ResponsiveWidthMode::Expanded);
+            host.render(
+                &mut Scene::new(),
+                &mut text,
+                area,
+                area,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+        };
+
+    for (locale, status) in [
+        (AgentLocale::En, "Thinking…"),
+        (AgentLocale::ZhHans, "思考中…"),
+    ] {
+        let mut surface = TranscriptSurface::localized(locale);
+        let mut host = ContentHost::new(TranscriptSurface::build_content()).unwrap();
+        surface.set_show_reasoning(false);
+        let mut check = |snapshot: &RunSnapshot, expected: bool| {
+            render(&mut surface, &mut host, snapshot);
+            let nodes = host.semantics();
+            assert_eq!(
+                nodes
+                    .iter()
+                    .any(|node| node.semantics.name == status && node.visible.is_some()),
+                expected
+            );
+            assert!(!nodes.iter().any(|node| {
+                node.semantics.name.contains("private reasoning")
+                    || node
+                        .semantics
+                        .value
+                        .as_deref()
+                        .is_some_and(|v| v.contains("private reasoning"))
+            }));
+        };
+        let mut next = snap.clone();
+        next.transcript.items.remove(output);
+        check(&next, true);
+        check(&snap, true);
+        next = snap.clone();
+        next.transcript.items[output].text = "Narration".into();
+        check(&next, false);
+        next = snap.clone();
+        next.transcript.tools.push(tool.clone());
+        check(&next, false);
+        next = snap.clone();
+        next.transcript.items[output].content_blocks =
+            Some(vec![tekes_agent_presentation::TranscriptContentBlock {
+                index: 0,
+                content: tekes_agent_presentation::TranscriptBlockContent::ToolCall {
+                    tool_id: tool.id.clone(),
+                },
+            }]);
+        check(&next, false);
+        next = snap.clone();
+        next.run.as_mut().unwrap().error = Some("Disconnected".into());
+        check(&next, false);
+        for status in ["aborted", "completed"] {
+            next = snap.clone();
+            next.transcript.turns.last_mut().unwrap().status = status.into();
+            check(&next, false);
+        }
+    }
+
+    let mut surface = TranscriptSurface::new();
+    let mut host = ContentHost::new(TranscriptSurface::build_content()).unwrap();
+    surface.set_default_expand_thinking(true);
+    render(&mut surface, &mut host, &snap);
+    let reasoning = host
+        .semantics()
+        .into_iter()
+        .find(|n| n.semantics.value.as_deref() == Some("private reasoning"))
+        .unwrap();
+    assert!(reasoning.frame.size.height < 60.);
+    let id = reasoning.id;
+    snap.transcript.items[output].reasoning = "private reasoning\n".repeat(80);
+    snap.transcript.items[output].text = "Answer".into();
+    snap.transcript.tools.push(tool);
+    render(&mut surface, &mut host, &snap);
+    let field = host.get(id).unwrap();
+    assert!(field.frame().size.height < area.size.height / 2.);
+    assert!(
+        field
+            .component::<TextFieldContent>()
+            .unwrap()
+            .is_read_only()
+    );
+    let before = TranscriptSurface::scroll_offset(&host);
+    let wheel = ContentEvent::Scroll {
+        position: field.frame().center(),
+        delta: Point::new(0., 48.),
+        precise: true,
+        begin: true,
+        end: true,
+        momentum: false,
+        time: 1.,
+    };
+    assert!(host.event(&wheel).consumed);
+    assert!(
+        host.get(id)
+            .unwrap()
+            .component::<TextFieldContent>()
+            .unwrap()
+            .surface()
+            .scroll()
+            .offset
+            .y
+            > 0.
+    );
+    assert_eq!(TranscriptSurface::scroll_offset(&host), before);
+    assert!(!surface.tool_action_ids_for_turn_key(&key).is_empty());
+    surface.set_show_reasoning(false);
+    render(&mut surface, &mut host, &snap);
+    assert!(host.get(id).is_none());
+    assert!(surface.is_turn_activity_expanded(&key));
+}
+
+#[test]
 fn transcript_structural_reading_anchor_and_activity_toggle_work() {
     let (_rt, _endpoint, binding, _workbench) = setup_workbench();
     let mut surface = TranscriptSurface::new();
@@ -871,9 +1039,14 @@ fn transcript_structural_reading_anchor_and_activity_toggle_work() {
     );
 
     let has_reasoning = |host: &ContentHost| {
-        host.semantics()
-            .iter()
-            .any(|node| node.semantics.name.contains("正在核对 WindowWake"))
+        host.semantics().iter().any(|node| {
+            node.semantics.name.contains("正在核对 WindowWake")
+                || node
+                    .semantics
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.contains("正在核对 WindowWake"))
+        })
     };
     assert!(has_reasoning(&host));
     surface.set_show_reasoning(false);

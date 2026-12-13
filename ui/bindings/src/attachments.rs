@@ -124,6 +124,12 @@ struct PreparedInput {
 
 impl PreparedInput {
     fn check_policy(&self, policy: &AttachmentPolicy) -> Result<()> {
+        require(
+            policy
+                .max_attachment_bytes
+                .is_none_or(|n| self.bytes.len() as u64 <= n),
+            "Attachment exceeds endpoint limit",
+        )?;
         if let Some((w, h)) = self.dimensions {
             require(
                 policy
@@ -134,11 +140,8 @@ impl PreparedInput {
             )?;
             require(
                 policy
-                    .max_attachment_bytes
-                    .is_none_or(|n| self.bytes.len() as u64 <= n)
-                    && policy
-                        .max_image_dimension
-                        .is_none_or(|n| u64::from(w.max(h)) <= n)
+                    .max_image_dimension
+                    .is_none_or(|n| u64::from(w.max(h)) <= n)
                     && policy
                         .max_image_pixels
                         .is_none_or(|n| u64::from(w) * u64::from(h) <= n),
@@ -299,6 +302,71 @@ pub(crate) struct Batch {
     inputs: Vec<(String, Arc<PreparedInput>)>,
 }
 
+impl Batch {
+    fn check_policy(&self, policy: &AttachmentPolicy) -> Result<()> {
+        let bytes = self
+            .inputs
+            .iter()
+            .map(|(_, input)| input.bytes.len() as u64)
+            .sum::<u64>();
+        require(
+            policy
+                .max_attachments_per_message
+                .is_none_or(|n| self.inputs.len() as u64 <= n)
+                && policy
+                    .max_message_attachment_bytes
+                    .is_none_or(|n| bytes <= n),
+            "Too many attachments or total bytes exceed endpoint limit",
+        )?;
+        for (_, input) in &self.inputs {
+            input.check_policy(policy)?;
+        }
+        Ok(())
+    }
+
+    /// Copy ready local inputs only. Receipts and upload errors belong to the original endpoint.
+    pub(crate) fn copy_to(
+        &self,
+        staging: &Staging,
+        destination: &ComposerDestination,
+        policy: &AttachmentPolicy,
+        uploads: bool,
+    ) -> Result<()> {
+        self.check_policy(policy)?;
+        require(
+            uploads
+                || self
+                    .inputs
+                    .iter()
+                    .all(|(_, input)| input.dimensions.is_some()),
+            "Target does not support file uploads",
+        )?;
+        let mut items = staging.0.lock().expect("staging");
+        require(
+            self.inputs.iter().all(|(id, _)| !items.contains_key(id)),
+            "Attachment already belongs to target",
+        )?;
+        for (id, input) in &self.inputs {
+            items.insert(
+                id.clone(),
+                Item {
+                    owner: destination.clone(),
+                    state: InputState::Ready(Arc::clone(input)),
+                    receipt: None,
+                    upload_error: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_from(&self, staging: &Staging) {
+        for (id, _) in &self.inputs {
+            staging.remove(id);
+        }
+    }
+}
+
 pub(crate) async fn dispatch(
     controller: &tekes_agent_presentation::RunController,
     ticket: tekes_agent_presentation::PreparedSubmission,
@@ -364,23 +432,7 @@ impl StagedAttachmentResolver for Batch {
                 )
                 .await?,
         )?;
-        let bytes = self
-            .inputs
-            .iter()
-            .map(|(_, input)| input.bytes.len() as u64)
-            .sum::<u64>();
-        require(
-            policy
-                .max_attachments_per_message
-                .is_none_or(|n| ids.len() as u64 <= n)
-                && policy
-                    .max_message_attachment_bytes
-                    .is_none_or(|n| bytes <= n),
-            "Too many attachments or total bytes exceed endpoint limit",
-        )?;
-        for (_, input) in &self.inputs {
-            input.check_policy(&policy)?;
-        }
+        self.check_policy(&policy)?;
         let mut content = Vec::new();
         for (id, input) in &self.inputs {
             if input.dimensions.is_some() {

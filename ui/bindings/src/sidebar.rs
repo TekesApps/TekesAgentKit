@@ -823,6 +823,15 @@ impl SidebarWorkbenchBinding {
         self.wake.wake();
     }
 
+    pub fn retain_registered_workspaces(&self, endpoint: &str) {
+        {
+            let mut guard = self.state.lock().expect("sidebar state lock");
+            guard.registered_workspaces.retain(|id, _| id == endpoint);
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        self.wake.wake();
+    }
+
     pub fn registered_workspaces(&self, endpoint_id: &str) -> Vec<SidebarWorkspaceEntry> {
         self.state
             .lock()

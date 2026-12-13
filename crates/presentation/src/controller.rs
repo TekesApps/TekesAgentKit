@@ -394,6 +394,19 @@ impl RunController {
         self.shared.refresh();
         result.map(|_| ())
     }
+    /// Inspect the next draft without selecting it or following a materialized thread alias.
+    pub fn available_new_thread_draft(
+        &self,
+        destination: &ComposerDestination,
+    ) -> Result<ComposerDraft> {
+        self.shared.validate_destination(destination)?;
+        self.shared
+            .core
+            .lock()
+            .expect("presentation lock")
+            .available_new_thread_draft(destination)
+    }
+
     pub fn has_draft_attachments(&self, destination: &ComposerDestination) -> bool {
         self.shared
             .core

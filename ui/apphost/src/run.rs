@@ -85,14 +85,10 @@ impl AgentRunAdapter {
     }
 }
 
-fn approval_icon_and_tone(preset_name: &str) -> (&'static str, LocalToolbarTone) {
-    match preset_name {
-        "Read Only" | "read-only" | "Deny Tools" | "deny-tools" => {
-            ("tekes-access-read", LocalToolbarTone::Secondary)
-        }
-        "Full Access" | "danger-full-access" | "Allow Tools" | "allow-tools" => {
-            ("tekes-access-full", LocalToolbarTone::Warning)
-        }
+fn approval_icon_and_tone(value: &str) -> (&'static str, LocalToolbarTone) {
+    match value {
+        "read-only" | "deny-tools" => ("tekes-access-read", LocalToolbarTone::Secondary),
+        "danger-full-access" | "allow-tools" => ("tekes-access-full", LocalToolbarTone::Warning),
         _ => ("tekes-access-workspace", LocalToolbarTone::Secondary),
     }
 }
@@ -181,6 +177,31 @@ fn build_draft_session_preset_bar(
     }
 }
 
+fn draft_destination(
+    snapshot: &tekes_agent_presentation::RunSnapshot,
+) -> Option<&ComposerDestination> {
+    let dest = &snapshot.selection.as_ref()?.destination;
+    (matches!(dest, ComposerDestination::NewThread { .. })
+        && !snapshot.submissions.iter().any(|s| s.blocks_submission()))
+    .then_some(dest)
+}
+
+fn composer_snapshot(
+    run: &RunWorkbenchBinding,
+    workbench: &SharedAgentWorkbench,
+) -> std::sync::Arc<tekes_agent_presentation::RunSnapshot> {
+    let mut snapshot = run.run_snapshot();
+    // An explicitly routed draft can connect on demand, independently of the
+    // current endpoint. Never bypass reconciliation for a previous submission.
+    if !snapshot.can_submit
+        && draft_destination(&snapshot).is_some()
+        && workbench.routed_draft_harness(&snapshot).is_some()
+    {
+        std::sync::Arc::make_mut(&mut snapshot).can_submit = true;
+    }
+    snapshot
+}
+
 impl AgentContainerAdapter for AgentRunAdapter {
     fn sync_from_workbench(
         &mut self,
@@ -192,7 +213,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
         let Some(run) = workbench.run_binding() else {
             return;
         };
-        let snapshot = run.run_snapshot();
+        let snapshot = composer_snapshot(&run, workbench);
         if !self.composer_only {
             self.preview = run.attachment_preview(&snapshot).filter(|_| {
                 snapshot
@@ -298,9 +319,9 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     active_path,
                     options,
                     supports_host_folder_picker: run.supports_host_directory_picker(),
-                    session_preset: workbench
-                        .shows_session_preset_control()
-                        .then(|| build_draft_session_preset_bar(run.as_ref(), workbench.locale())),
+                    session_preset: (workbench.shows_session_preset_control()
+                        && workbench.routed_draft_harness(&snapshot).is_none())
+                    .then(|| build_draft_session_preset_bar(run.as_ref(), workbench.locale())),
                 })
             } else {
                 None
@@ -371,7 +392,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
         let Some(run) = workbench.run_binding() else {
             return;
         };
-        let snapshot = run.run_snapshot();
+        let snapshot = composer_snapshot(&run, workbench);
 
         if !self.composer_only {
             if let Some(key) = self
@@ -471,11 +492,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         run.set_draft_text(&destination, text);
                     }
                     ComposerIntent::Send { destination } => {
-                        if !run.controller().has_draft_attachments(&destination)
-                            || workbench.attachment_destination_is_current(&destination)
-                        {
-                            run.submit_destination(&destination);
-                        }
+                        workbench.request_composer_send(&run, &destination);
                     }
                     ComposerIntent::Cancel {
                         scope,
@@ -520,6 +537,9 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     ComposerIntent::OpenHostFolderForDraft => {
                         let _ = workbench.open_host_folder_for_draft();
                     }
+                    ComposerIntent::SelectDraftSessionPreset { .. }
+                    | ComposerIntent::RefreshSessionPresets
+                        if workbench.routed_draft_harness(&snapshot).is_some() => {}
                     ComposerIntent::SelectDraftSessionPreset { preset_id } => {
                         run.set_draft_session_preset(preset_id.as_deref());
                         workbench.bump_revision();
@@ -693,10 +713,52 @@ impl AgentRunContainer {
             return Vec::new();
         }
         let snapshot = run.run_snapshot();
-        let harness_locked = snapshot.run.is_some() || !snapshot.transcript.items.is_empty();
+        let destination = draft_destination(&snapshot);
+        let harness_locked = destination.is_none();
 
         let locale = workbench.locale();
-        let available_presets = run.available_presets();
+        let setup_group = |group_items| {
+            vec![LocalToolbarItem::Group(
+                LocalToolbarGroup::new(RUN_TOOLBAR_SETUP_GROUP_ID, group_items)
+                    .divided(true)
+                    .label(locale.text("Conversation setup", "对话设置"))
+                    .tooltip(locale.text("Conversation setup", "对话设置"))
+                    .overflow(LocalToolbarGroupOverflow::Together),
+            )]
+        };
+        let routed = workbench.routed_draft_harness(&snapshot);
+        let title = routed
+            .as_ref()
+            .map(|name| {
+                format!(
+                    "{name} · {}",
+                    locale.text("Use connection defaults", "使用连接默认设置")
+                )
+            })
+            .unwrap_or_default();
+        let harness_name = routed.clone().unwrap_or_else(|| run.selected_harness());
+        let harness_menu = LocalToolbarItem::Menu(
+            LocalToolbarMenu::new(
+                RUN_TOOLBAR_HARNESS_CMD,
+                title,
+                catalog_menu_entries(&AVAILABLE_HARNESSES, &harness_name, harness_locked),
+            )
+            .icon("tekes-app-server")
+            .tooltip(if harness_locked {
+                format!(
+                    "{}{harness_name}{}",
+                    locale.text("Harness: ", "运行环境："),
+                    locale.text(" (locked for this thread)", "（当前对话已锁定）")
+                )
+            } else {
+                format!("{}{harness_name}", locale.text("Harness: ", "运行环境："))
+            })
+            .dropdown_indicator(false)
+            .tone(LocalToolbarTone::Secondary),
+        );
+        if routed.is_some() {
+            return setup_group(vec![harness_menu]);
+        }
         let has_model = run.has_model_selection();
         let (model_name, effort_name, available_models, available_efforts) = if has_model {
             (
@@ -713,46 +775,34 @@ impl AgentRunContainer {
                 Vec::new(),
             )
         };
-        let preset_refs: Vec<&str> = available_presets.iter().map(String::as_str).collect();
         let model_refs: Vec<&str> = available_models.iter().map(String::as_str).collect();
         let effort_refs: Vec<&str> = available_efforts.iter().map(String::as_str).collect();
 
-        let harness_name = run.selected_harness();
         let preset_name = run.selected_preset();
-        let (approval_icon, approval_tone) = approval_icon_and_tone(&preset_name);
+        let selected_approval = run.selected_approval_value();
+        let (approval_icon, approval_tone) =
+            approval_icon_and_tone(selected_approval.as_deref().unwrap_or_default());
+        let approval_entries = run
+            .approval_options()
+            .into_iter()
+            .map(|option| MenuEntry::Item {
+                checked: Some(selected_approval.as_ref() == Some(&option.value)),
+                value: option.value,
+                label: option.label,
+                disabled: false,
+            })
+            .collect();
         let mut group_items = vec![
+            harness_menu,
             LocalToolbarItem::Menu(
-                LocalToolbarMenu::new(
-                    RUN_TOOLBAR_HARNESS_CMD,
-                    "",
-                    catalog_menu_entries(&AVAILABLE_HARNESSES, &harness_name, harness_locked),
-                )
-                .icon("tekes-app-server")
-                .tooltip(if harness_locked {
-                    format!(
-                        "{}{harness_name}{}",
-                        locale.text("Harness: ", "运行环境："),
-                        locale.text(" (locked for this thread)", "（当前对话已锁定）")
-                    )
-                } else {
-                    format!("{}{harness_name}", locale.text("Harness: ", "运行环境："))
-                })
-                .dropdown_indicator(false)
-                .tone(LocalToolbarTone::Secondary),
-            ),
-            LocalToolbarItem::Menu(
-                LocalToolbarMenu::new(
-                    RUN_TOOLBAR_APPROVAL_CMD,
-                    "",
-                    catalog_menu_entries(&preset_refs, &preset_name, false),
-                )
-                .icon(approval_icon)
-                .tooltip(format!(
-                    "{}{preset_name}",
-                    locale.text("Approval: ", "审批：")
-                ))
-                .dropdown_indicator(false)
-                .tone(approval_tone),
+                LocalToolbarMenu::new(RUN_TOOLBAR_APPROVAL_CMD, "", approval_entries)
+                    .icon(approval_icon)
+                    .tooltip(format!(
+                        "{}{preset_name}",
+                        locale.text("Approval: ", "审批：")
+                    ))
+                    .dropdown_indicator(false)
+                    .tone(approval_tone),
             ),
             LocalToolbarItem::Menu(
                 LocalToolbarMenu::new(
@@ -857,13 +907,7 @@ impl AgentRunContainer {
                 group_items.push(LocalToolbarItem::Menu(menu));
             }
         }
-        vec![LocalToolbarItem::Group(
-            LocalToolbarGroup::new(RUN_TOOLBAR_SETUP_GROUP_ID, group_items)
-                .divided(true)
-                .label(locale.text("Conversation setup", "对话设置"))
-                .tooltip(locale.text("Conversation setup", "对话设置"))
-                .overflow(LocalToolbarGroupOverflow::Together),
-        )]
+        setup_group(group_items)
     }
 
     pub fn handle_toolbar_action(
@@ -876,22 +920,25 @@ impl AgentRunContainer {
         match action.id {
             RUN_TOOLBAR_HARNESS_CMD => {
                 let snapshot = run.run_snapshot();
-                let harness_locked =
-                    snapshot.run.is_some() || !snapshot.transcript.items.is_empty();
-                if !harness_locked
+                if let Some(destination) = draft_destination(&snapshot)
                     && let Some(idx) = AVAILABLE_HARNESSES.iter().position(|&item| item == value)
                 {
-                    run.set_harness(idx);
+                    if !workbench.choose_draft_harness(destination, value) {
+                        run.set_harness(idx);
+                    }
                     workbench.bump_revision();
                 }
                 true
             }
+            RUN_TOOLBAR_MODEL_CMD | RUN_TOOLBAR_EFFORT_CMD | RUN_TOOLBAR_SESSION_PRESET_CMD
+                if workbench
+                    .routed_draft_harness(&run.run_snapshot())
+                    .is_some() =>
+            {
+                true
+            }
             RUN_TOOLBAR_APPROVAL_CMD => {
-                let presets = run.available_presets();
-                if let Some(idx) = presets.iter().position(|item| item == value) {
-                    run.set_preset(idx);
-                    workbench.bump_revision();
-                }
+                workbench.request_approval_mode(value);
                 true
             }
             RUN_TOOLBAR_MODEL_CMD => {
@@ -984,6 +1031,65 @@ mod tests {
     use tekes_agent_session::SessionRuntime;
     use tekes_agent_ui_bindings::FixtureSessionEndpoint;
     use tekes_ui_controls::composition::{ContentAction, ContentActionKind, ContentActionSource};
+
+    #[tokio::test]
+    async fn routed_button_and_return_reach_the_host_while_the_source_is_connecting() {
+        use tekes_agent_components_ui::COMPOSER_SEND_BTN_ID;
+        let wb = SharedAgentWorkbench::new();
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "fixture",
+            Arc::new(FixtureSessionEndpoint::with_timing(
+                Duration::from_secs(60),
+                Duration::ZERO,
+            )),
+        ));
+        let controller = Arc::new(RunController::new(runtime.clone()).unwrap());
+        let run = RunWorkbenchBinding::new(
+            "fixture",
+            runtime,
+            controller,
+            tokio::runtime::Handle::current(),
+            wb.wake_hub(),
+        );
+        wb.attach_run_binding(run.clone());
+        wb.begin_new_thread_in_project("fixture", "/project-a", false);
+        let dest = run.current_destination().unwrap();
+        run.set_draft_text(&dest, "send to Pi".into());
+        assert!(!run.run_snapshot().can_submit);
+        let sends = Rc::new(Cell::new(0));
+        let calls = sends.clone();
+        wb.set_draft_harness_hooks(
+            |_, _| Some("Pi".into()),
+            |_, _, _| {},
+            move |wb, request| {
+                assert_eq!(request.selection.destination, dest);
+                assert_eq!(request.draft.text, "send to Pi");
+                assert!(wb.submit_draft_to(&request, "missing", None).is_err());
+                calls.set(calls.get() + 1);
+            },
+        );
+        let mut adapter = AgentRunAdapter::new(wb.locale(), false, false, true);
+        let mut host = ContentHost::with_actions(adapter.composer.content()).unwrap();
+        adapter.sync_from_workbench(&mut host, &wb, ResponsiveWidthMode::Expanded);
+        for (target, kind) in [
+            (COMPOSER_SEND_BTN_ID, ContentActionKind::Activate),
+            (COMPOSER_EDITOR_ID, ContentActionKind::Submit),
+        ] {
+            let record = ContentActionRecord {
+                action: ContentAction {
+                    target,
+                    kind,
+                    source: ContentActionSource::Programmatic,
+                },
+                mount: host.get(target).unwrap().mount_identity(),
+                payload: None,
+            };
+            adapter.handle_actions(&mut host, &wb, vec![record]);
+        }
+        assert_eq!(sends.get(), 2);
+        assert_eq!(run.draft_snapshot().text, "send to Pi");
+        assert!(run.run_snapshot().submissions.is_empty());
+    }
 
     #[tokio::test]
     async fn native_picker_reentry_and_reused_chip_ids_cannot_attach_or_remove_in_another_draft() {

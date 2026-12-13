@@ -281,6 +281,15 @@ pub struct SubmissionState {
     pub message: Option<String>,
     pub reconciled: bool,
 }
+impl SubmissionState {
+    pub fn blocks_submission(&self) -> bool {
+        !self.reconciled
+            && matches!(
+                self.phase,
+                SubmissionPhase::Prepared | SubmissionPhase::Dispatched | SubmissionPhase::Unknown
+            )
+    }
+}
 #[derive(Clone, Debug)]
 pub struct PreparedAttachmentFacts {
     artifact_id: String,
@@ -430,6 +439,26 @@ impl PresentationStore {
         self.drafts
             .get(&self.resolve(destination))
             .is_some_and(|d| d.artifacts.iter().any(ComposerArtifact::is_attachment))
+    }
+
+    // Selecting NewThread drops any alias to its previous materialized session.
+    // Inspect this exact destination without disturbing the current selection.
+    pub(crate) fn available_new_thread_draft(
+        &self,
+        destination: &ComposerDestination,
+    ) -> Result<ComposerDraft> {
+        require(
+            matches!(destination, ComposerDestination::NewThread { .. }),
+            "Expected a new thread",
+        )?;
+        require(
+            !self
+                .submissions
+                .values()
+                .any(|r| self.owner(r) == *destination && r.state.blocks_submission()),
+            "Target requires reconciliation",
+        )?;
+        Ok(self.drafts.get(destination).cloned().unwrap_or_default())
     }
 
     pub fn draft(&self, destination: &ComposerDestination) -> ComposerDraft {
@@ -629,15 +658,10 @@ impl PresentationStore {
         };
         require(allowed, "Run is not ready for input")?;
         require(
-            !self.submissions.values().any(|r| {
-                self.owner(r) == destination
-                    && (matches!(
-                        r.state.phase,
-                        SubmissionPhase::Prepared
-                            | SubmissionPhase::Dispatched
-                            | SubmissionPhase::Unknown
-                    ) && !r.state.reconciled)
-            }),
+            !self
+                .submissions
+                .values()
+                .any(|r| self.owner(r) == destination && r.state.blocks_submission()),
             "submission requires reconciliation",
         )?;
         let draft = self.draft(&destination);
@@ -1030,15 +1054,7 @@ impl PresentationStore {
             self.was_connected = true;
         }
         transcript.is_stale |= connection.history_is_stale;
-        let blocked = submissions.iter().any(|s| {
-            !s.reconciled
-                && matches!(
-                    s.phase,
-                    SubmissionPhase::Prepared
-                        | SubmissionPhase::Dispatched
-                        | SubmissionPhase::Unknown
-                )
-        });
+        let blocked = submissions.iter().any(SubmissionState::blocks_submission);
         if let Some(session) = scope.and_then(|s| authority.sessions.get(&s.session_id)) {
             present_turn_actions(
                 &TurnActionContext {
