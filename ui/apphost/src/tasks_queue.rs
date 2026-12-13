@@ -128,6 +128,7 @@ impl TasksQueueContainer {
         height: f32,
         workbench: SharedAgentWorkbench,
     ) -> Result<LocalContainer> {
+        let title = workbench.locale().text("Tasks & Queue", "任务与队列");
         let container = ManagedAgentContainer::build_local(
             id,
             TASKS_SHELL_ID,
@@ -137,7 +138,7 @@ impl TasksQueueContainer {
             false,
         )?;
         Ok(container
-            .title("Tasks & Queue")
+            .title(title)
             .switcher_icon("tekes-task")
             .list_height(height))
     }
@@ -146,6 +147,7 @@ impl TasksQueueContainer {
         id: impl Into<String>,
         workbench: SharedAgentWorkbench,
     ) -> Result<LocalContainer> {
+        let title = workbench.locale().text("Tasks & Queue", "任务与队列");
         let container = ManagedAgentContainer::build_local(
             id,
             TASKS_SHELL_ID,
@@ -155,7 +157,7 @@ impl TasksQueueContainer {
             false,
         )?;
         Ok(container
-            .title("Tasks & Queue")
+            .title(title)
             .switcher_icon("tekes-task")
             .presentation(ContainerPresentation::Tab))
     }

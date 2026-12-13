@@ -47,11 +47,11 @@ use tekes_ui_text::{
 };
 use tekes_ui_tokens::{Palette, Theme, proposal};
 
-struct TestTextBackend(CoreTextShaper);
+struct TestTextBackend(CoreTextShaper, Option<BTreeSet<String>>);
 
 impl TestTextBackend {
     fn new() -> Self {
-        Self(CoreTextShaper::new(CoreTextFonts::new()))
+        Self(CoreTextShaper::new(CoreTextFonts::new()), None)
     }
 }
 
@@ -74,6 +74,9 @@ impl tekes_ui_controls::TextSurfaceHost for TestTextBackend {
         role: proposal::TextRole,
         width: Option<f32>,
     ) -> std::rc::Rc<tekes_ui_text::Paragraph> {
+        if let Some(labels) = &mut self.1 {
+            labels.insert(text.to_owned());
+        }
         std::rc::Rc::new(self.0.shape(
             text,
             &tekes_ui_text::TextStyle::system(role.style().size),
@@ -1489,4 +1492,82 @@ fn toggling_markdown_keeps_source_focus_and_destination() {
     assert_eq!(field.text(), source);
     assert_eq!(field.input().selection(), 2..5);
     assert_eq!(binding.current_destination(), Some(dest));
+}
+
+#[tokio::test]
+async fn chinese_clean_start_localizes_mounted_actions_and_preserves_project_names() {
+    use tekes_agent_apphost::AgentLocale;
+    use tekes_agent_components_ui::{SIDEBAR_SETTINGS_BTN_ID, TRANSCRIPT_SETTINGS_BTN_ID};
+    let wb = SharedAgentWorkbench::new();
+    wb.set_locale(AgentLocale::ZhHans);
+    wb.set_open_settings_hook(|| {});
+    let runtime = Arc::new(SessionRuntime::spawn(
+        "unconfigured",
+        Arc::new(FixtureSessionEndpoint::with_timing(
+            Duration::ZERO,
+            Duration::ZERO,
+        )),
+    ));
+    let controller = Arc::new(RunController::new(runtime.clone()).unwrap());
+    wb.attach_run_binding(RunWorkbenchBinding::new(
+        "unconfigured",
+        runtime,
+        controller,
+        tokio::runtime::Handle::current(),
+        wb.wake_hub(),
+    ));
+    // A real folder named Today must never be translated as a time bucket.
+    wb.register_open_project("unconfigured", "/local/Today", false);
+    let mut sidebar = SessionSidebarContainer::build("sidebar", wb.clone()).unwrap();
+    let mut text = TestTextBackend::new();
+    let mut render = |host: &mut ContentHost, width: f32| {
+        let rect = Rect::new(0.0, 0.0, width, 680.0);
+        text.1 = Some(BTreeSet::new());
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            rect,
+            rect,
+            Palette::from(Theme::LIGHT),
+        )
+        .unwrap();
+        text.1.take().unwrap()
+    };
+    sidebar.with_host(&mut |host| {
+        let labels = render(host, 300.0);
+        assert!(labels.contains("在「Today」中新建对话"), "{labels:?}");
+        assert!(
+            host.semantics()
+                .iter()
+                .any(|row| row.semantics.name == "设置")
+        );
+        assert!(
+            host.accessibility_action(SIDEBAR_SETTINGS_BTN_ID, None, AccessibilityAction::Press)
+                .activated
+        );
+    });
+    for formatted in [false, true] {
+        wb.set_format_composer_text(formatted);
+        let mut run = AgentRunContainer::build("run", wb.clone()).unwrap();
+        run.with_host(&mut |host| {
+            let labels = render(host, 720.0);
+            assert!(labels.contains("告诉 Tekes 你想做什么…"), "{labels:?}");
+            for expected in ["输入消息", "打开设置", "发送"] {
+                assert!(
+                    host.semantics()
+                        .iter()
+                        .any(|row| row.semantics.name == expected),
+                    "{expected}"
+                );
+            }
+            assert!(
+                host.accessibility_action(
+                    TRANSCRIPT_SETTINGS_BTN_ID,
+                    None,
+                    AccessibilityAction::Press
+                )
+                .activated
+            );
+        });
+    }
 }

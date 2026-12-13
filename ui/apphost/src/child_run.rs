@@ -147,6 +147,7 @@ impl ChildRunContainer {
         skip_first_sync: bool,
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
+        let title = workbench.locale().text("Subagent", "子智能体");
         let container = ManagedAgentContainer::build_local(
             id.clone(),
             CHILD_RUN_SHELL_ID,
@@ -155,7 +156,7 @@ impl ChildRunContainer {
             ChildRunAdapter::new(id, skip_first_sync),
             false,
         )?;
-        Ok(container.title("Subagent").switcher_icon("tekes-job"))
+        Ok(container.title(title).switcher_icon("tekes-job"))
     }
 
     pub fn build(

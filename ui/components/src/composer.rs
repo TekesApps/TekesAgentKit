@@ -605,6 +605,7 @@ struct QueuedStripItem {
 
 #[derive(Debug)]
 pub struct ComposerSurface {
+    locale: crate::AgentLocale,
     selected: Option<ComposerDestination>,
     editors: BTreeMap<String, Content>,
     format_composer_text: bool,
@@ -626,7 +627,12 @@ impl Default for ComposerSurface {
 
 impl ComposerSurface {
     pub fn new() -> Self {
+        Self::localized(crate::AgentLocale::default())
+    }
+
+    pub fn localized(locale: crate::AgentLocale) -> Self {
         Self {
+            locale,
             selected: None,
             editors: BTreeMap::new(),
             format_composer_text: false,
@@ -663,12 +669,21 @@ impl ComposerSurface {
         self.restore_editor_focus
     }
 
-    fn make_editor(formatted: bool, key: &str, source: &str, selection: (usize, usize)) -> Content {
+    fn make_editor(
+        &self,
+        formatted: bool,
+        key: &str,
+        source: &str,
+        selection: (usize, usize),
+    ) -> Content {
         let viewport = TextViewport::Grow {
             min: 28.0,
             max: 140.0,
         };
-        let placeholder = "Describe what you want Tekes to do...";
+        let placeholder = self.locale.text(
+            "Describe what you want Tekes to do...",
+            "告诉 Tekes 你想做什么…",
+        );
         if formatted {
             let mut field = MarkdownEditorContent::new(key, 1, source)
                 .expect("composer storage keys are nonempty")
@@ -702,6 +717,10 @@ impl ComposerSurface {
     }
 
     pub fn build_content() -> Content {
+        Self::new().content()
+    }
+
+    pub fn content(&self) -> Content {
         let queued_slot = Content::new(
             COMPOSER_QUEUED_SLOT_ID,
             StackContent::vertical(0.0, Vec::new()),
@@ -712,11 +731,12 @@ impl ComposerSurface {
             StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
         );
 
-        let mut attach_btn = Button::new("+").with_accessible_name("Add file reference");
+        let mut attach_btn = Button::new("+")
+            .with_accessible_name(self.locale.text("Add file reference", "添加文件引用"));
         attach_btn.set_variant(ButtonVariant::Panel);
         attach_btn.set_transparent_chrome(true);
 
-        let mut send_btn = Button::new("↑").with_accessible_name("Send");
+        let mut send_btn = Button::new("↑").with_accessible_name(self.locale.text("Send", "发送"));
         send_btn.set_variant(ButtonVariant::Primary);
 
         let input_row = Content::new(
@@ -726,7 +746,7 @@ impl ComposerSurface {
                 COMPOSER_EDITOR_ID,
                 vec![
                     Content::new(COMPOSER_ATTACH_BTN_ID, attach_btn),
-                    Self::make_editor(false, "none", "", (0, 0)),
+                    self.make_editor(false, "none", "", (0, 0)),
                     Content::new(COMPOSER_SEND_BTN_ID, send_btn),
                 ],
             ),
@@ -789,7 +809,7 @@ impl ComposerSurface {
                     .get("text")
                     .and_then(|v| v.as_str())
                     .or_else(|| raw.get("label").and_then(|v| v.as_str()))
-                    .unwrap_or("Queued message")
+                    .unwrap_or(self.locale.text("Queued message", "排队中的消息"))
                     .to_owned();
                 let id = raw
                     .get("id")
@@ -826,7 +846,8 @@ impl ComposerSurface {
             let mut steer_btn = Button::new("Steer");
             steer_btn.set_variant(ButtonVariant::Panel);
             steer_btn.set_transparent_chrome(true);
-            let mut remove_btn = Button::new("×").with_accessible_name("Remove queued prompt");
+            let mut remove_btn = Button::new("×")
+                .with_accessible_name(self.locale.text("Remove queued prompt", "移除排队中的消息"));
             remove_btn.set_variant(ButtonVariant::Panel);
             remove_btn.set_transparent_chrome(true);
 
@@ -931,21 +952,29 @@ impl ComposerSurface {
         }
         entries.push(MenuEntry::Item {
             value: "action:open_local".to_owned(),
-            label: "Open Local Folder…".to_owned(),
+            label: self
+                .locale
+                .text("Open Local Folder…", "打开本地文件夹…")
+                .to_owned(),
             checked: None,
             disabled: false,
         });
         if bar.supports_host_folder_picker {
             entries.push(MenuEntry::Item {
                 value: "action:open_host".to_owned(),
-                label: "Browse Host Folder…".to_owned(),
+                label: self
+                    .locale
+                    .text("Browse Host Folder…", "浏览主机文件夹…")
+                    .to_owned(),
                 checked: None,
                 disabled: false,
             });
         }
 
         let trigger = if bar.active_label.trim().is_empty() {
-            "Choose project ▾".to_owned()
+            self.locale
+                .text("Choose project ▾", "选择项目 ▾")
+                .to_owned()
         } else {
             format!("{} ▾", bar.active_label)
         };
@@ -953,21 +982,26 @@ impl ComposerSurface {
         let _ = menu.set_entries(entries);
         menu.set_trigger_variant(ButtonVariant::Panel);
         menu.set_trigger_transparent_chrome(true);
-        menu.set_trigger_help(Some("Choose project".to_owned()));
+        menu.set_trigger_help(Some(
+            self.locale.text("Choose project", "选择项目").to_owned(),
+        ));
 
         let mut row_children = vec![
-            Content::new(COMPOSER_DRAFT_PROJECT_LABEL_ID, secondary_text("Project:")),
+            Content::new(
+                COMPOSER_DRAFT_PROJECT_LABEL_ID,
+                secondary_text(self.locale.text("Project:", "项目：")),
+            ),
             Content::new(COMPOSER_DRAFT_PROJECT_MENU_ID, menu),
         ];
         if let Some(pbar) = &bar.session_preset {
             row_children.push(Content::new(
                 COMPOSER_DRAFT_PRESET_LABEL_ID,
-                secondary_text("Preset:"),
+                secondary_text(self.locale.text("Preset:", "预设：")),
             ));
             if !pbar.options.is_empty() {
                 let mut preset_entries = vec![MenuEntry::Item {
                     value: "preset:auto".to_owned(),
-                    label: "Auto".to_owned(),
+                    label: self.locale.text("Auto", "自动").to_owned(),
                     checked: Some(pbar.selected_id.is_none()),
                     disabled: false,
                 }];
@@ -983,21 +1017,31 @@ impl ComposerSurface {
                     preset_entries.push(MenuEntry::Separator);
                     preset_entries.push(MenuEntry::Item {
                         value: "action:refresh_presets".to_owned(),
-                        label: "Refresh Presets".to_owned(),
+                        label: self.locale.text("Refresh Presets", "刷新预设").to_owned(),
                         checked: None,
                         disabled: false,
                     });
                 }
                 let preset_trigger = if pbar.active_label.trim().is_empty() {
-                    "Preset: Auto ▾".to_owned()
+                    self.locale
+                        .text("Preset: Auto ▾", "预设：自动 ▾")
+                        .to_owned()
                 } else {
-                    format!("Preset: {} ▾", pbar.active_label)
+                    format!(
+                        "{}{} ▾",
+                        self.locale.text("Preset: ", "预设："),
+                        pbar.active_label
+                    )
                 };
                 let mut preset_menu = MenuContent::new(preset_trigger, Vec::<String>::new());
                 let _ = preset_menu.set_entries(preset_entries);
                 preset_menu.set_trigger_variant(ButtonVariant::Panel);
                 preset_menu.set_trigger_transparent_chrome(true);
-                preset_menu.set_trigger_help(Some("Choose session preset".to_owned()));
+                preset_menu.set_trigger_help(Some(
+                    self.locale
+                        .text("Choose session preset", "选择对话预设")
+                        .to_owned(),
+                ));
                 row_children.push(Content::new(COMPOSER_DRAFT_PRESET_MENU_ID, preset_menu));
             }
             if let Some(status) = pbar
@@ -1012,7 +1056,7 @@ impl ComposerSurface {
                 ));
             }
             if pbar.options.is_empty() && pbar.can_refresh {
-                let mut refresh_btn = Button::new("Refresh Presets");
+                let mut refresh_btn = Button::new(self.locale.text("Refresh Presets", "刷新预设"));
                 refresh_btn.set_variant(ButtonVariant::Panel);
                 refresh_btn.set_transparent_chrome(true);
                 row_children.push(Content::new(
@@ -1098,7 +1142,7 @@ impl ComposerSurface {
                                 })
                         })
                         .unwrap_or_default();
-                    Self::make_editor(
+                    self.make_editor(
                         self.format_composer_text,
                         &next_key,
                         &snapshot.draft.text,
@@ -1184,13 +1228,13 @@ impl ComposerSurface {
             if can_cancel {
                 if send.label() != "■" {
                     send.set_contents("■");
-                    send.set_accessible_name(Some("Stop".to_owned()));
+                    send.set_accessible_name(Some(self.locale.text("Stop", "停止").to_owned()));
                 }
                 send.set_disabled(false);
             } else {
                 if send.label() != "↑" {
                     send.set_contents("↑");
-                    send.set_accessible_name(Some("Send".to_owned()));
+                    send.set_accessible_name(Some(self.locale.text("Send", "发送").to_owned()));
                 }
                 send.set_disabled(!snapshot.can_submit || composing_now);
             }

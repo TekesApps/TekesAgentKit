@@ -144,6 +144,7 @@ struct ItemMeta {
 
 #[derive(Debug)]
 pub struct SidebarSurface {
+    locale: crate::AgentLocale,
     next_key: u64,
     id_to_key: BTreeMap<SessionAddress, ListItemKey>,
     key_to_id: BTreeMap<ListItemKey, SessionAddress>,
@@ -174,6 +175,47 @@ pub struct SidebarSurface {
     search_synced_rev: u64,
 }
 
+impl crate::AgentLocale {
+    fn group_label(self, group: &SidebarGroup) -> &str {
+        use tekes_agent_presentation::{
+            SidebarActivityBucket as Activity, SidebarTimeBucket as Time,
+        };
+        if self == Self::En {
+            return &group.label;
+        }
+        match &group.key {
+            SidebarGroupKey::Pinned => "置顶",
+            SidebarGroupKey::All => "全部对话",
+            SidebarGroupKey::Archived => "已归档",
+            SidebarGroupKey::Time(bucket) => match bucket {
+                Time::Today => "今天",
+                Time::Yesterday => "昨天",
+                Time::Last7Days => "过去 7 天",
+                Time::Last30Days => "过去 30 天",
+                Time::Older => "更早",
+                Time::Unknown => "时间未知",
+            },
+            SidebarGroupKey::Activity(bucket) => match bucket {
+                Activity::WaitingForInput => "等待输入",
+                Activity::Running => "进行中",
+                Activity::Queued => "排队中",
+                Activity::Failed => "失败或已取消",
+                Activity::Idle => "空闲或已完成",
+                Activity::NotStarted => "未开始",
+                Activity::Unknown => "未知",
+            },
+            SidebarGroupKey::Folder(_) | SidebarGroupKey::Endpoint(_) => &group.label,
+        }
+    }
+
+    fn new_thread_in(self, label: &str) -> String {
+        match self {
+            Self::En => format!("New thread in {label}"),
+            Self::ZhHans => format!("在「{label}」中新建对话"),
+        }
+    }
+}
+
 impl Default for SidebarSurface {
     fn default() -> Self {
         Self::new()
@@ -182,7 +224,12 @@ impl Default for SidebarSurface {
 
 impl SidebarSurface {
     pub fn new() -> Self {
+        Self::localized(crate::AgentLocale::default())
+    }
+
+    pub fn localized(locale: crate::AgentLocale) -> Self {
         Self {
+            locale,
             next_key: 1,
             id_to_key: BTreeMap::new(),
             key_to_id: BTreeMap::new(),
@@ -223,19 +270,20 @@ impl SidebarSurface {
         }
     }
 
-    fn context_menu_entries(archived: bool) -> Vec<MenuEntry> {
+    fn context_menu_entries(locale: crate::AgentLocale, archived: bool) -> Vec<MenuEntry> {
         vec![
-            MenuEntry::item("pin", "Pin / Unpin"),
-            MenuEntry::item("rename", "Rename"),
+            MenuEntry::item("pin", locale.text("Pin / Unpin", "置顶或取消置顶")),
+            MenuEntry::item("rename", locale.text("Rename", "重命名")),
             if archived {
-                MenuEntry::item("unarchive", "Unarchive")
+                MenuEntry::item("unarchive", locale.text("Unarchive", "取消归档"))
             } else {
-                MenuEntry::item("archive", "Archive")
+                MenuEntry::item("archive", locale.text("Archive", "归档"))
             },
         ]
     }
 
     fn view_menu_entries(
+        locale: crate::AgentLocale,
         group_by: SidebarGroupBy,
         sort: SidebarSort,
         show_archived: bool,
@@ -243,69 +291,71 @@ impl SidebarSurface {
         vec![
             MenuEntry::Item {
                 value: "header:group".to_owned(),
-                label: "Group by".to_owned(),
+                label: locale.text("Group by", "分组方式").to_owned(),
                 checked: None,
                 disabled: true,
             },
             MenuEntry::Item {
                 value: "group:folder".to_owned(),
-                label: "Projects".to_owned(),
+                label: locale.text("Projects", "项目").to_owned(),
                 checked: Some(group_by == SidebarGroupBy::Folder),
                 disabled: false,
             },
             MenuEntry::Item {
                 value: "group:time".to_owned(),
-                label: "Time".to_owned(),
+                label: locale.text("Time", "时间").to_owned(),
                 checked: Some(group_by == SidebarGroupBy::Time),
                 disabled: false,
             },
             MenuEntry::Item {
                 value: "group:activity".to_owned(),
-                label: "Status".to_owned(),
+                label: locale.text("Status", "状态").to_owned(),
                 checked: Some(group_by == SidebarGroupBy::Activity),
                 disabled: false,
             },
             MenuEntry::Item {
                 value: "group:endpoint".to_owned(),
-                label: "Endpoint".to_owned(),
+                label: locale.text("Endpoint", "端点").to_owned(),
                 checked: Some(group_by == SidebarGroupBy::Endpoint),
                 disabled: false,
             },
             MenuEntry::Item {
                 value: "group:none".to_owned(),
-                label: "None (All threads)".to_owned(),
+                label: locale
+                    .text("None (All threads)", "不分组（全部对话）")
+                    .to_owned(),
                 checked: Some(group_by == SidebarGroupBy::None),
                 disabled: false,
             },
             MenuEntry::Separator,
             MenuEntry::Item {
                 value: "header:sort".to_owned(),
-                label: "Sort by".to_owned(),
+                label: locale.text("Sort by", "排序方式").to_owned(),
                 checked: None,
                 disabled: true,
             },
             MenuEntry::Item {
                 value: "sort:recent".to_owned(),
-                label: "Most Recent".to_owned(),
+                label: locale.text("Most Recent", "最近活动").to_owned(),
                 checked: Some(sort == SidebarSort::RecentActivity),
                 disabled: false,
             },
             MenuEntry::Item {
                 value: "sort:titleAsc".to_owned(),
-                label: "Title (A\u{2013}Z)".to_owned(),
+                label: locale.text("Title (A\u{2013}Z)", "标题升序").to_owned(),
                 checked: Some(sort == SidebarSort::TitleAscending),
                 disabled: false,
             },
             MenuEntry::Item {
                 value: "sort:titleDesc".to_owned(),
-                label: "Title (Z\u{2013}A)".to_owned(),
+                label: locale.text("Title (Z\u{2013}A)", "标题降序").to_owned(),
                 checked: Some(sort == SidebarSort::TitleDescending),
                 disabled: false,
             },
             MenuEntry::Separator,
             MenuEntry::Item {
                 value: "toggle:archived".to_owned(),
-                label: "Show Archived".to_owned(),
+                label: locale.text("Show Archived", "显示已归档对话").to_owned(),
                 checked: Some(show_archived),
                 disabled: false,
             },
@@ -313,28 +363,49 @@ impl SidebarSurface {
     }
 
     pub fn build_content() -> Content {
-        let mut view_menu = MenuContent::new("View options", Vec::new())
-            .with_trigger_content(
-                "Group and sort threads",
-                plain_icon(SIDEBAR_VIEW_MENU_ICON_ID, "tekes-sort"),
-            )
-            .expect("valid sidebar view menu trigger");
+        Self::new().content()
+    }
+
+    pub fn content(&self) -> Content {
+        let mut view_menu =
+            MenuContent::new(self.locale.text("View options", "显示选项"), Vec::new())
+                .with_trigger_content(
+                    self.locale.text("Group and sort threads", "对话分组和排序"),
+                    plain_icon(SIDEBAR_VIEW_MENU_ICON_ID, "tekes-sort"),
+                )
+                .expect("valid sidebar view menu trigger");
         view_menu.set_trigger_variant(ButtonVariant::Quiet);
         view_menu.set_trigger_transparent_chrome(true);
         view_menu.set_trigger_toolbar_icon_slot(true);
-        view_menu.set_trigger_help(Some("Group and sort threads".to_owned()));
+        view_menu.set_trigger_help(Some(
+            self.locale
+                .text("Group and sort threads", "对话分组和排序")
+                .to_owned(),
+        ));
         view_menu
             .set_entries(Self::view_menu_entries(
+                self.locale,
                 SidebarGroupBy::Folder,
                 SidebarSort::RecentActivity,
                 false,
             ))
             .expect("valid sidebar view menu entries");
 
-        let open_project_btn =
-            icon_button(SIDEBAR_OPEN_PROJECT_ICON_ID, "tekes-folder", "Open project");
-        let new_btn = icon_button(SIDEBAR_NEW_ICON_ID, "tekes-new", "New thread");
-        let search_toggle = icon_button(SIDEBAR_SEARCH_ICON_ID, "tekes-search", "Search threads");
+        let open_project_btn = icon_button(
+            SIDEBAR_OPEN_PROJECT_ICON_ID,
+            "tekes-folder",
+            self.locale.text("Open project", "打开项目"),
+        );
+        let new_btn = icon_button(
+            SIDEBAR_NEW_ICON_ID,
+            "tekes-new",
+            self.locale.text("New thread", "新建对话"),
+        );
+        let search_toggle = icon_button(
+            SIDEBAR_SEARCH_ICON_ID,
+            "tekes-search",
+            self.locale.text("Search threads", "搜索对话"),
+        );
 
         let top_actions = Content::new(
             SIDEBAR_TOP_ACTIONS_ID,
@@ -400,13 +471,16 @@ impl SidebarSurface {
             SIDEBAR_SETTINGS_ICON_ID,
             ComponentId(625),
             "tekes-settings",
-            "Settings",
+            self.locale.text("Settings", "设置"),
         );
 
         let context_menu = Content::new(
             SIDEBAR_CONTEXT_MENU_ID,
-            MenuContent::context_menu("Thread actions", Self::context_menu_entries(false))
-                .expect("valid sidebar context menu entries"),
+            MenuContent::context_menu(
+                self.locale.text("Thread actions", "对话操作"),
+                Self::context_menu_entries(self.locale, false),
+            )
+            .expect("valid sidebar context menu entries"),
         );
         let row_context_menus = Content::new(
             SIDEBAR_CONTEXT_MENUS_ID,
@@ -522,6 +596,7 @@ impl SidebarSurface {
     }
 
     fn render_display_title(
+        &self,
         item: &SidebarSessionItem,
         show_disambiguator: bool,
         suffix_len: usize,
@@ -534,13 +609,13 @@ impl SidebarSurface {
             item.title.clone()
         };
         if item.archived {
-            format!("{base} (Archived)")
+            format!("{base}{}", self.locale.text(" (Archived)", "（已归档）"))
         } else {
             base
         }
     }
 
-    fn build_group_display_titles(items: &[SidebarSessionItem]) -> Vec<String> {
+    fn build_group_display_titles(&self, items: &[SidebarSessionItem]) -> Vec<String> {
         let char_lens: Vec<usize> = items
             .iter()
             .map(|item| item.address.session_id.chars().count())
@@ -554,7 +629,7 @@ impl SidebarSurface {
                 .iter()
                 .enumerate()
                 .map(|(idx, item)| {
-                    Self::render_display_title(
+                    self.render_display_title(
                         item,
                         show_disambiguator[idx],
                         suffix_lens[idx],
@@ -719,8 +794,15 @@ impl SidebarSurface {
     fn set_search_visible(&self, host: &mut ContentHost, visible: bool) {
         let is_mounted = host.get(SIDEBAR_SEARCH_ID).is_some();
         if visible && !is_mounted {
-            let mut search = SearchFieldContent::new("Search threads", &self.search_query);
-            search.set_placeholder(Some("Search threads\u{2026}".to_owned()));
+            let mut search = SearchFieldContent::new(
+                self.locale.text("Search threads", "搜索对话"),
+                &self.search_query,
+            );
+            search.set_placeholder(Some(
+                self.locale
+                    .text("Search threads\u{2026}", "搜索对话…")
+                    .to_owned(),
+            ));
             replace_stack_children(
                 host,
                 SIDEBAR_SEARCH_SLOT_ID,
@@ -734,13 +816,19 @@ impl SidebarSurface {
     fn set_rename_visible(&self, host: &mut ContentHost, visible: bool, initial_title: &str) {
         let is_mounted = host.get(SIDEBAR_RENAME_INPUT_ID).is_some();
         if visible && !is_mounted {
-            let mut input = TextFieldContent::new("Thread name", initial_title);
+            let mut input =
+                TextFieldContent::new(self.locale.text("Thread name", "对话名称"), initial_title);
             input.show_metadata = false;
             input.submit_policy = TextSubmitPolicy::Enter;
-            input.set_placeholder(Some("Rename thread\u{2026}".to_owned()));
-            let mut save_btn = Button::new("Save");
+            input.set_placeholder(Some(
+                self.locale
+                    .text("Rename thread\u{2026}", "重命名对话…")
+                    .to_owned(),
+            ));
+            let mut save_btn = Button::new(self.locale.text("Save", "保存"));
             save_btn.set_variant(ButtonVariant::Primary);
-            let mut cancel_btn = Button::new("\u{00d7}").with_accessible_name("Cancel rename");
+            let mut cancel_btn = Button::new("\u{00d7}")
+                .with_accessible_name(self.locale.text("Cancel rename", "取消重命名"));
             cancel_btn.set_variant(ButtonVariant::Quiet);
             if let Some(slot) = host
                 .get_mut(SIDEBAR_RENAME_ROW_ID)
@@ -775,11 +863,15 @@ impl SidebarSurface {
         target: Option<&(SessionAddress, String)>,
     ) {
         if let Some((_, label)) = target {
-            let mut restore_btn = Button::new("Restore")
-                .with_accessible_name(format!("Restore archived thread {label}"));
+            let mut restore_btn = Button::new(self.locale.text("Restore", "恢复"))
+                .with_accessible_name(format!(
+                    "{}{label}",
+                    self.locale
+                        .text("Restore archived thread ", "恢复已归档对话 ")
+                ));
             restore_btn.set_variant(ButtonVariant::Primary);
-            let mut dismiss_btn =
-                Button::new("\u{00d7}").with_accessible_name("Dismiss archived notice");
+            let mut dismiss_btn = Button::new("\u{00d7}")
+                .with_accessible_name(self.locale.text("Dismiss archived notice", "关闭归档提示"));
             dismiss_btn.set_variant(ButtonVariant::Quiet);
             if let Some(slot) = host
                 .get_mut(SIDEBAR_ARCHIVED_NOTICE_ROW_ID)
@@ -793,7 +885,10 @@ impl SidebarSurface {
                 vec![
                     Content::new(
                         SIDEBAR_ARCHIVED_NOTICE_LABEL_ID,
-                        caption_text(format!("Archived: {label}")),
+                        caption_text(format!(
+                            "{}{label}",
+                            self.locale.text("Archived: ", "已归档：")
+                        )),
                     ),
                     Content::new(SIDEBAR_ARCHIVED_RESTORE_BTN_ID, restore_btn),
                     Content::new(SIDEBAR_ARCHIVED_DISMISS_BTN_ID, dismiss_btn),
@@ -980,7 +1075,7 @@ impl SidebarSurface {
                         .get_mut(group.list_menu_id)
                         .and_then(|c| c.component_mut::<MenuContent>())
                     && menu
-                        .set_entries(Self::context_menu_entries(desired_archived))
+                        .set_entries(Self::context_menu_entries(self.locale, desired_archived))
                         .is_ok()
                 {
                     self.last_list_menu_archived
@@ -1025,7 +1120,7 @@ impl SidebarSurface {
                     .get_mut(group.list_menu_id)
                     .and_then(|c| c.component_mut::<MenuContent>())
                     .is_some_and(|menu| {
-                        menu.set_entries(Self::context_menu_entries(meta.archived))
+                        menu.set_entries(Self::context_menu_entries(self.locale, meta.archived))
                             .is_ok()
                     });
                 if updated {
@@ -1109,26 +1204,56 @@ impl SidebarSurface {
                 .collect();
 
             if s.searching {
-                parts.push("Searching conversations\u{2026}".to_owned());
+                parts.push(
+                    self.locale
+                        .text("Searching conversations\u{2026}", "正在搜索对话…")
+                        .to_owned(),
+                );
             }
             if !s.retryable_failures.is_empty() {
                 let fail_msgs: Vec<String> = s
                     .retryable_failures
                     .iter()
-                    .map(|f| format!("{} search failed: {}", f.endpoint_label, f.message))
+                    .map(|f| {
+                        format!(
+                            "{}{}{}",
+                            f.endpoint_label,
+                            self.locale.text(" search failed: ", " 搜索失败："),
+                            f.message
+                        )
+                    })
                     .collect();
                 parts.push(fail_msgs.join("; "));
             }
             if !s.local_only_endpoints.is_empty() {
                 let locals = s.local_only_endpoints.join(", ");
                 if s.body_search_endpoints.is_empty() {
-                    parts.push(format!("Local filter only (titles & folders): {locals}"));
+                    parts.push(format!(
+                        "{}{locals}",
+                        self.locale.text(
+                            "Local filter only (titles & folders): ",
+                            "仅筛选本地标题和文件夹："
+                        )
+                    ));
                 } else {
-                    parts.push(format!("Local filter (titles & folders): {locals}"));
+                    parts.push(format!(
+                        "{}{locals}",
+                        self.locale.text(
+                            "Local filter (titles & folders): ",
+                            "筛选本地标题和文件夹："
+                        )
+                    ));
                 }
             }
             if s.has_more_remote {
-                parts.push("More matches are available. Refine your search.".to_owned());
+                parts.push(
+                    self.locale
+                        .text(
+                            "More matches are available. Refine your search.",
+                            "还有更多结果，请缩小搜索范围。",
+                        )
+                        .to_owned(),
+                );
             }
 
             let text = parts.join(" \u{00b7} ");
@@ -1169,8 +1294,8 @@ impl SidebarSurface {
                 ));
             }
             if !self.search_retry_targets.is_empty() {
-                let mut retry_btn =
-                    Button::new("Retry search").with_accessible_name("Retry sidebar search");
+                let mut retry_btn = Button::new(self.locale.text("Retry search", "重新搜索"))
+                    .with_accessible_name(self.locale.text("Retry sidebar search", "重试侧栏搜索"));
                 retry_btn.set_variant(ButtonVariant::Panel);
                 items.push(Content::new(SIDEBAR_SEARCH_RETRY_BTN_ID, retry_btn));
             }
@@ -1204,8 +1329,12 @@ impl SidebarSurface {
             let remaining = projection
                 .total_active_count
                 .saturating_sub(projection.visible_active_count);
-            let label = format!("Show more ({remaining} more)");
-            let mut btn = Button::new(label.clone()).with_accessible_name("Show more threads");
+            let label = match self.locale {
+                crate::AgentLocale::ZhHans => format!("显示更多（还有 {remaining} 条）"),
+                crate::AgentLocale::En => format!("Show more ({remaining} more)"),
+            };
+            let mut btn = Button::new(label.clone())
+                .with_accessible_name(self.locale.text("Show more threads", "显示更多对话"));
             btn.set_variant(ButtonVariant::Quiet);
             vec![Content::new(SIDEBAR_LOAD_MORE_BTN_ID, btn)]
         } else {
@@ -1234,7 +1363,7 @@ impl SidebarSurface {
                 caption_text(s.message.clone()),
             )];
             if s.can_reconnect {
-                let mut retry_btn = Button::new("Retry connection");
+                let mut retry_btn = Button::new(self.locale.text("Retry connection", "重新连接"));
                 retry_btn.set_variant(ButtonVariant::Panel);
                 items.push(Content::new(SIDEBAR_RETRY_BTN_ID, retry_btn));
             }
@@ -1277,6 +1406,7 @@ impl SidebarSurface {
                 .and_then(|c| c.component_mut::<MenuContent>())
             {
                 let _ = menu.set_entries(Self::view_menu_entries(
+                    self.locale,
                     menu_state.0,
                     menu_state.1,
                     menu_state.2,
@@ -1287,16 +1417,16 @@ impl SidebarSurface {
 
         let groups = Self::ordered_groups(&view_model.projection);
         let empty_msg = if self.search_query.trim().is_empty() {
-            "No threads yet"
+            self.locale.text("No threads yet", "暂无对话")
         } else {
-            "No matching threads"
+            self.locale.text("No matching threads", "无匹配的对话")
         };
 
         self.item_meta.clear();
         self.visible_expanded_items.clear();
         let mut group_display_titles: Vec<Vec<String>> = Vec::with_capacity(groups.len());
         for group in &groups {
-            let titles = Self::build_group_display_titles(&group.items);
+            let titles = self.build_group_display_titles(&group.items);
             for (item, display_title) in group.items.iter().zip(titles.iter()) {
                 self.item_meta.insert(
                     item.address.clone(),
@@ -1361,6 +1491,7 @@ impl SidebarSurface {
                 for (idx, (group, titles)) in
                     groups.iter().zip(group_display_titles.iter()).enumerate()
                 {
+                    let group_label = self.locale.group_label(group);
                     let base = SIDEBAR_GROUP_DISC_BASE + (idx as u64) * 16;
                     let disc_id = ComponentId(base);
                     let trigger_id = ComponentId(base + 1);
@@ -1380,8 +1511,8 @@ impl SidebarSurface {
                     let default_archived = Self::default_group_archived(group);
                     if list_menu_id != SIDEBAR_CONTEXT_MENU_ID
                         && let Ok(menu) = MenuContent::context_menu(
-                            "Thread actions",
-                            Self::context_menu_entries(default_archived),
+                            self.locale.text("Thread actions", "对话操作"),
+                            Self::context_menu_entries(self.locale, default_archived),
                         )
                         && host
                             .insert(SIDEBAR_CONTEXT_MENUS_ID, Content::new(list_menu_id, menu))
@@ -1396,7 +1527,7 @@ impl SidebarSurface {
                         StackContent::horizontal(
                             Spacing::Tight.value(),
                             vec![
-                                Content::new(title_id, caption_text(&group.label)),
+                                Content::new(title_id, caption_text(group_label)),
                                 Content::new(count_id, caption_text(group.items.len().to_string())),
                             ],
                         )
@@ -1457,7 +1588,7 @@ impl SidebarSurface {
                     let mut group_children = vec![Content::new(disc_id, disc)];
                     if !group.collapsed {
                         if group.items.is_empty() {
-                            let cta_label = format!("New thread in {}", group.label);
+                            let cta_label = self.locale.new_thread_in(group_label);
                             let mut cta_btn =
                                 Button::new(cta_label.clone()).with_accessible_name(cta_label);
                             cta_btn.set_variant(ButtonVariant::Quiet);
@@ -1470,7 +1601,7 @@ impl SidebarSurface {
                                 display_items: item_keys.clone(),
                             };
                             if let Ok(mut list) = SelectableListContent::keyed(
-                                &group.label,
+                                group_label,
                                 &snap,
                                 &mut display_rows,
                                 Self::budget(),
@@ -1488,7 +1619,7 @@ impl SidebarSurface {
                     ));
                     mounted.push(MountedGroup {
                         key: group.key.clone(),
-                        label: group.label.clone(),
+                        label: group_label.to_owned(),
                         workspace_path: group.workspace_path.clone(),
                         workspace_id: group.workspace_id.clone(),
                         group_stack_id,
@@ -1517,13 +1648,14 @@ impl SidebarSurface {
                 .zip(groups.iter().zip(group_display_titles.iter()))
                 .enumerate()
             {
-                if mounted.label != group.label
+                let group_label = self.locale.group_label(group);
+                if mounted.label != group_label
                     && let Some(text) = host
                         .get_mut(mounted.title_id)
                         .and_then(|c| c.component_mut::<TextContent>())
                 {
-                    text.set_text(group.label.clone());
-                    mounted.label = group.label.clone();
+                    text.set_text(group_label.to_owned());
+                    mounted.label = group_label.to_owned();
                 }
                 if let Some(count_text) = host
                     .get_mut(mounted.count_id)
@@ -1565,7 +1697,7 @@ impl SidebarSurface {
                         mounted.list_menu_bound_mount = None;
                     }
                     self.last_list_sigs.remove(&mounted.list_id);
-                    let cta_label = format!("New thread in {}", group.label);
+                    let cta_label = self.locale.new_thread_in(group_label);
                     if let Some(btn) = host
                         .get_mut(mounted.empty_btn_id)
                         .and_then(|c| c.component_mut::<Button>())
@@ -1655,7 +1787,7 @@ impl SidebarSurface {
                         display_items: item_keys.clone(),
                     };
                     if let Ok(mut list) = SelectableListContent::keyed(
-                        &group.label,
+                        group_label,
                         &snap,
                         &mut display_rows,
                         Self::budget(),
@@ -1801,7 +1933,7 @@ impl SidebarSurface {
                             .get_mut(menu_id)
                             .and_then(|c| c.component_mut::<MenuContent>())
                         && menu
-                            .set_entries(Self::context_menu_entries(item.archived))
+                            .set_entries(Self::context_menu_entries(self.locale, item.archived))
                             .is_ok()
                     {
                         existing.archived = item.archived;
@@ -1816,8 +1948,8 @@ impl SidebarSurface {
                         existing.row_mount = row_mount;
                     }
                 } else if let Ok(menu) = MenuContent::context_menu(
-                    "Thread actions",
-                    Self::context_menu_entries(item.archived),
+                    self.locale.text("Thread actions", "对话操作"),
+                    Self::context_menu_entries(self.locale, item.archived),
                 ) && host
                     .insert(SIDEBAR_CONTEXT_MENUS_ID, Content::new(menu_id, menu))
                     .is_ok()
@@ -1899,7 +2031,7 @@ impl SidebarSurface {
                     .get_mut(mounted.list_menu_id)
                     .and_then(|c| c.component_mut::<MenuContent>())
                 && menu
-                    .set_entries(Self::context_menu_entries(fallback_archived))
+                    .set_entries(Self::context_menu_entries(self.locale, fallback_archived))
                     .is_ok()
             {
                 self.last_list_menu_archived
@@ -2056,7 +2188,11 @@ impl SidebarSurface {
                             .item_meta
                             .get(&addr)
                             .map(|meta| meta.display_title.clone())
-                            .unwrap_or_else(|| "Archived session".to_owned());
+                            .unwrap_or_else(|| {
+                                self.locale
+                                    .text("Archived session", "已归档对话")
+                                    .to_owned()
+                            });
                         let next = (addr, label);
                         self.archived_notice_target = Some(next.clone());
                         self.set_archived_notice_visible(host, Some(&next));

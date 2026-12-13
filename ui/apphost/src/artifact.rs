@@ -503,6 +503,7 @@ impl ArtifactViewerContainer {
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
         let adapter = ResourceAwareArtifactAdapter::new(id.clone(), provider, skip_first_sync);
+        let title = workbench.locale().text("Artifact", "产物");
         let container = ManagedAgentContainer::build_local(
             id,
             ARTIFACT_SHELL_ID,
@@ -511,7 +512,7 @@ impl ArtifactViewerContainer {
             adapter,
             false,
         )?;
-        Ok(container.title("Artifact").switcher_icon("tekes-file-code"))
+        Ok(container.title(title).switcher_icon("tekes-file-code"))
     }
 
     pub fn build(

@@ -25,9 +25,9 @@ struct SidebarAdapter {
 }
 
 impl SidebarAdapter {
-    fn new() -> Self {
+    fn new(locale: crate::AgentLocale) -> Self {
         Self {
-            surface: SidebarSurface::new(),
+            surface: SidebarSurface::localized(locale),
             fallback_prefs: SidebarPreferences::default(),
             fallback_search_query: String::new(),
         }
@@ -175,13 +175,23 @@ impl AgentContainerAdapter for SidebarAdapter {
                 ConnectionState::Ready => None,
                 ConnectionState::Connecting => Some(SidebarConnectionStatus {
                     endpoint_id: run.endpoint_id(),
-                    message: format!("Connecting to {}…", run.endpoint_label()),
+                    message: format!(
+                        "{}{}…",
+                        workbench.locale().text("Connecting to ", "正在连接 "),
+                        run.endpoint_label()
+                    ),
                     can_reconnect: true,
                 }),
                 ConnectionState::Failed(_) | ConnectionState::Stopped => {
                     Some(SidebarConnectionStatus {
                         endpoint_id: run.endpoint_id(),
-                        message: format!("{} offline (read-only)", run.endpoint_label()),
+                        message: format!(
+                            "{}{}",
+                            run.endpoint_label(),
+                            workbench
+                                .locale()
+                                .text(" offline (read-only)", " 已离线（只读）")
+                        ),
                         can_reconnect: true,
                     })
                 }
@@ -370,12 +380,13 @@ pub struct SessionSidebarContainer;
 
 impl SessionSidebarContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
+        let adapter = SidebarAdapter::new(workbench.locale());
         let mut container = ManagedAgentContainer::build_local(
             id,
             SIDEBAR_SHELL_ID,
-            SidebarSurface::build_content(),
+            adapter.surface.content(),
             workbench,
-            SidebarAdapter::new(),
+            adapter,
             true,
         )?;
         container.with_host(&mut SidebarSurface::bind_context_menu);

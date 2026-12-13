@@ -324,6 +324,7 @@ impl TurnRenderModel {
 
 #[derive(Debug)]
 pub struct TranscriptSurface {
+    locale: crate::AgentLocale,
     selected_key: String,
     last_dest_key: String,
     next_turn_slot: u64,
@@ -367,7 +368,12 @@ impl Default for TranscriptSurface {
 
 impl TranscriptSurface {
     pub fn new() -> Self {
+        Self::localized(crate::AgentLocale::default())
+    }
+
+    pub fn localized(locale: crate::AgentLocale) -> Self {
         Self {
+            locale,
             selected_key: String::new(),
             last_dest_key: String::new(),
             next_turn_slot: 0,
@@ -502,8 +508,15 @@ impl TranscriptSurface {
         self.search_open = open;
         let mounted = host.get(TRANSCRIPT_SEARCH_ID).is_some();
         if open && !mounted {
-            let mut search = SearchFieldContent::new("Search messages", &self.search_query);
-            search.set_placeholder(Some("Find in conversation…".to_owned()));
+            let mut search = SearchFieldContent::new(
+                self.locale.text("Search messages", "搜索消息"),
+                &self.search_query,
+            );
+            search.set_placeholder(Some(
+                self.locale
+                    .text("Find in conversation…", "在对话中查找…")
+                    .to_owned(),
+            ));
             if let Some(row) = host
                 .get_mut(TRANSCRIPT_SEARCH_ROW_ID)
                 .and_then(|c| c.component_mut::<StackContent>())
@@ -747,7 +760,14 @@ impl TranscriptSurface {
             Some(tekes_agent_presentation::ComposerDestination::Run { .. })
         );
         let notice_text: Option<String> = if self.show_setup {
-            Some("Set up an agent in Settings to start a conversation.".to_owned())
+            Some(
+                self.locale
+                    .text(
+                        "Set up an agent in Settings to start a conversation.",
+                        "请先在设置中配置智能体，再开始对话。",
+                    )
+                    .to_owned(),
+            )
         } else {
             match snapshot.connection.phase {
                 ConnectionPhase::Connected => None,
@@ -755,9 +775,12 @@ impl TranscriptSurface {
                     if has_run_selection && snapshot.connection.history_is_stale {
                         Some(
                             if self.history_cached {
-                                "Connecting to endpoint… Viewing cached history (read-only)."
+                                self.locale.text(
+                                    "Connecting to endpoint… Viewing cached history (read-only).",
+                                    "正在连接，当前只读显示缓存记录。",
+                                )
                             } else {
-                                "Connecting to endpoint…"
+                                self.locale.text("Connecting to endpoint…", "正在连接…")
                             }
                             .to_owned(),
                         )
@@ -765,22 +788,47 @@ impl TranscriptSurface {
                         None
                     }
                 }
-                ConnectionPhase::Reconnecting => {
-                    Some("Reconnecting to runtime… Viewing cached history (read-only).".to_owned())
-                }
+                ConnectionPhase::Reconnecting => Some(
+                    self.locale
+                        .text(
+                            "Reconnecting to runtime… Viewing cached history (read-only).",
+                            "正在重新连接，当前只读显示缓存记录。",
+                        )
+                        .to_owned(),
+                ),
                 ConnectionPhase::Failed => {
                     if !self.can_reconnect && !has_run_selection {
                         snapshot.connection.message.clone()
                     } else if self.history_cached && has_run_selection {
-                        Some("Endpoint offline (read-only) — viewing cached history.".to_owned())
+                        Some(
+                            self.locale
+                                .text(
+                                    "Endpoint offline (read-only) — viewing cached history.",
+                                    "端点已离线，当前只读显示缓存记录。",
+                                )
+                                .to_owned(),
+                        )
                     } else {
-                        Some("Endpoint offline (read-only).".to_owned())
+                        Some(
+                            self.locale
+                                .text("Endpoint offline (read-only).", "端点已离线（只读）。")
+                                .to_owned(),
+                        )
                     }
                 }
-                ConnectionPhase::Degraded => Some("Connection degraded (read-only).".to_owned()),
-                ConnectionPhase::Stopped => {
-                    Some("Session connection stopped (read-only).".to_owned())
-                }
+                ConnectionPhase::Degraded => Some(
+                    self.locale
+                        .text("Connection degraded (read-only).", "连接不稳定（只读）。")
+                        .to_owned(),
+                ),
+                ConnectionPhase::Stopped => Some(
+                    self.locale
+                        .text(
+                            "Session connection stopped (read-only).",
+                            "对话连接已停止（只读）。",
+                        )
+                        .to_owned(),
+                ),
             }
         };
         let is_uncached_offline = !self.show_setup
@@ -815,11 +863,11 @@ impl TranscriptSurface {
             let mut row_children =
                 vec![Content::new(TRANSCRIPT_NOTICE_TEXT_ID, secondary_text(msg))];
             if self.show_setup {
-                let mut button = Button::new("Open Settings");
+                let mut button = Button::new(self.locale.text("Open Settings", "打开设置"));
                 button.set_variant(ButtonVariant::Panel);
                 row_children.push(Content::new(TRANSCRIPT_SETTINGS_BTN_ID, button));
             } else if self.can_reconnect {
-                let mut reconnect_btn = Button::new("Reconnect");
+                let mut reconnect_btn = Button::new(self.locale.text("Reconnect", "重新连接"));
                 reconnect_btn.set_variant(ButtonVariant::Panel);
                 row_children.push(Content::new(TRANSCRIPT_RECONNECT_BTN_ID, reconnect_btn));
             }
@@ -842,7 +890,7 @@ impl TranscriptSurface {
                 Content::new(
                     TRANSCRIPT_UNCACHED_TEXT_ID,
                     secondary_text(
-                        "Messages for this session are not cached locally. Reconnect to load history.",
+                        self.locale.text("Messages for this session are not cached locally. Reconnect to load history.", "本地没有缓存此对话的消息，重新连接后可加载历史记录。"),
                     ),
                 ),
                 Insets::new(8.0, 12.0, 8.0, 12.0),
@@ -859,16 +907,20 @@ impl TranscriptSurface {
 
         if has_earlier {
             let row_child = if connected {
-                let mut earlier_btn = Button::new("↑ Load earlier messages");
+                let mut earlier_btn = Button::new(
+                    self.locale
+                        .text("↑ Load earlier messages", "↑ 加载更早的消息"),
+                );
                 earlier_btn.set_variant(ButtonVariant::Quiet);
                 earlier_btn.set_transparent_chrome(true);
                 Content::new(TRANSCRIPT_EARLIER_BTN_ID, earlier_btn)
             } else {
                 Content::new(
                     TRANSCRIPT_OFFLINE_EARLIER_ID,
-                    secondary_text(
+                    secondary_text(self.locale.text(
                         "Earlier messages are not cached locally — reconnect to load more.",
-                    ),
+                        "本地没有缓存更早的消息，重新连接后可加载。",
+                    )),
                 )
             };
             let row = StackContent::horizontal(0.0, vec![row_child])
@@ -894,12 +946,12 @@ impl TranscriptSurface {
             let btn = icon_button(
                 TRANSCRIPT_LATEST_ICON_ID,
                 "tekes-jump-bottom",
-                "Jump to latest",
+                self.locale.text("Jump to latest", "跳至最新消息"),
             );
             let row =
                 StackContent::horizontal(0.0, vec![Content::new(TRANSCRIPT_LATEST_BTN_ID, btn)])
                     .into_content_with_distribution(ComponentId(139), MainAxisDistribution::End);
-            let aligned = CenteredColumn::content(ComponentId(148), row);
+            let aligned = CenteredColumn::content(TRANSCRIPT_LATEST_COLUMN_ID, row);
             replace_stack_children(host, TRANSCRIPT_LATEST_SLOT_ID, vec![aligned]);
         }
     }

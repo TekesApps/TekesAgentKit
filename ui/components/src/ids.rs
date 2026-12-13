@@ -64,6 +64,7 @@ pub const TRANSCRIPT_NAV_NOTICE_TEXT_ID: ComponentId = ComponentId(391);
 pub const TRANSCRIPT_UNCACHED_PANEL_ID: ComponentId = ComponentId(392);
 pub const TRANSCRIPT_UNCACHED_TEXT_ID: ComponentId = ComponentId(393);
 pub const TRANSCRIPT_OFFLINE_EARLIER_ID: ComponentId = ComponentId(394);
+pub const TRANSCRIPT_LATEST_COLUMN_ID: ComponentId = ComponentId(395);
 pub const TRANSCRIPT_ACTIONABLE_BASE: u64 = 150;
 pub const TRANSCRIPT_TURN_BASE: u64 = 200_000;
 pub const TRANSCRIPT_TOOL_ROW_BASE: u64 = 400_000;

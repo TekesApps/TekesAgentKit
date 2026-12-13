@@ -1,6 +1,7 @@
 //! Shared workbench coordinator and `WindowWake` hub for `tekes-ui-app-host` containers.
 //! Enforces zero-sibling-borrow coordination across `nav_bar`, `focus`, and `others`.
 
+use crate::AgentLocale;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -64,6 +65,7 @@ type OpenSettingsHookFn = Rc<dyn Fn()>;
 type HostPollHookFn = Rc<dyn Fn(&SharedAgentWorkbench)>;
 
 struct WorkbenchInner {
+    locale: AgentLocale,
     revision: u64,
     active_session: Option<SessionAddress>,
     active_workspace_id: Option<String>,
@@ -148,6 +150,7 @@ impl SharedAgentWorkbench {
     pub fn new() -> Self {
         Self {
             inner: Rc::new(RefCell::new(WorkbenchInner {
+                locale: AgentLocale::default(),
                 revision: 1,
                 active_session: None,
                 active_workspace_id: Some("ws-main".to_owned()),
@@ -364,6 +367,16 @@ impl SharedAgentWorkbench {
 
     pub fn host_session_preset_entries(&self) -> Vec<tekes_agent_ui_bindings::SessionPresetEntry> {
         self.inner.borrow().host_session_preset_entries.clone()
+    }
+
+    /// Choose native workbench copy before constructing containers. Existing
+    /// mounts keep their original language, focus, and draft editor.
+    pub fn set_locale(&self, locale: AgentLocale) {
+        self.inner.borrow_mut().locale = locale;
+    }
+
+    pub fn locale(&self) -> AgentLocale {
+        self.inner.borrow().locale
     }
 
     /// Opt into editable Markdown live preview. Source text owns the draft and submission.

@@ -151,6 +151,7 @@ impl SideChatContainer {
         skip_first_sync: bool,
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
+        let title = workbench.locale().text("SideChat", "侧边对话");
         let container = ManagedAgentContainer::build_local(
             id.clone(),
             SIDECHAT_SHELL_ID,
@@ -159,7 +160,7 @@ impl SideChatContainer {
             SideChatAdapter::new(id, skip_first_sync),
             false,
         )?;
-        Ok(container.title("SideChat").switcher_icon("tekes-side-chat"))
+        Ok(container.title(title).switcher_icon("tekes-side-chat"))
     }
 
     pub fn build(

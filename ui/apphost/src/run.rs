@@ -40,10 +40,15 @@ struct AgentRunAdapter {
 }
 
 impl AgentRunAdapter {
-    fn new(has_toolbar: bool, transcript_only: bool, composer_only: bool) -> Self {
+    fn new(
+        locale: crate::AgentLocale,
+        has_toolbar: bool,
+        transcript_only: bool,
+        composer_only: bool,
+    ) -> Self {
         Self {
-            transcript: TranscriptSurface::new(),
-            composer: ComposerSurface::new(),
+            transcript: TranscriptSurface::localized(locale),
+            composer: ComposerSurface::localized(locale),
             has_toolbar,
             transcript_only,
             composer_only,
@@ -96,9 +101,16 @@ fn catalog_menu_entries(catalog: &[&str], selected: &str, disabled: bool) -> Vec
         .collect()
 }
 
-fn build_draft_session_preset_bar(run: &RunWorkbenchBinding) -> DraftSessionPresetBarModel {
+fn build_draft_session_preset_bar(
+    run: &RunWorkbenchBinding,
+    locale: crate::AgentLocale,
+) -> DraftSessionPresetBarModel {
     let selected_id = run.selected_draft_session_preset_id();
-    let active_label = run.selected_draft_session_preset_label();
+    let active_label = if selected_id.is_none() {
+        locale.text("Auto", "自动").to_owned()
+    } else {
+        run.selected_draft_session_preset_label()
+    };
     let stale_notice = run.draft_preset_stale_notice();
     match run.session_preset_catalog_status() {
         SessionPresetCatalogStatus::Ready { choices, .. } => DraftSessionPresetBarModel {
@@ -141,7 +153,7 @@ fn build_draft_session_preset_bar(run: &RunWorkbenchBinding) -> DraftSessionPres
             active_label,
             selected_id,
             options: Vec::new(),
-            unavailable_or_error: Some("Loading presets…".to_owned()),
+            unavailable_or_error: Some(locale.text("Loading presets…", "正在加载预设…").to_owned()),
             can_refresh: false,
         },
         SessionPresetCatalogStatus::Unavailable { reason } => DraftSessionPresetBarModel {
@@ -269,7 +281,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     supports_host_folder_picker: run.supports_host_directory_picker(),
                     session_preset: workbench
                         .shows_session_preset_control()
-                        .then(|| build_draft_session_preset_bar(run.as_ref())),
+                        .then(|| build_draft_session_preset_bar(run.as_ref(), workbench.locale())),
                 })
             } else {
                 None
@@ -483,13 +495,15 @@ pub struct AgentRunContainer;
 
 impl AgentRunContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
+        let locale = workbench.locale();
+        let adapter = AgentRunAdapter::new(locale, true, false, false);
         let root = Content::new(
             RUN_CONTAINER_STACK_ID,
             StackContent::vertical(
                 Spacing::Regular.value(),
                 vec![
                     TranscriptSurface::build_content(),
-                    ComposerSurface::build_content(),
+                    adapter.composer.content(),
                 ],
             )
             .with_flexible_child(TRANSCRIPT_ROOT_ID),
@@ -499,11 +513,11 @@ impl AgentRunContainer {
             RUN_CONTAINER_SHELL_ID,
             root,
             workbench,
-            AgentRunAdapter::new(true, false, false),
+            adapter,
             true,
         )?;
         Ok(container
-            .title("Conversation")
+            .title(locale.text("Conversation", "对话"))
             .switcher_icon("tekes-side-chat")
             .content_padding(0.0))
     }
@@ -518,6 +532,7 @@ impl AgentRunContainer {
         let snapshot = run.run_snapshot();
         let harness_locked = snapshot.run.is_some() || !snapshot.transcript.items.is_empty();
 
+        let locale = workbench.locale();
         let available_presets = run.available_presets();
         let has_model = run.has_model_selection();
         let (model_name, effort_name, available_models, available_efforts) = if has_model {
@@ -529,8 +544,8 @@ impl AgentRunContainer {
             )
         } else {
             (
-                "Model".to_owned(),
-                "Effort".to_owned(),
+                locale.text("Model", "模型").to_owned(),
+                locale.text("Effort", "推理强度").to_owned(),
                 Vec::new(),
                 Vec::new(),
             )
@@ -551,9 +566,13 @@ impl AgentRunContainer {
                 )
                 .icon("tekes-app-server")
                 .tooltip(if harness_locked {
-                    format!("Harness: {harness_name} (locked for this thread)")
+                    format!(
+                        "{}{harness_name}{}",
+                        locale.text("Harness: ", "运行环境："),
+                        locale.text(" (locked for this thread)", "（当前对话已锁定）")
+                    )
                 } else {
-                    format!("Harness: {harness_name}")
+                    format!("{}{harness_name}", locale.text("Harness: ", "运行环境："))
                 })
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary),
@@ -565,7 +584,10 @@ impl AgentRunContainer {
                     catalog_menu_entries(&preset_refs, &preset_name, false),
                 )
                 .icon(approval_icon)
-                .tooltip(format!("Approval: {preset_name}"))
+                .tooltip(format!(
+                    "{}{preset_name}",
+                    locale.text("Approval: ", "审批：")
+                ))
                 .dropdown_indicator(false)
                 .tone(approval_tone),
             ),
@@ -576,7 +598,7 @@ impl AgentRunContainer {
                     catalog_menu_entries(&model_refs, &model_name, false),
                 )
                 .enabled(has_model)
-                .tooltip(format!("Model: {model_name}"))
+                .tooltip(format!("{}{model_name}", locale.text("Model: ", "模型：")))
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary),
             ),
@@ -587,17 +609,20 @@ impl AgentRunContainer {
                     catalog_menu_entries(&effort_refs, &effort_name, false),
                 )
                 .enabled(has_model)
-                .tooltip(format!("Reasoning Effort: {effort_name}"))
+                .tooltip(format!(
+                    "{}{effort_name}",
+                    locale.text("Reasoning Effort: ", "推理强度：")
+                ))
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary),
             ),
         ];
         if workbench.shows_session_preset_control() {
             if run.is_new_thread_draft() {
-                let pbar = build_draft_session_preset_bar(run.as_ref());
+                let pbar = build_draft_session_preset_bar(run.as_ref(), workbench.locale());
                 let mut entries = vec![MenuEntry::Item {
                     value: "preset:auto".to_owned(),
-                    label: "Auto".to_owned(),
+                    label: locale.text("Auto", "自动").to_owned(),
                     checked: Some(pbar.selected_id.is_none()),
                     disabled: pbar.options.is_empty(),
                 }];
@@ -623,7 +648,7 @@ impl AgentRunContainer {
                     entries.push(MenuEntry::Separator);
                     entries.push(MenuEntry::Item {
                         value: "action:refresh_presets".to_owned(),
-                        label: "Refresh Presets".to_owned(),
+                        label: locale.text("Refresh Presets", "刷新预设").to_owned(),
                         checked: None,
                         disabled: false,
                     });
@@ -633,7 +658,11 @@ impl AgentRunContainer {
                     &pbar.active_label,
                     entries,
                 )
-                .tooltip(format!("Session preset: {}", pbar.active_label))
+                .tooltip(format!(
+                    "{}{}",
+                    locale.text("Session preset: ", "对话预设："),
+                    pbar.active_label
+                ))
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary);
                 group_items.push(LocalToolbarItem::Menu(menu));
@@ -644,12 +673,16 @@ impl AgentRunContainer {
                     &title,
                     vec![MenuEntry::Item {
                         value: title.clone(),
-                        label: format!("{title} (locked)"),
+                        label: format!("{title}{}", locale.text(" (locked)", "（已锁定）")),
                         checked: Some(true),
                         disabled: true,
                     }],
                 )
-                .tooltip(format!("Session preset: {title} (locked for this thread)"))
+                .tooltip(format!(
+                    "{}{title}{}",
+                    locale.text("Session preset: ", "对话预设："),
+                    locale.text(" (locked for this thread)", "（当前对话已锁定）")
+                ))
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary);
                 group_items.push(LocalToolbarItem::Menu(menu));
@@ -658,8 +691,8 @@ impl AgentRunContainer {
         vec![LocalToolbarItem::Group(
             LocalToolbarGroup::new(RUN_TOOLBAR_SETUP_GROUP_ID, group_items)
                 .divided(true)
-                .label("Conversation setup")
-                .tooltip("Conversation setup")
+                .label(locale.text("Conversation setup", "对话设置"))
+                .tooltip(locale.text("Conversation setup", "对话设置"))
                 .overflow(LocalToolbarGroupOverflow::Together),
         )]
     }
@@ -735,16 +768,18 @@ pub struct TranscriptContainer;
 
 impl TranscriptContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
+        let locale = workbench.locale();
+        let adapter = AgentRunAdapter::new(locale, false, true, false);
         let container = ManagedAgentContainer::build_local(
             id,
             tekes_ui_controls::composition::ComponentId(11),
             TranscriptSurface::build_content(),
             workbench,
-            AgentRunAdapter::new(false, true, false),
+            adapter,
             false,
         )?;
         Ok(container
-            .title("Conversation")
+            .title(locale.text("Conversation", "对话"))
             .switcher_icon("tekes-side-chat")
             .content_padding(0.0))
     }
@@ -754,16 +789,18 @@ pub struct ComposerContainer;
 
 impl ComposerContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
+        let locale = workbench.locale();
+        let adapter = AgentRunAdapter::new(locale, false, false, true);
         let container = ManagedAgentContainer::build_local(
             id,
             tekes_ui_controls::composition::ComponentId(12),
-            ComposerSurface::build_content(),
+            adapter.composer.content(),
             workbench,
-            AgentRunAdapter::new(false, false, true),
+            adapter,
             false,
         )?;
         Ok(container
-            .title("Composer")
+            .title(locale.text("Composer", "输入消息"))
             .switcher_icon("tekes-send")
             .content_padding(0.0))
     }
@@ -802,7 +839,7 @@ mod tests {
         let flag = opened.clone();
         workbench.set_open_settings_hook(move || flag.set(true));
         assert!(AgentRunContainer::build_toolbar_items(&workbench).is_empty());
-        let mut adapter = AgentRunAdapter::new(false, true, false);
+        let mut adapter = AgentRunAdapter::new(workbench.locale(), false, true, false);
         let mut host = ContentHost::with_actions(TranscriptSurface::build_content()).unwrap();
         adapter.sync_from_workbench(&mut host, &workbench, ResponsiveWidthMode::Expanded);
         assert!(host.get(TRANSCRIPT_RECONNECT_BTN_ID).is_none());

@@ -14,6 +14,23 @@ pub mod summary;
 pub mod tasks_queue;
 pub mod transcript;
 
+/// Display copy for the native workbench. The embedding app owns locale detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentLocale {
+    #[default]
+    En,
+    ZhHans,
+}
+
+impl AgentLocale {
+    pub fn text<'a>(self, en: &'a str, zh: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::ZhHans => zh,
+        }
+    }
+}
+
 pub use artifact::{
     ArtifactIntent, ArtifactTransferStatus, ArtifactViewKind, ArtifactViewModel,
     ArtifactViewerSurface,
