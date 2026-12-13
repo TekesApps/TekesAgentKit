@@ -56,6 +56,8 @@ impl SessionEndpoint for Endpoint {
             "session.prompt",
             "session.create",
             "commands/run",
+            "commands/list",
+            "skills/list",
             "session.fork",
             "session.discard",
             "session.cancel",
@@ -104,6 +106,21 @@ impl SessionEndpoint for Endpoint {
             .lock()
             .unwrap()
             .push((method.into(), payload.clone()));
+        if method == "commands/list" {
+            return Ok(json!({"commands":[{"name":"review","supportsAttachments":false}]}));
+        }
+        if method == "skills/list" {
+            return Ok(json!({"skills":[{"name":"summarize","modelInvocable":true}]}));
+        }
+        if method == "commands/run" {
+            return Ok(match payload["arguments"].as_str() {
+                Some("error") => {
+                    json!({"commandId":"bad","result":{"kind":"error","text":"rejected"}})
+                }
+                Some("missing") => json!({"accepted":true}),
+                _ => json!({"commandId":"receipt","accepted":true}),
+            });
+        }
         if method == "session.search" {
             return Ok(
                 json!({"items":[{"sessionId":"a","snippet":payload["query"],"extra":"retained"}],"hasMore":true}),
@@ -1429,4 +1446,98 @@ async fn headless_search_uses_the_shared_reader_and_preserves_the_run_draft() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].0, "session.search");
     runtime.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn shortcut_selection_is_generation_bound_and_command_is_dispatched_only_on_submit() {
+    let (connector, runtime, controller) = setup().await;
+    let dest = destination("a");
+    controller.edit_text(&dest, "/rev details".into()).unwrap();
+    let capture = || {
+        ShortcutRequest::capture(
+            &controller.snapshot(),
+            ShortcutQuery::inline("/rev details", 4, 4).unwrap(),
+        )
+        .unwrap()
+    };
+    let stale = capture();
+    let row = load_shortcuts(&runtime, &stale, true)
+        .await
+        .unwrap()
+        .remove(0);
+    controller.select(destination("b")).unwrap();
+    controller.select(dest.clone()).unwrap();
+    assert!(
+        controller
+            .apply_shortcut(&stale, &row.resolution, false)
+            .is_err()
+    );
+    assert!(
+        matches!(controller.snapshot().draft.compile(true).unwrap(),SubmissionPlan::Prompt{display_text,..} if display_text=="/rev details")
+    );
+    controller
+        .apply_shortcut(&capture(), &row.resolution, false)
+        .unwrap();
+    assert_eq!(controller.snapshot().draft.text, " details");
+    assert!(
+        !connector
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "commands/run")
+    );
+    let ticket = controller.prepare(&dest, PromptMode::Queue).unwrap();
+    controller.dispatch(ticket, None).await.unwrap();
+    assert_eq!(
+        controller.snapshot().submissions[0].phase,
+        SubmissionPhase::Admitted
+    );
+    let calls = connector.requests.lock().unwrap().clone();
+    let submitted: Vec<_> = calls.iter().filter(|(m, _)| m == "commands/run").collect();
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(submitted[0].1["arguments"], "details");
+    assert_eq!(submitted[0].1["sessionId"], "a");
+    assert_eq!(submitted[0].1["name"], "review");
+    runtime.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn shortcut_failures_do_not_duplicate_submission_or_drop_the_original_draft() {
+    for (command, args, phase) in [
+        ("removed", "text", SubmissionPhase::Failed),
+        ("review", "error", SubmissionPhase::Unknown),
+        ("review", "missing", SubmissionPhase::Unknown),
+    ] {
+        let (connector, runtime, controller) = setup().await;
+        let dest = destination("a");
+        let draft = ComposerDraft {
+            text: args.into(),
+            artifacts: vec![ComposerArtifact::Command {
+                id: "command".into(),
+                name: command.into(),
+                supports_attachments: false,
+            }],
+            ..Default::default()
+        };
+        controller.edit(&dest, draft.clone()).unwrap();
+        let ticket = controller.prepare(&dest, PromptMode::Queue).unwrap();
+        assert!(controller.dispatch(ticket, None).await.is_err());
+        assert_eq!(controller.snapshot().submissions[0].phase, phase);
+        assert_eq!(controller.snapshot().draft, draft);
+        if phase == SubmissionPhase::Unknown {
+            assert!(controller.prepare(&dest, PromptMode::Queue).is_err());
+        }
+        assert_eq!(
+            connector
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == "commands/run")
+                .count(),
+            usize::from(command == "review")
+        );
+        runtime.stop().await.unwrap();
+    }
 }

@@ -1589,3 +1589,383 @@ async fn chinese_clean_start_localizes_mounted_actions_and_preserves_project_nam
         });
     }
 }
+
+#[test]
+fn shortcut_overlay_preserves_both_editor_mounts_and_defers_to_ime() {
+    use tekes_agent_components_ui::{
+        AgentLocale, ComposerSurface,
+        shortcuts::{PaletteKey, SHORTCUT_PANEL, SHORTCUT_SEARCH, ShortcutLayer},
+    };
+    use tekes_ui_controls::ControlKey;
+    let (_rt, _endpoint, binding, _wb) = setup_workbench();
+    for formatted in [false, true] {
+        let mut surface = ComposerSurface::new();
+        surface.set_format_composer_text(formatted);
+        let mut host = ContentHost::with_actions(ShortcutLayer::wrap(surface.content())).unwrap();
+        surface.sync(
+            &mut host,
+            &binding.run_snapshot(),
+            ResponsiveWidthMode::Expanded,
+        );
+        let mut text = TestTextBackend::new();
+        let rect = Rect::new(0., 0., 580., 480.);
+        let mut render = |host: &mut ContentHost| {
+            host.render(
+                &mut Scene::new(),
+                &mut text,
+                rect,
+                rect,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+        };
+        render(&mut host);
+        let editor = host.get(COMPOSER_EDITOR_ID).unwrap();
+        let original = (editor.mount_identity(), editor.frame());
+        host.focus(Some(COMPOSER_EDITOR_ID), true);
+        host.event(&ContentEvent::Commit {
+            text: "/".into(),
+            replacement: None,
+        });
+        ShortcutLayer::open(&mut host, AgentLocale::En, false);
+        ShortcutLayer::show(&mut host, &[], None, true, "Loading…");
+        render(&mut host);
+        let editor = host.get(COMPOSER_EDITOR_ID).unwrap();
+        assert_eq!(original, (editor.mount_identity(), editor.frame()));
+        assert_eq!(host.focused(), Some(COMPOSER_EDITOR_ID));
+        host.event(&ContentEvent::Key {
+            key: ControlKey::Down,
+            down: true,
+        });
+        assert_eq!(ShortcutLayer::take_key(&host), Some(PaletteKey::Down));
+        host.event(&ContentEvent::Preedit {
+            text: "ni".into(),
+            selection: 2..2,
+            clauses: std::iter::once(0..2).collect(),
+            replacement: None,
+        });
+        assert!(ComposerSurface::composing(&host));
+        host.event(&ContentEvent::Key {
+            key: ControlKey::Enter,
+            down: true,
+        });
+        assert!(ShortcutLayer::take_key(&host).is_none());
+        host.event(&ContentEvent::Commit {
+            text: "你".into(),
+            replacement: None,
+        });
+        ShortcutLayer::close(&mut host, false);
+        ShortcutLayer::open(&mut host, AgentLocale::En, true);
+        ShortcutLayer::show(&mut host, &[], None, false, "No matches");
+        render(&mut host);
+        assert!(host.get(SHORTCUT_PANEL).unwrap().frame().size.height > 0.);
+        assert!(host.focus(Some(SHORTCUT_SEARCH), true));
+        assert_eq!(ComposerSurface::editor_source(&host), Some("/你"));
+        use tekes_ui_controls::{TextEditCommand as Edit, composition::ContentKeyEvent};
+        // Native editing callbacks finish as a single key only after the input
+        // context has had its chance. No pre-finish row action or double delivery.
+        ShortcutLayer::show(&mut host, &[], None, true, "Loading…");
+        render(&mut host);
+        for (id, (code, chars, key, command, expected)) in [
+            (
+                126,
+                "\u{f700}",
+                ControlKey::Up,
+                Edit::MoveUp,
+                PaletteKey::Up,
+            ),
+            (
+                125,
+                "\u{f701}",
+                ControlKey::Down,
+                Edit::MoveDown,
+                PaletteKey::Down,
+            ),
+            (
+                48,
+                "\t",
+                ControlKey::Tab { reverse: false },
+                Edit::InsertTab,
+                PaletteKey::Complete,
+            ),
+            (
+                36,
+                "\r",
+                ControlKey::Enter,
+                Edit::InsertNewline,
+                PaletteKey::Accept,
+            ),
+            (
+                53,
+                "\u{1b}",
+                ControlKey::Escape,
+                Edit::CancelOperation,
+                PaletteKey::Escape,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, keys)| (index as u64 + 1, keys))
+        {
+            host.event(&ContentEvent::TextKeyStart {
+                id,
+                key: ContentKeyEvent {
+                    key: Some(key),
+                    down: true,
+                    repeat: false,
+                    native_code: code,
+                    modifiers: Default::default(),
+                    characters: chars.into(),
+                    characters_ignoring_modifiers: chars.into(),
+                },
+                composing: false,
+            });
+            host.event(&ContentEvent::TextCommand(command));
+            assert!(ShortcutLayer::take_key(&host).is_none());
+            host.event(&ContentEvent::TextKeyEnd {
+                id,
+                input_context_consumed: false,
+            });
+            assert_eq!(ShortcutLayer::take_key(&host), Some(expected));
+            assert!(ShortcutLayer::take_key(&host).is_none());
+        }
+
+        ShortcutLayer::close(&mut host, true);
+        assert_eq!(host.focused(), Some(COMPOSER_EDITOR_ID));
+        host.event(&ContentEvent::Commit {
+            text: "/".into(),
+            replacement: None,
+        });
+        assert_eq!(ComposerSurface::editor_source(&host), Some("/你/"));
+        assert_eq!(
+            host.get(COMPOSER_EDITOR_ID).unwrap().mount_identity(),
+            original.0
+        );
+    }
+}
+
+#[test]
+fn shortcut_file_lookup_does_not_navigate_or_search_in_the_files_panel() {
+    use tekes_agent_presentation::{ShortcutQuery, ShortcutRequest, ShortcutTrigger};
+    use tekes_agent_ui_bindings::{DeterministicWorkspaceEndpoint, WorkspaceBinding};
+    let (runtime, _endpoint, binding, _wb) = setup_workbench();
+    let ws = WorkspaceBinding::new(
+        "desk",
+        Arc::new(DeterministicWorkspaceEndpoint::new("desk")),
+        runtime.handle().clone(),
+        AppHostWakeHub::new(),
+    );
+    ws.set_file_search_query("README".into());
+    let before = (ws.current_dir(), ws.file_search_query());
+    for query in ["src/", "lib.rs"] {
+        let found = runtime.block_on(ws.shortcut_files(query)).unwrap();
+        assert!(found.iter().any(|e| e.path == "src/lib.rs"));
+        assert_eq!((ws.current_dir(), ws.file_search_query()), before);
+    }
+    assert!(runtime.block_on(ws.shortcut_files("../")).is_err());
+    let request = ShortcutRequest::capture(
+        &binding.run_snapshot(),
+        ShortcutQuery {
+            trigger: ShortcutTrigger::Plus,
+            text: "/".into(),
+            range: None,
+        },
+    )
+    .unwrap();
+    let mut discovery = binding.discover_shortcuts(request, Some(ws));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while discovery.pending > 0 && std::time::Instant::now() < deadline {
+        discovery.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(discovery.pending, 0);
+    assert!(discovery.failures.is_empty(), "{:?}", discovery.failures);
+}
+
+#[test]
+fn shortcut_idle_poll_preserves_mounted_run_send_pointer_and_accessibility_geometry() {
+    use tekes_agent_components_ui::shortcuts::{SHORTCUT_PANEL, ShortcutLayer};
+    let (_rt, _endpoint, binding, wb) = setup_workbench();
+    binding.set_draft_text(
+        &binding.current_destination().unwrap(),
+        "Ordinary draft".into(),
+    );
+    assert!(binding.run_snapshot().can_submit);
+    let mut run = AgentRunContainer::build("agent-run", wb).unwrap();
+    run.with_host(&mut |host| {
+        let mut text = TestTextBackend::new();
+        let area = Rect::new(0., 0., 720., 680.);
+        let mut render = |host: &mut ContentHost| {
+            host.render(
+                &mut Scene::new(),
+                &mut text,
+                area,
+                area,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+        };
+        for paint_between_press_and_release in [false, true] {
+            render(host);
+            assert!(host.get(SHORTCUT_PANEL).is_none());
+            let send = host
+                .semantics()
+                .into_iter()
+                .find(|row| row.id == COMPOSER_SEND_BTN_ID)
+                .unwrap();
+            assert_eq!(send.semantics.name, "Send");
+            assert!(!send.semantics.disabled);
+            let point = send.visible.unwrap().center();
+            let geometry = host.geometry_snapshot().unwrap();
+            // The mounted adapter polls before rendering and after every native delivery,
+            // including moves, down and up that carry no shortcut key.
+            assert!(ShortcutLayer::take_key(host).is_none());
+            assert!(geometry.is_current());
+            assert_eq!(host.pointer_hit_test(point), Some(COMPOSER_SEND_BTN_ID));
+            let down = host.event(&ContentEvent::PointerDown(point));
+            assert!(down.consumed && down.capture_pointer);
+            assert!(ShortcutLayer::take_key(host).is_none());
+            if paint_between_press_and_release {
+                render(host);
+            }
+            let up = host.event(&ContentEvent::PointerUp(point));
+            assert!(up.activated);
+            let records = host.drain_action_records();
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r.action.target == COMPOSER_SEND_BTN_ID
+                        && matches!(r.action.kind, ContentActionKind::Activate))
+                    .count(),
+                1
+            );
+        }
+    });
+}
+
+#[test]
+fn shortcut_click_then_immediate_multiline_typing_cannot_restore_the_old_trigger() {
+    use tekes_agent_components_ui::{
+        AgentLocale, ComposerIntent, ComposerSurface, shortcuts::ShortcutLayer,
+    };
+    use tekes_agent_presentation::{ShortcutDescriptor, ShortcutRequest, ShortcutResolution};
+    use tekes_ui_controls::{
+        ControlKey, ExternalSelection,
+        composition::{ContentKeyEvent, InputModifiers},
+    };
+    for formatted in [false, true] {
+        let (_rt, _endpoint, binding, _wb) = setup_workbench();
+        let mut surface = ComposerSurface::new();
+        surface.set_format_composer_text(formatted);
+        let mut host = ContentHost::with_actions(ShortcutLayer::wrap(surface.content())).unwrap();
+        let snapshot = binding.run_snapshot();
+        surface.sync(&mut host, &snapshot, ResponsiveWidthMode::Expanded);
+        let area = Rect::new(0., 0., 720., 480.);
+        let mut text = TestTextBackend::new();
+        let mut paint = |host: &mut ContentHost| {
+            host.render(
+                &mut Scene::new(),
+                &mut text,
+                area,
+                area,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+        };
+        paint(&mut host);
+        assert!(host.focus(Some(COMPOSER_EDITOR_ID), true));
+        let mount = host.get(COMPOSER_EDITOR_ID).unwrap().mount_identity();
+        host.event(&ContentEvent::Commit {
+            text: "@project-brief".into(),
+            replacement: None,
+        });
+        let records = host.drain_action_records();
+        let edits = surface.handle_actions(&host, &snapshot, &records);
+        let [ComposerIntent::EditText { destination, text }] = edits.as_slice() else {
+            panic!("missing inline edit")
+        };
+        binding.set_draft_text(destination, text.clone());
+        let snapshot = binding.run_snapshot();
+        let request =
+            ShortcutRequest::capture(&snapshot, ShortcutLayer::inline(&host).unwrap()).unwrap();
+        let row = ShortcutDescriptor {
+            title: "project-brief.md".into(),
+            detail: String::new(),
+            resolution: ShortcutResolution::File {
+                path: "project-brief.md".into(),
+                directory: false,
+            },
+            unavailable: None,
+        };
+        ShortcutLayer::open(&mut host, AgentLocale::En, false);
+        ShortcutLayer::show(&mut host, std::slice::from_ref(&row), Some(0), false, "");
+        paint(&mut host);
+        let point = host
+            .semantics()
+            .into_iter()
+            .find(|n| n.semantics.name == row.title)
+            .unwrap()
+            .visible
+            .unwrap()
+            .center();
+        host.event(&ContentEvent::PointerDown(point));
+        host.event(&ContentEvent::PointerUp(point));
+        let records = host.drain_action_records();
+        assert_eq!(
+            records.iter().find_map(|r| ShortcutLayer::row(&host, r)),
+            Some(0)
+        );
+        ShortcutLayer::close(&mut host, true);
+        let caret = binding
+            .controller()
+            .apply_shortcut(&request, &row.resolution, false)
+            .unwrap();
+        let accepted = binding.run_snapshot();
+        surface.sync_editor_source(&mut host, &accepted, ExternalSelection::Set(caret..caret));
+        assert!(
+            surface
+                .handle_actions(&host, &snapshot, &records)
+                .is_empty()
+        );
+        assert_eq!(host.focused(), Some(COMPOSER_EDITOR_ID));
+        assert_eq!(
+            host.get(COMPOSER_EDITOR_ID).unwrap().mount_identity(),
+            mount
+        );
+        // No layout or editor click occurs between the row release and these inputs.
+        for event in [
+            ContentEvent::Commit {
+                text: "Desktop **draft**".into(),
+                replacement: None,
+            },
+            ContentEvent::KeyInput(ContentKeyEvent {
+                key: Some(ControlKey::Enter),
+                down: true,
+                repeat: false,
+                modifiers: InputModifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                native_code: 36,
+                characters: "\r".into(),
+                characters_ignoring_modifiers: "\r".into(),
+            }),
+            ContentEvent::Commit {
+                text: "second line".into(),
+                replacement: None,
+            },
+        ] {
+            host.event(&event);
+            let records = host.drain_action_records();
+            let edits = surface.handle_actions(&host, &binding.run_snapshot(), &records);
+            let [ComposerIntent::EditText { destination, text }] = edits.as_slice() else {
+                panic!("unexpected input {edits:?}")
+            };
+            binding.set_draft_text(destination, text.clone());
+        }
+        let final_snapshot = binding.run_snapshot();
+        assert_eq!(final_snapshot.draft.text, "Desktop **draft**\nsecond line");
+        assert_eq!(final_snapshot.draft.artifacts, accepted.draft.artifacts);
+        assert_eq!(final_snapshot.draft.artifacts.len(), 1);
+    }
+}

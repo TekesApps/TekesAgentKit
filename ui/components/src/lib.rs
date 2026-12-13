@@ -8,6 +8,7 @@ pub mod ids;
 pub mod layout_mode;
 pub mod settings;
 pub mod shell;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod sidechat;
 pub mod summary;

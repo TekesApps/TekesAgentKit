@@ -1,8 +1,10 @@
 //! Core Agent Run containers (`AgentRunContainer` combining Transcript + Composer,
 //! plus split `TranscriptContainer` and `ComposerContainer` for custom layouts).
 
+mod shortcuts;
 use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
+use tekes_agent_components_ui::shortcuts::{SHORTCUT_LAYER, ShortcutLayer};
 use tekes_agent_components_ui::{
     COMPOSER_CARD_ID, COMPOSER_EDITOR_ID, ComposerIntent, ComposerSurface, DraftProjectBarModel,
     DraftProjectOption, DraftSessionPresetBarModel, DraftSessionPresetOption,
@@ -36,6 +38,7 @@ struct AgentRunAdapter {
     preview: Option<tekes_agent_ui_bindings::HistoryPreview>,
     preview_renderer: Option<u64>,
     composer: ComposerSurface,
+    palette: shortcuts::Palette,
     has_toolbar: bool,
     transcript_only: bool,
     composer_only: bool,
@@ -53,6 +56,7 @@ impl AgentRunAdapter {
             preview: None,
             preview_renderer: None,
             composer: ComposerSurface::localized(locale),
+            palette: shortcuts::Palette::default(),
             has_toolbar,
             transcript_only,
             composer_only,
@@ -313,15 +317,37 @@ impl AgentContainerAdapter for AgentRunAdapter {
             if self.composer.needs_focus_after_layout() {
                 workbench.notify_wakes();
             }
+            let shortcuts = host.get(SHORTCUT_LAYER).is_some();
             ComposerSurface::set_file_picker_available(
                 host,
-                workbench.has_local_file_picker() && snapshot.selection.is_some(),
+                (workbench.has_local_file_picker() || shortcuts) && snapshot.selection.is_some(),
             );
+            if shortcuts
+                && let Some(button) = host
+                    .get_mut(tekes_agent_components_ui::COMPOSER_ATTACH_BTN_ID)
+                    .and_then(|c| c.component_mut::<tekes_ui_controls::composition::Button>())
+            {
+                button.set_accessible_name(Some(
+                    workbench
+                        .locale()
+                        .text(
+                            "Add attachments, commands or references",
+                            "添加附件、命令或引用",
+                        )
+                        .to_owned(),
+                ));
+            }
         }
     }
 
     fn drain_deferred_intents(&mut self, host: &mut ContentHost, workbench: &SharedAgentWorkbench) {
         self.composer.restore_focus_after_layout(host);
+        if !self.transcript_only
+            && let Some(run) = workbench.run_binding()
+        {
+            self.palette
+                .observe(host, workbench, &run, &mut self.composer, &[]);
+        }
         if self.composer_only {
             return;
         }
@@ -437,6 +463,8 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     run.retry_attachment(dest, id);
                 }
             }
+            self.palette
+                .observe(host, workbench, &run, &mut self.composer, &records);
             for intent in self.composer.handle_actions(host, &snapshot, &records) {
                 match intent {
                     ComposerIntent::EditText { destination, text } => {
@@ -455,7 +483,11 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     } => run.cancel_scope_at_epoch(connection_epoch, &scope),
                     ComposerIntent::Reconnect => run.reconnect(),
                     ComposerIntent::PickFileReference { destination } => {
-                        workbench.pick_composer_files(destination);
+                        if host.get(SHORTCUT_LAYER).is_some() {
+                            self.palette.toggle(host, workbench, &run);
+                        } else {
+                            workbench.pick_composer_files(destination);
+                        }
                     }
                     ComposerIntent::RemoveArtifact {
                         destination,
@@ -642,7 +674,7 @@ impl AgentRunContainer {
         let container = ManagedAgentContainer::build_local(
             id,
             RUN_CONTAINER_SHELL_ID,
-            root,
+            ShortcutLayer::wrap(root),
             workbench.clone(),
             adapter,
             true,
@@ -931,7 +963,7 @@ impl ComposerContainer {
         let container = ManagedAgentContainer::build_local(
             id,
             tekes_ui_controls::composition::ComponentId(12),
-            adapter.composer.content(),
+            ShortcutLayer::wrap(adapter.composer.content()),
             workbench.clone(),
             adapter,
             false,

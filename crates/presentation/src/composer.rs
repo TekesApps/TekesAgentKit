@@ -296,6 +296,8 @@ impl PreparedAttachmentFacts {
 }
 #[derive(Clone, Debug)]
 pub struct PreparedSubmission {
+    pub(crate) skill_ids: Vec<String>,
+    pub(crate) catalog_epoch: u64,
     pub(crate) id: String,
     pub(crate) destination: ComposerDestination,
     pub(crate) plan: SubmissionPlan,
@@ -679,6 +681,14 @@ impl PresentationStore {
             message: None,
             reconciled: false,
         };
+        let skill_ids = draft
+            .artifacts
+            .iter()
+            .filter_map(|a| match a {
+                ComposerArtifact::Skill { skill_id, .. } => Some(skill_id.clone()),
+                _ => None,
+            })
+            .collect();
         self.submissions.insert(
             id.clone(),
             SubmissionRecord {
@@ -706,6 +716,8 @@ impl PresentationStore {
         self.advance_context(&destination);
         self.event(state);
         Ok(PreparedSubmission {
+            skill_ids,
+            catalog_epoch: authority.connection_epoch,
             id,
             destination,
             plan,

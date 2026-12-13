@@ -691,6 +691,59 @@ impl WorkspaceBinding {
         self.navigate_to_dir(&parent)
     }
 
+    /// Independent lookup against the mounted project. No changes to the Files panel.
+    pub async fn shortcut_files(
+        &self,
+        query: &str,
+    ) -> tekes_agent_contract::Result<Vec<tekes_agent_contract::WorkspaceFileEntry>> {
+        let id = self.workspace_id();
+        let (method, payload) = if query.is_empty() || query.ends_with('/') {
+            let dir = query.trim_end_matches('/');
+            tekes_agent_contract::require(
+                !query.starts_with('/') && !dir.split('/').any(|s| s == ".."),
+                "expected a workspace-relative directory",
+            )?;
+            (
+                WorkspaceMethod::FilesList,
+                json!({"workspaceId":id,"path":dir,"limit":2000}),
+            )
+        } else {
+            (
+                WorkspaceMethod::FilesSearch,
+                json!({"workspaceId":id,"query":query}),
+            )
+        };
+        let response = self
+            .endpoint
+            .call(
+                method,
+                payload,
+                &format!("shortcut-{}", uuid::Uuid::new_v4()),
+            )
+            .await?;
+        let listing: WorkspaceFileListing = serde_json::from_value(response)?;
+        tekes_agent_contract::require(
+            listing.workspace_id == id,
+            "workspace changed during reference lookup",
+        )?;
+        let hidden = self.show_hidden();
+        Ok(listing
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                matches!(entry.kind.as_str(), "file" | "directory")
+                    && !entry.path.is_empty()
+                    && !entry.path.starts_with('/')
+                    && !entry.path.contains(['\n', '\r', '"'])
+                    && entry.path.split('/').all(|part| {
+                        !part.is_empty() && part != ".." && (hidden || !part.starts_with('.'))
+                    })
+                    && (hidden || !entry.hidden)
+            })
+            .take(8)
+            .collect())
+    }
+
     pub fn browse_current_dir_blocking(&self) -> tekes_agent_contract::Result<()> {
         let (conn_id, ws_id, dir_path, browse_gen) = {
             let mut g = self.state.lock().expect("ws lock");

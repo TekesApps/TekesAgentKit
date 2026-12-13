@@ -699,10 +699,7 @@ impl ComposerSurface {
             min: 28.0,
             max: 140.0,
         };
-        let placeholder = self.locale.text(
-            "Describe what you want Tekes to do...",
-            "告诉 Tekes 你想做什么…",
-        );
+        let placeholder = self.locale.text("Ask Tekes…", "告诉 Tekes 你想做什么…");
         if formatted {
             let mut field = MarkdownEditorContent::new(key, 1, source)
                 .expect("composer storage keys are nonempty")
@@ -1103,6 +1100,74 @@ impl ComposerSurface {
         self.sync_with_draft_projects(host, snapshot, None, width_mode);
     }
 
+    /// Apply a controlled source edit to the mounted editor and its delivered-text
+    /// baseline together. Inline completion must do this before the next key,
+    /// which can arrive before the next layout pass.
+    pub fn sync_editor_source(
+        &mut self,
+        host: &mut ContentHost,
+        snapshot: &RunSnapshot,
+        selection: ExternalSelection,
+    ) {
+        if self.selected.as_ref() != snapshot.selection.as_ref().map(|s| &s.destination) {
+            return;
+        }
+        if let Some(field) = host
+            .get_mut(COMPOSER_EDITOR_ID)
+            .and_then(|c| c.component_mut::<TextFieldContent>())
+            && !field.composing()
+            && field.text() != snapshot.draft.text
+        {
+            let baseline = field.input().external_baseline();
+            self.synced_rev = self.synced_rev.saturating_add(1).max(1);
+            let result = field.apply_external_value(
+                &baseline,
+                &DraftRevision {
+                    identity: self
+                        .selected
+                        .as_ref()
+                        .map(ComposerDestination::storage_key)
+                        .unwrap_or_else(|| "none".to_owned()),
+                    version: self.synced_rev,
+                    payload: snapshot.draft.text.clone(),
+                },
+                selection,
+                ExternalUndo::Transaction,
+            );
+            if matches!(result, ExternalValueResult::Applied { .. }) {
+                self.committed_text = field.text().to_owned();
+            }
+        } else if let Some(field) = host
+            .get_mut(COMPOSER_EDITOR_ID)
+            .and_then(|node| node.component_mut::<MarkdownEditorContent>())
+            && !field.is_composing()
+            && field.source() != snapshot.draft.text
+            && field.source() == self.committed_text
+        {
+            // A send can clear the draft in the same event batch as its last edit.
+            // Acknowledge only the previously delivered source before applying that clear.
+            let v = field.version();
+            if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
+                &v,
+                &self.committed_text,
+                v.revision() + 1,
+                ExternalSelection::Preserve,
+                ExternalUndo::Preserve,
+            ) {
+                let v = field.version();
+                if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
+                    &v,
+                    &snapshot.draft.text,
+                    v.revision() + 1,
+                    selection,
+                    ExternalUndo::Transaction,
+                ) {
+                    self.committed_text = field.source().to_owned();
+                }
+            }
+        }
+    }
+
     pub fn sync_with_draft_projects(
         &mut self,
         host: &mut ContentHost,
@@ -1186,57 +1251,7 @@ impl ComposerSurface {
             self.committed_text = Self::editor_source(host).unwrap_or_default().to_owned();
         }
 
-        if let Some(field) = host
-            .get_mut(COMPOSER_EDITOR_ID)
-            .and_then(|c| c.component_mut::<TextFieldContent>())
-            && !field.composing()
-            && field.text() != snapshot.draft.text
-        {
-            let baseline = field.input().external_baseline();
-            self.synced_rev = self.synced_rev.saturating_add(1).max(1);
-            let _ = field.apply_external_value(
-                &baseline,
-                &DraftRevision {
-                    identity: destination
-                        .as_ref()
-                        .map(ComposerDestination::storage_key)
-                        .unwrap_or_else(|| "none".to_owned()),
-                    version: self.synced_rev,
-                    payload: snapshot.draft.text.clone(),
-                },
-                ExternalSelection::Preserve,
-                ExternalUndo::Transaction,
-            );
-            self.committed_text = snapshot.draft.text.clone();
-        } else if let Some(field) = host
-            .get_mut(COMPOSER_EDITOR_ID)
-            .and_then(|node| node.component_mut::<MarkdownEditorContent>())
-            && !field.is_composing()
-            && field.source() != snapshot.draft.text
-            && field.source() == self.committed_text
-        {
-            // A send can clear the draft in the same event batch as its last edit.
-            // Acknowledge only the previously delivered source before applying that clear.
-            let v = field.version();
-            if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
-                &v,
-                &self.committed_text,
-                v.revision() + 1,
-                ExternalSelection::Preserve,
-                ExternalUndo::Preserve,
-            ) {
-                let v = field.version();
-                if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
-                    &v,
-                    &snapshot.draft.text,
-                    v.revision() + 1,
-                    ExternalSelection::Preserve,
-                    ExternalUndo::Transaction,
-                ) {
-                    self.committed_text = field.source().to_owned();
-                }
-            }
-        }
+        self.sync_editor_source(host, snapshot, ExternalSelection::Preserve);
 
         self.sync_chips(host, snapshot);
 

@@ -411,6 +411,34 @@ impl RunController {
         self.shared.refresh();
         Ok(())
     }
+    /// Commit text and context together against the original selection, even after A → B → A.
+    pub fn apply_shortcut(
+        &self,
+        expected: &ShortcutRequest,
+        action: &ShortcutResolution,
+        drill: bool,
+    ) -> Result<usize> {
+        let dest = &expected.selection.destination;
+        self.shared.validate_destination(dest)?;
+        let caret = {
+            let mut core = self.shared.core.lock().expect("presentation lock poisoned");
+            self.shared.runtime.inspect(|state| {
+                let mut draft = core.draft(dest);
+                require(
+                    core.selection().as_ref() == Some(&expected.selection)
+                        && state.connection_epoch == expected.epoch
+                        && core.context_revision(dest) == expected.revision
+                        && draft.text == expected.source,
+                    "shortcut destination or draft changed",
+                )?;
+                let caret = action.apply(&mut draft, &expected.query, drill)?;
+                core.edit(dest, draft)?;
+                Ok::<_, Error>(caret)
+            })?
+        };
+        self.shared.refresh();
+        Ok(caret)
+    }
     pub fn edit_text(&self, destination: &ComposerDestination, text: String) -> Result<()> {
         self.shared.validate_destination(destination)?;
         self.shared
@@ -667,6 +695,7 @@ impl RunController {
             if child_parent.is_some() {
                 require(matches!(ticket.plan, SubmissionPlan::Prompt { .. }), "child commands unavailable")?;
             }
+            ticket.recheck_catalog(&self.shared.runtime,&scope).await?;
             let admit = || {
                 if let Some(resolver) = resolver {
                     resolver.validate_dispatch(&self.shared.runtime)?;
@@ -677,9 +706,12 @@ impl RunController {
             let value=match &ticket.plan {
                 SubmissionPlan::Prompt{content,..} if child_parent.is_some() => self.shared.runtime.prompt_child_with_validation(child_parent.expect("child owner"), &scope.session_id, ticket.mode, content.clone(), &ticket.id, admit).await?,
                 SubmissionPlan::Prompt{content,..}=>self.shared.runtime.submit_with_validation(PromptRequest{session_id:scope.session_id.clone(),mode:ticket.mode,content:content.clone(),client_time_zone:None},&ticket.id, admit).await?,
-                SubmissionPlan::Command{name,arguments,attachments}=>self.shared.runtime.call_optional_with_validation("commands/run",json!({"sessionId":scope.session_id,"name":name,"arguments":arguments,"attachments":attachments}),&ticket.id, admit).await?,
+                SubmissionPlan::Command{name,arguments,attachments}=>self.shared.runtime.call_optional_at_epoch_with_validation(ticket.catalog_epoch,"commands/run",json!({"sessionId":scope.session_id,"name":name,"arguments":arguments,"attachments":attachments}),&ticket.id, admit).await?,
             };
             if matches!(ticket.plan,SubmissionPlan::Prompt{..}) {require(value["accepted"]==true,"prompt admission was not confirmed")?;}
+            if matches!(ticket.plan,SubmissionPlan::Command{..}) {
+                shortcut_catalog::check_native_receipt(&value)?;
+            }
             Ok(value)
         }.await;
         completion.finished = true;

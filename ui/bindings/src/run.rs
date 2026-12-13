@@ -1,6 +1,7 @@
 //! UI-friendly bindings over `SessionRuntime`, `RunController`, `ActionablePrompt`,
 //! `SummaryFacts`, and Sidebar session inventory/preferences.
 
+pub mod shortcuts;
 use crate::UiWakeNotifier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
