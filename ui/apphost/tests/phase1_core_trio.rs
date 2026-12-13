@@ -1308,6 +1308,11 @@ fn composer_uses_return_for_send_but_not_for_line_break_or_ime() {
             Palette::from(Theme::LIGHT),
         )
         .unwrap();
+        assert!(
+            host.semantics()
+                .iter()
+                .any(|node| node.semantics.name == "Message input")
+        );
         assert!(host.focus(Some(COMPOSER_EDITOR_ID), true));
         let enter = |shift| {
             ContentEvent::KeyInput(ContentKeyEvent {
@@ -1420,6 +1425,19 @@ fn conversation_and_composer_share_swift_widths_even_when_compact() {
                 Palette::from(Theme::LIGHT),
             )
             .unwrap();
+            let editor = host.get(COMPOSER_EDITOR_ID).unwrap().frame();
+            let send = host.get(COMPOSER_SEND_BTN_ID).unwrap().frame();
+            let add = host.get(COMPOSER_ATTACH_BTN_ID).unwrap().frame();
+            let card = host.get(COMPOSER_CARD_ID).unwrap().frame();
+            assert!(editor.size.width > 0.0 && editor.max_x() <= send.min_x());
+            assert!(send.max_x() <= add.min_x() && add.max_x() <= card.max_x());
+            for action in [send, add] {
+                assert!(
+                    action.size.width >= 28.0 && action.size.height >= 28.0,
+                    "{action:?}"
+                );
+                assert!(action.min_y() >= card.min_y() && action.max_y() <= card.max_y());
+            }
             for id in [TRANSCRIPT_SCROLL_INNER_ID, COMPOSER_CARD_ID] {
                 let frame = host.get(id).unwrap().frame();
                 assert_eq!(frame.size.width, expected, "width={width} id={id:?}");

@@ -55,7 +55,7 @@ pub fn run() {
             (
                 1800,
                 Action::ClickPublished {
-                    label: "输入消息",
+                    label: rt.workbench.locale().composer_label(),
                     secondary: false,
                 },
             ),

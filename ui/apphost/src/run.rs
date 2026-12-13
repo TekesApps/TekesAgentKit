@@ -602,7 +602,13 @@ impl AgentRunContainer {
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary),
             ),
-            LocalToolbarItem::Menu(
+        ];
+        // The legacy four-slot toolbar reserves a disabled placeholder while
+        // loading. A catalog's sole "Default" sentinel has no selectable level.
+        if (!has_model && !workbench.shows_session_preset_control())
+            || (!effort_refs.is_empty() && effort_refs != ["Default"])
+        {
+            group_items.push(LocalToolbarItem::Menu(
                 LocalToolbarMenu::new(
                     RUN_TOOLBAR_EFFORT_CMD,
                     &effort_name,
@@ -615,8 +621,8 @@ impl AgentRunContainer {
                 ))
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary),
-            ),
-        ];
+            ));
+        }
         if workbench.shows_session_preset_control() {
             if run.is_new_thread_draft() {
                 let pbar = build_draft_session_preset_bar(run.as_ref(), workbench.locale());

@@ -23,6 +23,11 @@ pub enum AgentLocale {
 }
 
 impl AgentLocale {
+    /// Accessibility name shared by both composer editors and native host probes.
+    pub fn composer_label(self) -> &'static str {
+        self.text("Message input", "输入消息")
+    }
+
     pub fn text<'a>(self, en: &'a str, zh: &'a str) -> &'a str {
         match self {
             Self::En => en,

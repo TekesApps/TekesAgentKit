@@ -1,8 +1,8 @@
 //! Unified Tekes-aligned Composer & top Run setup toolbar:
 //! - `RunSetupToolbar`: top configuration strip (`Harness`, `Approval`, `Model`, `Effort`)
 //!   with hairline separator, automatically wrapping to 2 compact rows when `< 520px`.
-//! - `ComposerSurface`: single-row pure-input capsule (`+` attach, frameless IME-safe editor,
-//!   `↑`/`■` Send/Stop) with optional context chips & queued-prompt strip.
+//! - `ComposerSurface`: single-row pure-input capsule (frameless IME-safe editor,
+//!   `↑`/`■` Send/Stop, `+` attach) with optional context chips & queued-prompt strip.
 
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
@@ -10,8 +10,8 @@ use crate::ui_helpers::{CONVERSATION_GUTTER, CenteredColumn, card_panel, seconda
 use std::collections::BTreeMap;
 use tekes_agent_presentation::{ComposerArtifact, ComposerDestination, RunScope, RunSnapshot};
 use tekes_ui_controls::{
-    ButtonTextRenderer, ButtonVariant, DraftRevision, ExternalSelection, ExternalUndo,
-    ExternalValueResult, TextSurfacePresentation,
+    ButtonFramePolicy, ButtonTextRenderer, ButtonVariant, DraftRevision, ExternalSelection,
+    ExternalUndo, ExternalValueResult, TextSurfacePresentation,
     composition::{
         Button, Component, ComponentId, Content, ContentActionKind, ContentActionPayload,
         ContentActionRecord, ContentHost, ContentRole, ContentSemantics, ContentTheme,
@@ -361,11 +361,18 @@ impl ComposerInputRow {
             .children
             .iter_mut()
             .map(|c| {
-                if intrinsic {
+                let mut child = if intrinsic {
                     c.measure_intrinsic(text, available)
                 } else {
                     c.measure(text, available)
+                };
+                if c.id() != self.flexible_child {
+                    // Both trailing actions use the same 28 pt hit slot even
+                    // when the Send glyph changes to Stop.
+                    let side = child.size.height.max(28.0);
+                    child.size = Size::new(side, side);
                 }
+                child
             })
             .collect();
         if let Some(i) = self
@@ -688,13 +695,13 @@ impl ComposerSurface {
             let mut field = MarkdownEditorContent::new(key, 1, source)
                 .expect("composer storage keys are nonempty")
                 .with_viewport(viewport)
-                .with_label("输入消息")
+                .with_label(self.locale.composer_label())
                 .with_placeholder(placeholder)
                 .with_submit_policy(TextSubmitPolicy::Enter);
             field.select_source_range(selection.0, selection.1);
             Content::new(COMPOSER_EDITOR_ID, field)
         } else {
-            let mut field = TextFieldContent::multiline("输入消息", source);
+            let mut field = TextFieldContent::multiline(self.locale.composer_label(), source);
             field.set_surface_presentation(TextSurfacePresentation::Content);
             field.show_metadata = false;
             field.viewport = viewport;
@@ -734,10 +741,12 @@ impl ComposerSurface {
         let mut attach_btn = Button::new("+")
             .with_accessible_name(self.locale.text("Add file reference", "添加文件引用"));
         attach_btn.set_variant(ButtonVariant::Panel);
+        attach_btn.set_frame_policy(ButtonFramePolicy::Exact);
         attach_btn.set_transparent_chrome(true);
 
         let mut send_btn = Button::new("↑").with_accessible_name(self.locale.text("Send", "发送"));
         send_btn.set_variant(ButtonVariant::Primary);
+        send_btn.set_frame_policy(ButtonFramePolicy::Exact);
 
         let input_row = Content::new(
             COMPOSER_INPUT_ROW_ID,
@@ -745,9 +754,9 @@ impl ComposerSurface {
                 Spacing::Tight.value(),
                 COMPOSER_EDITOR_ID,
                 vec![
-                    Content::new(COMPOSER_ATTACH_BTN_ID, attach_btn),
                     self.make_editor(false, "none", "", (0, 0)),
                     Content::new(COMPOSER_SEND_BTN_ID, send_btn),
+                    Content::new(COMPOSER_ATTACH_BTN_ID, attach_btn),
                 ],
             ),
         );
@@ -759,7 +768,7 @@ impl ComposerSurface {
         let card = card_panel(
             COMPOSER_CARD_ID,
             card_body,
-            Insets::new(6.0, 10.0, 6.0, 10.0),
+            Insets::new(6.0, 6.0, 6.0, 20.0),
         );
 
         let draft_project_slot = Content::new(
@@ -1155,12 +1164,12 @@ impl ComposerSurface {
             host.reorder(
                 COMPOSER_INPUT_ROW_ID,
                 &[
-                    COMPOSER_ATTACH_BTN_ID,
                     COMPOSER_EDITOR_ID,
                     COMPOSER_SEND_BTN_ID,
+                    COMPOSER_ATTACH_BTN_ID,
                 ],
             )
-            .expect("composer input row has attach, editor and send controls");
+            .expect("composer input row has editor, send and attach controls");
             self.selected = destination.clone();
             self.committed_text = Self::editor_source(host).unwrap_or_default().to_owned();
         }
