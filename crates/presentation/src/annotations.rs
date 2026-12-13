@@ -78,6 +78,105 @@ pub fn annotation_input_presentation(text: &str) -> Option<AnnotationInputPresen
     })
 }
 
+/// Display fields from a known composer envelope. The journal and submission keep
+/// the original text, including metadata needed for replay and reconciliation.
+pub struct PresentedUserInput<'a> {
+    pub text: String,
+    pub files: Vec<&'a str>,
+    pub annotations: Vec<ComposerAnnotation>,
+}
+
+pub fn presented_user_input(mut raw: &str) -> Option<PresentedUserInput<'_>> {
+    let mut files = Vec::new();
+    if let Some(rest) = raw.strip_prefix("<user_references>\n") {
+        let (lines, tail) = rest.split_once("\n</user_references>")?;
+        for line in lines.split('\n') {
+            let path = line.strip_prefix("- Workspace file: ")?;
+            if path.trim().is_empty() {
+                return None;
+            }
+            files.push(path);
+        }
+        raw = if tail.is_empty() {
+            ""
+        } else {
+            tail.strip_prefix("\n\n")?
+        };
+    }
+    if !files.is_empty() && !raw.starts_with("<user_annotations>") {
+        return Some(PresentedUserInput {
+            text: raw.into(),
+            files,
+            annotations: vec![],
+        });
+    }
+    let input = annotation_input_presentation(raw)?;
+    Some(PresentedUserInput {
+        text: input.text,
+        annotations: input.annotations,
+        files,
+    })
+}
+
+fn compact_title(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(40)
+        .collect()
+}
+
+/// Replace only the kernel's deterministic seed, proven by both the initial
+/// title event and the first authored prompt. Keep inventory-only titles and
+/// renames authoritative until history can prove this is a composer envelope.
+pub fn session_display_title(
+    projection: &tekes_agent_session::SessionProjection,
+    title: String,
+) -> String {
+    if !(title.starts_with("<user_annotations> ") || title.starts_with("<user_references> "))
+        || !projection.entries.get(&0).is_some_and(|entry| {
+            entry.event.kind == "session/title" && entry.event.data["title"] == title
+        })
+    {
+        return title;
+    }
+    let Some(input) = projection.entries.values().find(|entry| {
+        entry.event.kind == "user/message"
+            && entry.is_model_only != Some(true)
+            && entry.event.data["source"]["kind"]
+                .as_str()
+                .is_none_or(|kind| kind == "user")
+    }) else {
+        return title;
+    };
+    let raw = crate::transcript::journal_user_text(&input.event.data);
+    if compact_title(&raw) != title {
+        return title;
+    }
+    let Some(input) = presented_user_input(&raw) else {
+        return title;
+    };
+    if !input.text.trim().is_empty() {
+        return compact_title(&input.text);
+    }
+    if let Some(comment) = input
+        .annotations
+        .iter()
+        .find(|a| !a.comment.trim().is_empty())
+    {
+        return compact_title(&comment.comment);
+    }
+    if let Some(quote) = input.annotations.first() {
+        return format!("“{}”", compact_title(&quote.excerpt));
+    }
+    input
+        .files
+        .first()
+        .map(|path| compact_title(path.rsplit('/').next().unwrap_or(path)))
+        .unwrap_or(title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +258,67 @@ mod tests {
             "  unchanged  "
         );
     }
+    #[test]
+    fn file_references_roundtrip_alone_and_with_quotes_without_hiding_unknown_syntax() {
+        let path = "/tmp/one two.md";
+        let mut draft = ComposerDraft {
+            artifacts: vec![crate::ComposerArtifact::Reference {
+                id: "file".into(),
+                path: Some(path.into()),
+                mention: None,
+                excerpt: None,
+            }],
+            ..Default::default()
+        };
+        for with_quote in [false, true] {
+            if with_quote {
+                draft.annotations.push(annotation());
+                draft.text = "read this".into();
+            }
+            let SubmissionPlan::Prompt { content, .. } = draft.compile(false).unwrap() else {
+                panic!()
+            };
+            let raw = content[0]["text"].as_str().unwrap();
+            let display = presented_user_input(raw).unwrap();
+            assert_eq!(display.files, [path]);
+            assert_eq!(display.text, draft.text);
+            assert_eq!(display.annotations, draft.annotations);
+            assert!(presented_user_input(&raw.replace("Workspace file:", "Unknown:")).is_none());
+            if with_quote {
+                assert!(presented_user_input(&raw.replace("version 1", "version 9")).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn quote_only_seed_uses_marked_excerpt_and_does_not_mask_a_rename_or_invalid_prompt() {
+        let mut quote = annotation();
+        quote.comment.clear();
+        let raw = compile_annotation_input("", &[quote]).unwrap();
+        let seed = "<user_annotations> AgentKit annotation c";
+        let mut session = tekes_agent_session::SessionProjection::default();
+        let event = |kind, seq, data| {
+            serde_json::from_value(serde_json::json!({
+                "event": { "type":kind, "time":0, "seq":seq, "data":data }
+            }))
+            .unwrap()
+        };
+        session.entries.insert(
+            0,
+            event("session/title", 0, serde_json::json!({"title":seed})),
+        );
+        session
+            .entries
+            .insert(1, event("user/message", 1, serde_json::json!({"text":raw})));
+        let title = session_display_title(&session, seed.into());
+        assert!(title.starts_with("“中文 👩🏽‍💻") && title.ends_with('”'));
+        let renamed = "<user_annotations> my own title";
+        assert_eq!(session_display_title(&session, renamed.into()), renamed);
+        session.entries.get_mut(&1).unwrap().event.data["text"] =
+            serde_json::json!(raw.replace("version 1", "version 9"));
+        assert_eq!(session_display_title(&session, seed.into()), seed);
+    }
+
     #[test]
     fn old_web_history_is_migrated_to_the_public_dto_without_a_client_parser() {
         let a = annotation();

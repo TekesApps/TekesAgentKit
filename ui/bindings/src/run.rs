@@ -1477,7 +1477,9 @@ impl RunWorkbenchBinding {
             {
                 return Some(rename.title);
             }
-            Some(title)
+            Some(tekes_agent_presentation::session_display_title(
+                projection, title,
+            ))
         })
     }
 
@@ -3581,7 +3583,11 @@ impl RunWorkbenchBinding {
                     .map_or_else(
                         || {
                             auth_title
-                                .map(|(title, _)| title)
+                                .map(|(title, _)| {
+                                    tekes_agent_presentation::session_display_title(
+                                        projection, title,
+                                    )
+                                })
                                 .unwrap_or_else(|| "New conversation".to_owned())
                         },
                         |pending| pending.title.clone(),

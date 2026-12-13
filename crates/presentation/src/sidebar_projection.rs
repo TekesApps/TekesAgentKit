@@ -473,6 +473,7 @@ pub fn project_sidebar_with_search(
                 summary,
                 projection.projections.get("title").map(|v| &v.value),
             );
+            let title = crate::session_display_title(projection, title);
             let (mut folder_key, mut folder_label, cwd) =
                 resolve_session_folder(source.store, session_id, projection, summary);
             folder_key.endpoint_id = endpoint_id.to_owned();

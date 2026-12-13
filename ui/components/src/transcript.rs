@@ -9,6 +9,7 @@ use crate::ui_helpers::{
     CONVERSATION_GUTTER, CenteredColumn, UserBubble, card_panel, icon_button, label_text,
     secondary_icon_row, secondary_text,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use tekes_agent_presentation::{
     ActionablePrompt, ConnectionPhase, RunScope, RunSnapshot, TranscriptDocument,
@@ -957,7 +958,12 @@ impl TranscriptSurface {
     }
 
     fn sync_turns(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot, dest_key: &str) {
-        let turns = collect_turn_models(snapshot, &self.search_query, self.show_reasoning);
+        let turns = collect_turn_models(
+            snapshot,
+            &self.search_query,
+            self.show_reasoning,
+            self.locale,
+        );
         let reading_key = format!("transcript:{dest_key}:q:{}", self.search_query);
 
         let mut desired_keys = Vec::with_capacity(turns.len());
@@ -1474,10 +1480,37 @@ fn truncate_tool_detail(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn user_message_text(raw: &str, locale: crate::AgentLocale) -> Cow<'_, str> {
+    let Some(input) = tekes_agent_presentation::presented_user_input(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut parts = Vec::new();
+    if !input.text.trim().is_empty() {
+        parts.push(input.text);
+    }
+    for path in input.files {
+        parts.push(format!("{} · {path}", locale.text("File", "文件")));
+    }
+    for annotation in input.annotations {
+        let mut quote = format!("{} · {}", locale.text("Quote", "引用"), annotation.source);
+        for line in annotation.excerpt.lines() {
+            quote.push_str("\n│ ");
+            quote.push_str(line);
+        }
+        if !annotation.comment.trim().is_empty() {
+            quote.push_str(locale.text("\nComment · ", "\n批注 · "));
+            quote.push_str(&annotation.comment);
+        }
+        parts.push(quote);
+    }
+    Cow::Owned(parts.join("\n\n"))
+}
+
 fn collect_turn_models(
     snapshot: &RunSnapshot,
     search_query: &str,
     show_reasoning: bool,
+    locale: crate::AgentLocale,
 ) -> Vec<TurnRenderModel> {
     let query = search_query.trim().to_lowercase();
     let matches_query = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
@@ -1490,7 +1523,12 @@ fn collect_turn_models(
             if !item.is_visible {
                 continue;
             }
-            if !matches_query(&item.text) {
+            let text = if item.kind == TranscriptItemKind::User {
+                user_message_text(&item.text, locale)
+            } else {
+                Cow::Borrowed(item.text.as_str())
+            };
+            if !matches_query(&text) {
                 continue;
             }
             match item.kind {
@@ -1506,7 +1544,7 @@ fn collect_turn_models(
                     idx += 1;
                     current = Some(TurnRenderModel {
                         turn_key: key,
-                        user_text: item.text.clone(),
+                        user_text: text.into_owned(),
                         reasoning_parts: Vec::new(),
                         tools: Vec::new(),
                         assistant_markdown: String::new(),
@@ -1601,7 +1639,7 @@ fn collect_turn_models(
         let user_text = section
             .inputs
             .iter()
-            .map(|i| i.item.text.trim())
+            .map(|i| user_message_text(i.item.text.trim(), locale))
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
@@ -1733,7 +1771,7 @@ fn collect_turn_models(
 }
 
 pub(crate) fn format_transcript_body(snapshot: &RunSnapshot) -> String {
-    let models = collect_turn_models(snapshot, "", true);
+    let models = collect_turn_models(snapshot, "", true, crate::AgentLocale::default());
     let mut chunks = Vec::new();
     for m in models {
         if !m.user_text.is_empty() {
