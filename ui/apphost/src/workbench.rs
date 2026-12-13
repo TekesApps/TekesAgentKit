@@ -70,6 +70,7 @@ struct WorkbenchInner {
     active_session: Option<SessionAddress>,
     active_workspace_id: Option<String>,
     active_project: Option<ActiveProjectContext>,
+    navigation_confirmed: bool,
     known_projects: BTreeMap<(String, String), ActiveProjectContext>,
     workspace_cache: BTreeMap<(String, String), Arc<WorkspaceBinding>>,
     workspace_resolver: Option<WorkspaceResolverFn>,
@@ -155,6 +156,7 @@ impl SharedAgentWorkbench {
                 active_session: None,
                 active_workspace_id: Some("ws-main".to_owned()),
                 active_project: None,
+                navigation_confirmed: true, // Hosts without navigation never receive a status.
                 known_projects: BTreeMap::new(),
                 workspace_cache: BTreeMap::new(),
                 workspace_resolver: None,
@@ -1608,8 +1610,56 @@ impl SharedAgentWorkbench {
         self.notify_wakes();
     }
 
+    pub(crate) fn navigation_confirmed(&self) -> bool {
+        self.inner.borrow().navigation_confirmed
+    }
+
+    pub(crate) fn set_navigation_confirmed(&self, ready: bool) {
+        if self.navigation_confirmed() != ready {
+            self.inner.borrow_mut().navigation_confirmed = ready;
+            self.bump_revision();
+        }
+    }
+
+    pub(crate) fn panel_parent_is_current(
+        &self,
+        parent: &tekes_agent_presentation::RunScope,
+    ) -> bool {
+        if !self.navigation_confirmed() {
+            return false;
+        }
+        let Some(project) = self.active_project() else {
+            return true;
+        };
+        project.endpoint_id == parent.endpoint_id
+            && self
+                .run_binding_for(&parent.endpoint_id)
+                .and_then(|run| run.session_cwd(&parent.session_id))
+                .is_some_and(|cwd| {
+                    cwd == project.cwd
+                        || Self::canonicalize_project_cwd(&cwd, project.is_remote) == project.cwd
+                })
+    }
+
+    pub(crate) fn artifact_workspace(
+        &self,
+        req: &ArtifactOpenRequest,
+    ) -> Option<Arc<WorkspaceBinding>> {
+        if !self.navigation_confirmed()
+            || self.active_workspace_id().as_ref() != Some(&req.workspace_id)
+            || req
+                .source_scope
+                .as_ref()
+                .is_some_and(|parent| !self.panel_parent_is_current(parent))
+        {
+            return None;
+        }
+        self.workspace_binding()
+            .filter(|ws| ws.workspace_id() == req.workspace_id)
+    }
+
     pub fn open_artifact(&self, req: ArtifactOpenRequest) {
-        if let Some(ws) = self.workspace_binding_for(&req.workspace_id) {
+        if let Some(ws) = self.artifact_workspace(&req) {
             let _ = ws.load_artifact_blocking(&req.path);
         }
         let dedup_key = format!("artifact:{}:{}", req.workspace_id, req.path);

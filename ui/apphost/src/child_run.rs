@@ -17,6 +17,7 @@ struct ChildRunAdapter {
     bound_key: Option<String>,
     skip_first_sync: bool,
     surface: ChildRunSurface,
+    panel: crate::container::ProjectPanel,
     initialized: bool,
 }
 
@@ -27,6 +28,7 @@ impl ChildRunAdapter {
             bound_key: None,
             skip_first_sync,
             surface: ChildRunSurface::new(),
+            panel: Default::default(),
             initialized: false,
         }
     }
@@ -36,14 +38,19 @@ impl ChildRunAdapter {
     }
 
     fn ensure_binding(&mut self, workbench: &SharedAgentWorkbench) -> Option<Arc<ChildRunBinding>> {
+        if !workbench.navigation_confirmed() {
+            return None;
+        }
         let key = self.binding_key().to_owned();
         if let Some(existing) = workbench.child_run_binding(&key) {
-            return Some(existing);
+            return workbench
+                .panel_parent_is_current(existing.parent_scope())
+                .then_some(existing);
         }
+
         if self.initialized {
             return None;
         }
-        self.initialized = true;
         let wake: Arc<dyn tekes_agent_ui_bindings::UiWakeNotifier> = workbench.wake_hub();
 
         let (run, parent_scope, child_session_id) = if let Some(bound_key) = &self.bound_key {
@@ -58,9 +65,12 @@ impl ChildRunAdapter {
                 (run, req.scope, req.child_session_id)
             } else {
                 let snap = run.run_snapshot();
-                let parent = run
-                    .current_scope()
-                    .unwrap_or_else(|| RunScope::main(run.endpoint_id(), "session-alpha"));
+                let parent = run.current_scope().or_else(|| {
+                    workbench
+                        .active_project()
+                        .is_none()
+                        .then(|| RunScope::main(run.endpoint_id(), "session-alpha"))
+                })?;
                 let child_id = run
                     .summary_facts_for(&snap)
                     .and_then(|facts| facts.subagents.into_iter().find_map(|s| s.session_id))
@@ -69,6 +79,10 @@ impl ChildRunAdapter {
             }
         };
 
+        if !workbench.panel_parent_is_current(&parent_scope) {
+            return None;
+        }
+        self.initialized = true;
         if let Ok(binding) = ChildRunBinding::open_for_child(
             Arc::clone(run.runtime()),
             parent_scope,
@@ -95,7 +109,14 @@ impl AgentContainerAdapter for ChildRunAdapter {
             self.skip_first_sync = false;
             return;
         }
-        let Some(binding) = self.ensure_binding(workbench) else {
+        let binding = self.ensure_binding(workbench);
+        self.panel.sync(
+            host,
+            tekes_agent_components_ui::CHILD_RUN_ROOT_ID,
+            workbench,
+            binding.is_some(),
+        );
+        let Some(binding) = binding else {
             return;
         };
         let view = binding.view_snapshot();
@@ -123,6 +144,9 @@ impl AgentContainerAdapter for ChildRunAdapter {
         let Some(binding) = workbench.child_run_binding(self.binding_key()) else {
             return;
         };
+        if !workbench.panel_parent_is_current(binding.parent_scope()) {
+            return;
+        }
         for intent in self.surface.handle_actions(&records) {
             match intent {
                 ChildRunIntent::LoadEarlier => binding.load_earlier(),
@@ -133,8 +157,8 @@ impl AgentContainerAdapter for ChildRunAdapter {
 
     fn handle_container_key(&mut self, dedup_key: &str, _workbench: &SharedAgentWorkbench) {
         self.bound_key = Some(dedup_key.to_owned());
-        self.skip_first_sync = false;
         self.initialized = false;
+        self.skip_first_sync = false;
     }
 }
 
