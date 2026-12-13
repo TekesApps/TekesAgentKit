@@ -344,7 +344,7 @@ fn history_attachments(
                     (
                         name,
                         source["bytes"].as_u64(),
-                        source["attachmentId"].as_str().map(str::to_owned),
+                        tekes_agent_presentation::message_attachment_id(part),
                         image && part["data"].is_string(),
                     )
                 }

@@ -266,6 +266,23 @@ pub(crate) fn journal_user_text(data: &Value) -> String {
         .map(String::from)
         .unwrap_or_else(|| body(&data["content"]))
 }
+/// Kernel history keeps an image's durable asset key. The session read API
+/// addresses the same digest with a colon, without changing the message block.
+pub fn message_attachment_id(part: &Value) -> Option<String> {
+    if let Some(id) = part["attachment"]["attachmentId"].as_str() {
+        return Some(id.to_owned());
+    }
+    if part["type"] != "image" || part["data"].is_string() {
+        return None;
+    }
+    let digest = part["asset"].as_str()?.strip_prefix("sha256-")?;
+    (digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then(|| format!("sha256:{digest}"))
+}
+
 fn attachments(content: &Value) -> Vec<Value> {
     content
         .as_array()

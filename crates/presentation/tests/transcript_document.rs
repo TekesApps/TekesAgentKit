@@ -36,6 +36,28 @@ fn turn(id: &str) -> TranscriptTurn {
     }
 }
 #[test]
+fn history_image_preview_resolves_only_canonical_kernel_assets() {
+    let digest = "ab01".repeat(16);
+    let mut part = json!({
+        "type":"image", "asset":format!("sha256-{digest}"),
+        "mime":"image/png", "name":"Clipboard.png"
+    });
+    assert_eq!(
+        message_attachment_id(&part),
+        Some(format!("sha256:{digest}"))
+    );
+    for invalid in [
+        format!("sha256:{digest}"),
+        format!("sha256-{}", &digest[1..]),
+        format!("sha256-{}", digest.to_uppercase()),
+        format!("sha256-g{}", &digest[1..]),
+    ] {
+        part["asset"] = json!(invalid);
+        assert_eq!(message_attachment_id(&part), None);
+    }
+}
+
+#[test]
 fn feedback_uses_durable_native_identity_even_for_non_text_final_responses() {
     let mut completed = turn("t");
     completed.status = "completed".into();

@@ -557,7 +557,7 @@ async fn read_preview(
             let meta = &part["attachment"];
             (
                 image,
-                meta["attachmentId"].as_str().map(str::to_owned),
+                tekes_agent_presentation::message_attachment_id(part),
                 meta["bytes"].as_u64(),
                 part["data"].as_str().filter(|_| image),
             )
