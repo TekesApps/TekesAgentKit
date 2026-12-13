@@ -56,9 +56,19 @@ pub enum HarnessSettingsIntent {
 
 #[derive(Clone, Debug)]
 enum ControlTarget {
-    Enum { key: String, options: Vec<String> },
-    Bool { key: String, current: bool },
-    IntStep { key: String, current: i64 },
+    Enum {
+        key: String,
+        options: Vec<String>,
+    },
+    Bool {
+        key: String,
+        current: bool,
+        saved: bool,
+    },
+    IntStep {
+        key: String,
+        current: i64,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +152,21 @@ impl HarnessSettingsSurface {
 
         let sig = format!("{model:?}");
         if self.last_sig == sig {
+            // A retry can fail with the same error and CAS revision. Restore both
+            // the switch and its dispatch baseline without remounting the form.
+            if model.error.is_some() {
+                for (id, target) in &mut self.controls {
+                    if let ControlTarget::Bool { current, saved, .. } = target
+                        && current != saved
+                        && let Some(switch) = host
+                            .get_mut(*id)
+                            .and_then(|node| node.component_mut::<SwitchContent>())
+                    {
+                        switch.set_checked(*saved);
+                        *current = *saved;
+                    }
+                }
+            }
             return;
         }
         self.last_sig = sig;
@@ -180,6 +205,7 @@ impl HarnessSettingsSurface {
                             ControlTarget::Bool {
                                 key: field.key.clone(),
                                 current,
+                                saved: current,
                             },
                         ));
                     }
@@ -269,7 +295,7 @@ impl HarnessSettingsSurface {
         let mut toggled_ids = Vec::new();
 
         for (id, target) in &mut self.controls {
-            if let ControlTarget::Bool { key, current } = target
+            if let ControlTarget::Bool { key, current, .. } = target
                 && let Some(sw) = host.get(*id).and_then(|c| c.component::<SwitchContent>())
                 && sw.is_checked() != *current
             {
@@ -307,7 +333,7 @@ impl HarnessSettingsSurface {
                             });
                         }
                     }
-                    (ControlTarget::Bool { key, current }, ContentActionKind::Activate, _)
+                    (ControlTarget::Bool { key, current, .. }, ContentActionKind::Activate, _)
                         if !toggled_ids.contains(&rec.action.target) =>
                     {
                         let next = !*current;

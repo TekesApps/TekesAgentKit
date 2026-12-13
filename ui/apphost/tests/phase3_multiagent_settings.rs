@@ -553,3 +553,72 @@ fn inactive_project_cannot_read_a_restored_child_run() {
             });
     }
 }
+
+#[test]
+fn rejected_switch_retry_dispatches_once_and_restores_the_server_value() {
+    use tekes_agent_components_ui::{
+        HarnessSettingsIntent, HarnessSettingsSurface, HarnessSettingsViewModel,
+        ResponsiveWidthMode, SETTINGS_CONTROL_BASE, SettingFieldKindModel, SettingFieldModel,
+    };
+    use tekes_ui_controls::{ControlKey, composition::SwitchContent};
+
+    let id = ComponentId(SETTINGS_CONTROL_BASE);
+    let mut model = HarnessSettingsViewModel {
+        loaded: true,
+        namespace_label: "Execution".into(),
+        revision: 1,
+        read_only: false,
+        fields: vec![SettingFieldModel {
+            key: "autoApprove".into(),
+            label: "Auto approve".into(),
+            kind: SettingFieldKindModel::Boolean,
+            display_value: "false".into(),
+            writable: true,
+            is_secret: false,
+        }],
+        status: None,
+        error: None,
+        conflict_revision: None,
+    };
+    let mut surface = HarnessSettingsSurface::new();
+    let mut host = ContentHost::with_actions(HarnessSettingsSurface::build_content()).unwrap();
+    surface.sync(&mut host, &model, ResponsiveWidthMode::Expanded);
+    for retry in [false, true] {
+        layout_host_for_focus(&mut host);
+        let (down, up) = if retry {
+            assert!(host.focus(Some(id), true));
+            let space = |down| ContentEvent::Key {
+                key: ControlKey::Space,
+                down,
+            };
+            (space(true), space(false))
+        } else {
+            let frame = host.get(id).unwrap().frame();
+            let point = tekes_ui_scene::Point::new(frame.min_x() + 18., frame.center().y);
+            (
+                ContentEvent::PointerDown(point),
+                ContentEvent::PointerUp(point),
+            )
+        };
+        assert!(host.event(&down).consumed);
+        let records = host.drain_action_records();
+        assert!(surface.handle_actions(&host, &records).is_empty());
+        assert!(host.event(&up).activated);
+        let records = host.drain_action_records();
+        assert_eq!(
+            surface.handle_actions(&host, &records),
+            [HarnessSettingsIntent::ToggleBool {
+                key: "autoApprove".into(),
+                next_value: true,
+            }]
+        );
+        assert!(surface.handle_actions(&host, &[]).is_empty());
+
+        // A repeated refusal has the same error and CAS revision as the first.
+        model.error = Some("Permission denied".into());
+        surface.sync(&mut host, &model, ResponsiveWidthMode::Expanded);
+        let switch = host.get(id).unwrap().component::<SwitchContent>().unwrap();
+        assert!(!switch.is_checked(), "retry = {retry}");
+        assert!(surface.handle_actions(&host, &[]).is_empty());
+    }
+}
