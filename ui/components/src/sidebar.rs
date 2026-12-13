@@ -2120,12 +2120,11 @@ impl SidebarSurface {
         if let Some(search) = host
             .get(SIDEBAR_SEARCH_ID)
             .and_then(|c| c.component::<SearchFieldContent>())
+            && search.input().marked().is_none()
+            && search.query() != self.search_query
         {
-            let current = search.query().to_owned();
-            if current != self.search_query {
-                self.search_query = current.clone();
-                out.push(SidebarIntent::SearchChanged(current));
-            }
+            self.search_query = search.query().to_owned();
+            out.push(SidebarIntent::SearchChanged(self.search_query.clone()));
         }
 
         for record in records {

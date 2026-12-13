@@ -44,6 +44,9 @@ struct ProjectSwitchEndpoint {
     id: String,
     host: HostDescription,
     state: Arc<Mutex<TestSessionState>>,
+    approvals: std::sync::mpsc::Sender<Value>,
+    approval_policy: Value,
+    approval_reply: Mutex<Option<tokio::sync::oneshot::Receiver<AgentResult<Value>>>>,
 }
 
 struct ProjectSwitchConnector(Arc<ProjectSwitchEndpoint>);
@@ -72,6 +75,7 @@ impl SessionEndpoint for ProjectSwitchEndpoint {
             "session.prompt".to_owned(),
             "session.selectModel".to_owned(),
             "approvals.select".to_owned(),
+            "approvals.policy".to_owned(),
         ]);
         caps
     }
@@ -205,13 +209,366 @@ impl SessionEndpoint for ProjectSwitchEndpoint {
                 Ok(json!({ "sessionId": sid }))
             }
             "session.prompt" => Ok(json!({ "accepted": true })),
-            "session.selectModel" | "approvals.select" => Ok(json!({ "ok": true })),
+            "session.selectModel" => Ok(json!({ "ok": true })),
+            "approvals.policy" => Ok(self.approval_policy.clone()),
+            "approvals.select" => {
+                let reply = self.approval_reply.lock().unwrap().take();
+                self.approvals.send(payload).unwrap();
+                if let Some(reply) = reply {
+                    return reply.await.unwrap();
+                }
+                Ok(json!({ "ok": true }))
+            }
             "models.list" | "approvals.get" => Err(unsupported("optional")),
             _ => Err(unsupported(method)),
         }
     }
 
     async fn close(&self) {}
+}
+
+fn project_endpoint(
+    canon_a: &str,
+    canon_b: &str,
+    tmp_root: &std::path::Path,
+) -> (Arc<ProjectSwitchEndpoint>, std::sync::mpsc::Receiver<Value>) {
+    let (inventory_tx, _) = broadcast::channel(16);
+    let mut initial_sessions = BTreeMap::new();
+    initial_sessions.insert(
+        "sess-a".to_owned(),
+        ("Session A".to_owned(), canon_a.to_owned()),
+    );
+    initial_sessions.insert(
+        "sess-b".to_owned(),
+        ("Session B".to_owned(), canon_b.to_owned()),
+    );
+    let state = Arc::new(Mutex::new(TestSessionState {
+        sessions: initial_sessions,
+        creates: Vec::new(),
+        next_id: 0,
+        inventory_tx,
+    }));
+    let (approvals, receiver) = std::sync::mpsc::channel();
+    let endpoint = Arc::new(ProjectSwitchEndpoint {
+        id: "kernel-main".to_owned(),
+        host: serde_json::from_value(json!({
+            "protocolVersion": 4,
+            "product": { "name": "Kernel", "version": "0.9.24" },
+            "capabilities": [
+                "session-journal",
+                "actionable-sync",
+                "session-control-sync",
+                "session-inventory-sync"
+            ],
+            "cwd": canon_a,
+            "home": tmp_root.to_string_lossy(),
+            "attachedSessions": 0,
+            "canOpenPath": true
+        }))
+        .unwrap(),
+        state,
+        approvals,
+        approval_reply: Mutex::new(None),
+        approval_policy: json!({"threadLevel": [
+            {"value": "workspace-write", "title": "Workspace Write"},
+            {"value": "read-only", "title": "Full Access"},
+            {"value": "danger-full-access", "title": "Unrestricted"}
+        ]}),
+    });
+
+    (endpoint, receiver)
+}
+
+fn approval_workbench(
+    endpoint: Arc<ProjectSwitchEndpoint>,
+) -> (
+    tokio::runtime::Runtime,
+    SharedAgentWorkbench,
+    Arc<RunWorkbenchBinding>,
+) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let wb = SharedAgentWorkbench::new();
+    let run = rt.block_on(async {
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "kernel-main",
+            Arc::new(ProjectSwitchConnector(endpoint)),
+        ));
+        runtime.wait_ready(Duration::from_secs(5)).await.unwrap();
+        let controller = Arc::new(RunController::new(Arc::clone(&runtime)).unwrap());
+        RunWorkbenchBinding::new(
+            "kernel-main",
+            runtime,
+            controller,
+            rt.handle().clone(),
+            wb.wake_hub(),
+        )
+    });
+    wb.attach_run_binding(Arc::clone(&run));
+    (rt, wb, run)
+}
+
+#[test]
+fn draft_permissions_do_not_follow_the_previous_project() {
+    let target = |name: &str| tekes_agent_ui_bindings::DraftProjectTarget {
+        endpoint_id: "kernel-main".into(),
+        workspace_id: format!("ws-{name}"),
+        cwd: format!("/{name}"),
+        label: name.into(),
+        is_remote: false,
+    };
+    for (prior, saved, expected) in [
+        ("danger-full-access", None, Some("workspace-write")),
+        ("danger-full-access", Some("read-only"), Some("read-only")),
+        ("allow-tools", None, None),
+    ] {
+        let (mut endpoint, approvals) = project_endpoint("/a", "/b", std::path::Path::new("/"));
+        if prior == "allow-tools" {
+            Arc::get_mut(&mut endpoint).unwrap().approval_policy = json!({"threadLevel": [
+                {"value":"allow-tools"}, {"value":"ask-tools"}, {"value":"deny-tools"}
+            ]});
+        }
+        let (_rt, wb, run) = approval_workbench(endpoint);
+        run.begin_new_thread_draft(target("a"));
+        run.refresh_controls_blocking();
+        wb.set_full_access_confirmation(|| true);
+        wb.request_approval_mode(prior);
+        assert_eq!(run.selected_approval_value().as_deref(), Some(prior));
+        if let Some(mode) = saved {
+            run.set_project_approval_mode("/b", mode);
+        }
+        run.begin_new_thread_draft(target("b"));
+        assert_eq!(run.selected_approval_value().as_deref(), expected);
+        run.refresh_controls_blocking();
+        assert_eq!(run.selected_approval_value().as_deref(), expected);
+        assert_eq!(run.project_approval_mode("/a").as_deref(), Some(prior));
+        assert_eq!(run.project_approval_mode("/b").as_deref(), saved);
+        let Some(expected) = expected else { continue };
+        let dest = run.current_destination().unwrap();
+        run.set_draft_text(&dest, "Draft B".into());
+        run.submit_destination(&dest);
+        let call = approvals.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            call,
+            json!({"sessionId": run.active_session_address().unwrap().session_id, "mode": expected})
+        );
+    }
+}
+
+#[test]
+fn denied_live_approval_keeps_the_last_confirmed_mode_and_allows_retry() {
+    let (endpoint, approvals) = project_endpoint("/a", "/b", std::path::Path::new("/"));
+    let (_rt, wb, run) = approval_workbench(Arc::clone(&endpoint));
+    run.set_default_cwd("/a");
+    run.open_initial_session("sess-a").unwrap();
+    run.refresh_controls_blocking();
+    let dest = run.current_destination().unwrap();
+    run.set_draft_text(&dest, "Keep my draft".into());
+    let (saved, writes) = std::sync::mpsc::channel();
+    run.set_live_approval_hook(move |cwd, mode| {
+        saved.send((cwd.to_owned(), mode.to_owned())).unwrap()
+    });
+    wb.set_full_access_confirmation(|| true);
+    let (decision, reply) = tokio::sync::oneshot::channel();
+    *endpoint.approval_reply.lock().unwrap() = Some(reply);
+    let baseline = run.draft_snapshot();
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(
+        approvals.recv_timeout(Duration::from_secs(5)).unwrap()["mode"],
+        "danger-full-access"
+    );
+    assert!(run.try_submit_destination(&dest).is_err());
+    assert_eq!(run.project_approval_mode("/a"), None);
+    assert!(writes.try_recv().is_err());
+    decision
+        .send(Err(tekes_agent_contract::Error::Remote(
+            json!({"message":"Permission denied"}),
+        )))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !run
+        .session_error("sess-a")
+        .is_some_and(|e| e.contains("Permission denied"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing permission error"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        run.selected_approval_value().as_deref(),
+        Some("workspace-write")
+    );
+    assert_eq!(run.draft_snapshot(), baseline);
+    assert_eq!(run.project_approval_mode("/a"), None);
+    assert!(writes.try_recv().is_err());
+
+    let (decision, reply) = tokio::sync::oneshot::channel();
+    *endpoint.approval_reply.lock().unwrap() = Some(reply);
+    wb.request_approval_mode("read-only");
+    assert_eq!(
+        approvals.recv_timeout(Duration::from_secs(5)).unwrap()["mode"],
+        "read-only"
+    );
+    run.select_session("sess-b");
+    let other = run.draft_snapshot();
+    decision.send(Ok(json!({"mode":"read-only"}))).unwrap();
+    assert_eq!(
+        writes.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ("/a".to_owned(), "read-only".to_owned())
+    );
+    assert_eq!(run.project_approval_mode("/b"), None);
+    assert_eq!(run.draft_snapshot(), other);
+    assert_eq!(run.session_error("sess-a"), None);
+    assert_eq!(run.session_error("sess-b"), None);
+    run.select_session("sess-a");
+    assert_eq!(run.selected_approval_value().as_deref(), Some("read-only"));
+}
+
+#[test]
+fn a_superseded_full_access_reply_cannot_overwrite_a_later_choice() {
+    let (endpoint, approvals) = project_endpoint("/a", "/b", std::path::Path::new("/"));
+    let (decision, reply) = tokio::sync::oneshot::channel();
+    *endpoint.approval_reply.lock().unwrap() = Some(reply);
+    let (_rt, wb, run) = approval_workbench(endpoint);
+    run.set_default_cwd("/a");
+    run.open_initial_session("sess-a").unwrap();
+    let (saved, writes) = std::sync::mpsc::channel();
+    run.set_live_approval_hook(move |_, mode| saved.send(mode.to_owned()).unwrap());
+    wb.set_full_access_confirmation(|| true);
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(
+        approvals.recv_timeout(Duration::from_secs(5)).unwrap()["mode"],
+        "danger-full-access"
+    );
+    wb.request_approval_mode("read-only");
+    decision
+        .send(Ok(json!({"mode":"danger-full-access"})))
+        .unwrap();
+    assert_eq!(
+        writes.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "read-only"
+    );
+    assert_eq!(run.selected_approval_value().as_deref(), Some("read-only"));
+    assert_eq!(
+        run.project_approval_mode("/a").as_deref(),
+        Some("read-only")
+    );
+}
+
+#[test]
+fn full_access_requires_confirmation_for_the_original_session_or_draft() {
+    use tekes_ui_app_host::LocalToolbarItem;
+    use tekes_ui_controls::composition::MenuEntry;
+
+    let (endpoint, approvals) = project_endpoint("/a", "/b", std::path::Path::new("/"));
+    let (_rt, wb, run) = approval_workbench(endpoint);
+    run.set_default_cwd("/a");
+    run.open_initial_session("sess-a").unwrap();
+    run.refresh_controls_blocking();
+    let menus = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(group) = &menus[0] else {
+        panic!("missing toolbar")
+    };
+    let LocalToolbarItem::Menu(menu) = &group.items[1] else {
+        panic!("missing approval menu")
+    };
+    assert!(
+        menu.entries
+            .iter()
+            .any(|entry| matches!(entry, MenuEntry::Item { value, label, .. }
+        if value == "danger-full-access" && label == "Unrestricted"))
+    );
+
+    let next_call = || approvals.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (saved, writes) = std::sync::mpsc::channel();
+    run.set_live_approval_hook(move |cwd, mode| {
+        saved.send((cwd.to_owned(), mode.to_owned())).unwrap()
+    });
+    let next_write = || writes.recv_timeout(Duration::from_secs(5)).unwrap();
+    let before = wb.revision();
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(wb.revision(), before);
+    assert_eq!(run.project_approval_mode("/a"), None);
+    wb.set_full_access_confirmation(|| panic!("ordinary choices must be immediate"));
+    wb.request_approval_mode("read-only");
+    assert_eq!(
+        next_call(),
+        json!({"sessionId": "sess-a", "mode": "read-only"})
+    );
+    assert_eq!(next_write(), ("/a".to_owned(), "read-only".to_owned()));
+    let revision = wb.revision();
+    let draft = run.draft_snapshot();
+    wb.set_full_access_confirmation(|| false);
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(wb.revision(), revision);
+    assert_eq!(run.draft_snapshot(), draft);
+    assert_eq!(
+        run.project_approval_mode("/a").as_deref(),
+        Some("read-only")
+    );
+
+    wb.set_full_access_confirmation({
+        let run = Arc::clone(&run);
+        move || {
+            run.select_session("sess-b");
+            true
+        }
+    });
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(run.active_session_address().unwrap().session_id, "sess-b");
+    assert_eq!(wb.revision(), revision);
+    assert_eq!(run.project_approval_mode("/b"), None);
+    run.select_session("sess-a");
+    assert_eq!(run.draft_snapshot(), draft);
+    wb.set_full_access_confirmation(|| true);
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(
+        next_call(),
+        json!({"sessionId": "sess-a", "mode": "danger-full-access"})
+    );
+    assert_eq!(
+        next_write(),
+        ("/a".to_owned(), "danger-full-access".to_owned())
+    );
+    let revision = wb.revision();
+    wb.set_full_access_confirmation(|| panic!("reselecting the mode must do nothing"));
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(wb.revision(), revision);
+
+    run.begin_new_thread_draft(tekes_agent_ui_bindings::DraftProjectTarget {
+        endpoint_id: "kernel-main".into(),
+        workspace_id: "ws-b".into(),
+        cwd: "/b".into(),
+        label: "B".into(),
+        is_remote: false,
+    });
+    run.refresh_controls_blocking();
+    let dest = run.current_destination().unwrap();
+    run.set_draft_text(&dest, "Draft B".into());
+    let draft = run.draft_snapshot();
+    wb.set_full_access_confirmation(|| false);
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(run.draft_snapshot(), draft);
+    assert_eq!(run.project_approval_mode("/b"), None);
+    wb.set_full_access_confirmation(|| true);
+    wb.request_approval_mode("danger-full-access");
+    assert_eq!(
+        run.project_approval_mode("/b").as_deref(),
+        Some("danger-full-access")
+    );
+    assert_eq!(run.draft_snapshot().settings["preset"], "Unrestricted");
+    assert!(approvals.try_recv().is_err());
+    run.submit_destination(&dest);
+    let call = next_call();
+    let created = run.active_session_address().unwrap();
+    assert_ne!(created.session_id, "sess-a");
+    assert_ne!(created.session_id, "sess-b");
+    assert_eq!(
+        call,
+        json!({"sessionId": created.session_id, "mode": "danger-full-access"})
+    );
+    assert!(writes.try_recv().is_err());
 }
 
 #[test]
@@ -246,42 +603,8 @@ fn project_switch_updates_files_artifact_and_draft_target() {
         .to_string_lossy()
         .into_owned();
 
-    let (inventory_tx, _) = broadcast::channel(16);
-    let mut initial_sessions = BTreeMap::new();
-    initial_sessions.insert(
-        "sess-a".to_owned(),
-        ("Session A".to_owned(), canon_a.clone()),
-    );
-    initial_sessions.insert(
-        "sess-b".to_owned(),
-        ("Session B".to_owned(), canon_b.clone()),
-    );
-    let state = Arc::new(Mutex::new(TestSessionState {
-        sessions: initial_sessions,
-        creates: Vec::new(),
-        next_id: 0,
-        inventory_tx,
-    }));
-    let endpoint = Arc::new(ProjectSwitchEndpoint {
-        id: "kernel-main".to_owned(),
-        host: serde_json::from_value(json!({
-            "protocolVersion": 4,
-            "product": { "name": "Kernel", "version": "0.9.24" },
-            "capabilities": [
-                "session-journal",
-                "actionable-sync",
-                "session-control-sync",
-                "session-inventory-sync"
-            ],
-            "cwd": canon_a,
-            "home": tmp_root.to_string_lossy(),
-            "attachedSessions": 0,
-            "canOpenPath": true
-        }))
-        .unwrap(),
-        state: Arc::clone(&state),
-    });
-
+    let (endpoint, _approvals) = project_endpoint(&canon_a, &canon_b, &tmp_root);
+    let state = Arc::clone(&endpoint.state);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let connector: Arc<dyn EndpointConnector> = Arc::new(ProjectSwitchConnector(endpoint));
     let (runtime, controller) = rt.block_on(async {

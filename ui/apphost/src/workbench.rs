@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tekes_agent_contract::{ArtifactSelectionReference, SessionAddress};
-use tekes_agent_presentation::{ComposerDestination, SidebarWorkspaceEntry};
+use tekes_agent_presentation::{
+    ComposerArtifact, ComposerDestination, ComposerDraft, SelectionToken, SidebarWorkspaceEntry,
+};
 use tekes_agent_ui_bindings::{
     ArtifactOpenRequest, ChildRunBinding, ChildRunOpenRequest, ComposerQuoteRequest,
     DraftProjectTarget, HarnessSettingsBinding, RunWorkbenchBinding, SideChatBinding,
@@ -70,7 +72,38 @@ type NewThreadHookFn = Rc<dyn Fn(&SharedAgentWorkbench, &str, &str, bool)>;
 type OpenSettingsHookFn = Rc<dyn Fn()>;
 type HostPollHookFn = Rc<dyn Fn(&SharedAgentWorkbench)>;
 
+/// An explicit Send gesture, bound to the window's original selection.
+#[derive(Clone)]
+pub struct DraftSubmission {
+    pub selection: SelectionToken,
+    pub draft: ComposerDraft,
+    pub project: DraftProjectTarget,
+    source: Arc<RunWorkbenchBinding>,
+    context_revision: u64,
+}
+
+impl DraftSubmission {
+    pub fn has_attachments(&self) -> bool {
+        self.draft
+            .artifacts
+            .iter()
+            .any(|a| matches!(a, ComposerArtifact::Attachment { .. }))
+    }
+}
+
+type DraftProjection = dyn Fn(&SharedAgentWorkbench, &ComposerDestination) -> Option<String>;
+type DraftChoice = dyn Fn(&SharedAgentWorkbench, &ComposerDestination, &str);
+type DraftRetarget = dyn Fn(&ComposerDestination, &ComposerDestination);
+type DraftSend = dyn Fn(&SharedAgentWorkbench, DraftSubmission);
+struct DraftHarnessHooks {
+    project: Box<DraftProjection>,
+    choose: Box<DraftChoice>,
+    send: Box<DraftSend>,
+}
+
 struct WorkbenchInner {
+    draft_harness: Option<Rc<DraftHarnessHooks>>,
+    draft_retarget: Option<Rc<DraftRetarget>>,
     locale: AgentLocale,
     revision: u64,
     active_session: Option<SessionAddress>,
@@ -82,6 +115,7 @@ struct WorkbenchInner {
     workspace_resolver: Option<WorkspaceResolverFn>,
     local_folder_picker: Option<LocalPathPickerFn>,
     local_file_picker: Option<LocalPathPickerFn>,
+    full_access_confirmation: Option<Rc<dyn Fn() -> bool>>,
     local_files_picker: Option<LocalFilesPickerFn>,
     host_folder_picker: Option<HostFolderPickerFn>,
     project_changed_hook: Option<ProjectChangedHookFn>,
@@ -134,6 +168,7 @@ pub struct SharedAgentWorkbench {
     last_observed_ws_revision: Rc<Cell<u64>>,
     last_observed_aux_revision: Rc<Cell<u64>>,
     polling_host_hook: Rc<Cell<bool>>,
+    confirming_full_access: Rc<Cell<bool>>,
 }
 
 impl std::fmt::Debug for SharedAgentWorkbench {
@@ -169,11 +204,14 @@ impl SharedAgentWorkbench {
                 workspace_resolver: None,
                 local_folder_picker: None,
                 local_file_picker: None,
+                full_access_confirmation: None,
                 local_files_picker: None,
                 host_folder_picker: None,
                 project_changed_hook: None,
                 open_settings_hook: None,
                 new_thread_hook: None,
+                draft_harness: None,
+                draft_retarget: None,
                 host_poll_hook: None,
                 expand_thinking_default: false,
                 show_reasoning: true,
@@ -215,6 +253,7 @@ impl SharedAgentWorkbench {
             last_observed_ws_revision: Rc::new(Cell::new(0)),
             last_observed_aux_revision: Rc::new(Cell::new(0)),
             polling_host_hook: Rc::new(Cell::new(false)),
+            confirming_full_access: Rc::new(Cell::new(false)),
         }
     }
 
@@ -284,6 +323,37 @@ impl SharedAgentWorkbench {
         }
         self.last_observed_run_revision.set(total_rev);
         self.notify_wakes();
+    }
+
+    /// Explicit connection reset. Ordinary draft sends retain every attached endpoint.
+    pub fn replace_all_run_bindings(&self, binding: Arc<RunWorkbenchBinding>) {
+        let endpoint = binding.endpoint_id();
+        let (previous, sidebar) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.run_bindings.clear();
+            inner.known_projects.retain(|(id, _), _| id == &endpoint);
+            inner.workspace_cache.retain(|(id, _), _| id == &endpoint);
+            if inner.active_endpoint_id.as_ref() != Some(&endpoint)
+                || inner
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|p| p.endpoint_id != endpoint)
+            {
+                inner.active_project = None;
+                inner.active_workspace_id = None;
+                inner.workspace = None;
+            }
+            (std::mem::take(&mut inner.run_order), inner.sidebar.clone())
+        };
+        if let Some(sidebar) = sidebar {
+            for id in previous {
+                if id != endpoint {
+                    sidebar.unregister_run_binding(&id);
+                }
+            }
+            sidebar.retain_registered_workspaces(&endpoint);
+        }
+        self.replace_active_run_binding(None, binding);
     }
 
     pub fn replace_active_run_binding(
@@ -1141,6 +1211,58 @@ impl SharedAgentWorkbench {
         self.inner.borrow_mut().local_folder_picker = Some(Rc::new(picker));
     }
 
+    /// Return true only for an explicit grant in the native warning.
+    pub fn set_full_access_confirmation<F: Fn() -> bool + 'static>(&self, confirm: F) {
+        self.inner.borrow_mut().full_access_confirmation = Some(Rc::new(confirm));
+    }
+
+    pub fn request_approval_mode(&self, value: &str) {
+        let Some(run) = self.run_binding() else {
+            return;
+        };
+        let target = run.run_snapshot();
+        let selected = run.selected_approval_value();
+        if target.selection.is_none()
+            || selected.as_deref() == Some(value)
+            || self.routed_draft_harness(&target).is_some()
+        {
+            return;
+        }
+        if value == "danger-full-access" {
+            let Some(confirm) = self.inner.borrow().full_access_confirmation.clone() else {
+                return;
+            };
+            if self.confirming_full_access.get()
+                || !run
+                    .approval_options()
+                    .iter()
+                    .any(|option| option.value == value)
+            {
+                return;
+            }
+            // A modal loop can change windows, projects, or sessions. Hold no borrow across it.
+            let project = self.active_project();
+            let cwd = run.active_cwd();
+            self.confirming_full_access.set(true);
+            let granted = confirm();
+            self.confirming_full_access.set(false);
+            if !granted
+                || !self
+                    .run_binding()
+                    .is_some_and(|current| Arc::ptr_eq(&run, &current))
+                || self.active_project() != project
+                || self.routed_draft_harness(&target).is_some()
+                || run.active_cwd() != cwd
+                || run.selected_approval_value() != selected
+            {
+                return;
+            }
+        }
+        if run.select_approval_value(value, &target) {
+            self.bump_revision();
+        }
+    }
+
     /// Install the host's file-reference picker. Cancellation leaves the draft unchanged.
     pub fn set_local_file_picker<F>(&self, picker: F)
     where
@@ -1434,6 +1556,156 @@ impl SharedAgentWorkbench {
         Some(ctx)
     }
 
+    /// The host owns stable instance identities per destination. Once installed
+    /// the send hook owns every new-thread send, even if the source is offline.
+    /// Project None for the source instance, Some(menu label) for a different one.
+    pub fn set_draft_harness_hooks(
+        &self,
+        project: impl Fn(&SharedAgentWorkbench, &ComposerDestination) -> Option<String> + 'static,
+        choose: impl Fn(&SharedAgentWorkbench, &ComposerDestination, &str) + 'static,
+        send: impl Fn(&SharedAgentWorkbench, DraftSubmission) + 'static,
+    ) {
+        self.inner.borrow_mut().draft_harness = Some(Rc::new(DraftHarnessHooks {
+            project: Box::new(project),
+            choose: Box::new(choose),
+            send: Box::new(send),
+        }));
+        self.bump_revision();
+    }
+
+    pub(crate) fn routed_draft_harness(
+        &self,
+        snapshot: &tekes_agent_presentation::RunSnapshot,
+    ) -> Option<String> {
+        let hooks = self.inner.borrow().draft_harness.clone()?;
+        let destination = &snapshot.selection.as_ref()?.destination;
+        match destination {
+            ComposerDestination::NewThread { .. } => (hooks.project)(self, destination),
+            ComposerDestination::Run { .. } => None,
+        }
+    }
+
+    pub(crate) fn choose_draft_harness(
+        &self,
+        destination: &ComposerDestination,
+        value: &str,
+    ) -> bool {
+        let hooks = self.inner.borrow().draft_harness.clone();
+        let Some(hooks) = hooks else { return false };
+        (hooks.choose)(self, destination, value);
+        true
+    }
+
+    /// Route Send from the originally mounted composer, including keyboard shortcuts.
+    pub fn request_composer_send(
+        &self,
+        source: &Arc<RunWorkbenchBinding>,
+        destination: &ComposerDestination,
+    ) {
+        if !self
+            .run_binding()
+            .is_some_and(|run| Arc::ptr_eq(&run, source))
+            || (source.controller().has_draft_attachments(destination)
+                && !self.attachment_destination_is_current(destination))
+        {
+            return;
+        }
+        let hooks = self.inner.borrow().draft_harness.clone();
+        let (
+            Some(hooks),
+            ComposerDestination::NewThread {
+                endpoint_id,
+                workspace_id,
+            },
+        ) = (hooks, destination)
+        else {
+            source.submit_destination(destination);
+            return;
+        };
+        let snapshot = source.run_snapshot();
+        let Some(selection) = snapshot
+            .selection
+            .as_ref()
+            .filter(|s| &s.destination == destination)
+        else {
+            return;
+        };
+        if snapshot.submissions.iter().any(|s| s.blocks_submission()) {
+            return;
+        }
+        let Some(project) = source
+            .active_draft_target()
+            .filter(|p| &p.endpoint_id == endpoint_id && &p.workspace_id == workspace_id)
+        else {
+            self.set_navigation_notice(Some(
+                self.locale()
+                    .text("Select a project before sending", "请先选择项目再发送")
+                    .to_owned(),
+            ));
+            return;
+        };
+        (hooks.send)(
+            self,
+            DraftSubmission {
+                selection: selection.clone(),
+                draft: snapshot.draft.clone(),
+                project,
+                source: Arc::clone(source),
+                context_revision: snapshot.draft_context_revision,
+            },
+        );
+    }
+
+    /// Called on the UI thread after resolving the chosen instance. A successful
+    /// return means dispatch started, not that the endpoint accepted the prompt.
+    pub fn submit_draft_to(
+        &self,
+        request: &DraftSubmission,
+        target_endpoint_id: &str,
+        policy: Option<&tekes_agent_contract::AttachmentPolicy>,
+    ) -> Result<(), String> {
+        let source = &request.source;
+        let snapshot = source.run_snapshot();
+        let dest = &request.selection.destination;
+        if !self
+            .run_binding()
+            .is_some_and(|run| Arc::ptr_eq(&run, source))
+            || snapshot.selection.as_ref() != Some(&request.selection)
+            || snapshot.draft != request.draft
+            || snapshot.draft_context_revision != request.context_revision
+            || source.active_draft_target().as_ref() != Some(&request.project)
+            || (request.has_attachments() && !self.attachment_destination_is_current(dest))
+        {
+            return Err("Draft changed while connecting".into());
+        }
+        if target_endpoint_id == dest.endpoint_id() {
+            return source
+                .try_submit_destination(dest)
+                .map_err(|e| e.user_facing_message());
+        }
+        let target = self
+            .run_binding_for(target_endpoint_id)
+            .ok_or("Selected endpoint is unavailable")?;
+        let project = &request.project;
+        let target_project = DraftProjectTarget {
+            endpoint_id: target_endpoint_id.to_owned(),
+            workspace_id: Self::workspace_id_for(target_endpoint_id, &project.cwd),
+            ..project.clone()
+        };
+        target
+            .submit_new_thread_from(
+                source,
+                &request.selection,
+                &request.draft,
+                target_project,
+                policy,
+            )
+            .map_err(|e| e.user_facing_message())?;
+        self.inner.borrow_mut().active_session = None;
+        self.activate_project(target_endpoint_id, &project.cwd, project.is_remote);
+        Ok(())
+    }
+
     /// Route an explicit New Thread request to the host's chosen endpoint. A
     /// hook owns completion, including any decision to leave the current draft
     /// untouched. Call begin_new_thread_in_project to select a registered target.
@@ -1507,6 +1779,15 @@ impl SharedAgentWorkbench {
         self.notify_wakes();
     }
 
+    /// Move host-owned choices only when a project change actually moved a draft.
+    /// Replace any stale target choice even if the source used its default.
+    pub fn set_draft_retarget_hook(
+        &self,
+        hook: impl Fn(&ComposerDestination, &ComposerDestination) + 'static,
+    ) {
+        self.inner.borrow_mut().draft_retarget = Some(Rc::new(hook));
+    }
+
     pub fn retarget_draft_project(&self, endpoint_id: &str, workspace_id: &str) {
         let target_ctx = self
             .known_projects()
@@ -1515,66 +1796,33 @@ impl SharedAgentWorkbench {
         let Some(ctx) = target_ctx else {
             return;
         };
-        let prev_run = self.run_binding();
-        let Some(next_run) = self.run_binding_for(&ctx.endpoint_id) else {
+        let (Some(source), Some(receiver)) =
+            (self.run_binding(), self.run_binding_for(&ctx.endpoint_id))
+        else {
             return;
         };
         let target = DraftProjectTarget {
             endpoint_id: ctx.endpoint_id.clone(),
-            workspace_id: ctx.workspace_id.clone(),
+            workspace_id: ctx.workspace_id,
             cwd: ctx.cwd.clone(),
-            label: ctx.label.clone(),
+            label: ctx.label,
             is_remote: ctx.is_remote,
         };
-        let _ = self.activate_project(&ctx.endpoint_id, &ctx.cwd, ctx.is_remote);
-        match prev_run {
-            Some(ref old_run) if old_run.endpoint_id() == next_run.endpoint_id() => {
-                next_run.retarget_new_thread_draft(target);
-            }
-            Some(old_run) => {
-                let prev_dest = old_run.current_destination();
-                let saved_draft = old_run.draft_snapshot();
-                next_run.begin_new_thread_draft(target);
-                let next_dest = tekes_agent_presentation::ComposerDestination::NewThread {
-                    endpoint_id: ctx.endpoint_id.clone(),
-                    workspace_id: ctx.workspace_id.clone(),
-                };
-                // Cross-endpoint retargeting never copies local bytes or replaces the receiver's attachments.
-                let separate = saved_draft.artifacts.iter().any(|a| {
-                    matches!(
-                        a,
-                        tekes_agent_presentation::ComposerArtifact::Attachment { .. }
-                    )
-                }) || next_run.controller().has_draft_attachments(&next_dest);
-                if !separate
-                    && (!saved_draft.text.is_empty()
-                        || !saved_draft.artifacts.is_empty()
-                        || !saved_draft.annotations.is_empty()
-                        || !saved_draft.settings.is_empty())
-                {
-                    next_run.apply_draft_snapshot(&next_dest, saved_draft);
-                }
-                if !separate
-                    && let Some(old_dest) = prev_dest
-                    && matches!(
-                        old_dest,
-                        tekes_agent_presentation::ComposerDestination::NewThread { .. }
-                    )
-                {
-                    old_run.controller().forget_destination(&old_dest);
+        match receiver.retarget_new_thread_draft_from(&source, target) {
+            Ok(Some((previous, next))) => {
+                let hook = self.inner.borrow().draft_retarget.clone();
+                if let Some(hook) = hook {
+                    hook(&previous, &next);
                 }
             }
-            None => {
-                next_run.begin_new_thread_draft(target);
+            Ok(None) => {}
+            Err(error) => {
+                self.set_navigation_notice(Some(error.user_facing_message()));
+                return;
             }
         }
-        {
-            let mut inner = self.inner.borrow_mut();
-            inner.active_endpoint_id = Some(ctx.endpoint_id);
-            inner.active_session = None;
-            inner.revision = inner.revision.saturating_add(1);
-        }
-        self.notify_wakes();
+        self.inner.borrow_mut().active_session = None;
+        self.activate_project(&ctx.endpoint_id, &ctx.cwd, ctx.is_remote);
     }
 
     /// Choose a recovery workspace without activating it or migrating the current draft.
@@ -1640,7 +1888,7 @@ impl SharedAgentWorkbench {
             return None;
         }
         let chosen = picker(&endpoint_id, initial_dir.as_deref())?;
-        let ctx = self.activate_project(&endpoint_id, &chosen, true)?;
+        let ctx = self.register_open_project(&endpoint_id, &chosen, true);
         self.retarget_draft_project(&ctx.endpoint_id, &ctx.workspace_id);
         Some(ctx)
     }

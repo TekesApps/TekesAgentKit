@@ -174,6 +174,7 @@ struct SessionControlState {
     approval_options: Vec<ApprovalModeOption>,
     model_generation: u64,
     approval_generation: u64,
+    pending_approval: Option<String>,
     user_chose_model_controls: bool,
 }
 
@@ -186,9 +187,17 @@ impl Default for SessionControlState {
             selected_approval_value: Some("workspace-write".to_owned()),
             selected_effort: AVAILABLE_EFFORTS[1].to_owned(),
             models_catalog: Vec::new(),
-            approval_options: Vec::new(),
+            approval_options: ["workspace-write", "read-only", "danger-full-access"]
+                .into_iter()
+                .zip(AVAILABLE_PRESETS)
+                .map(|(value, label)| ApprovalModeOption {
+                    value: value.to_owned(),
+                    label: label.to_owned(),
+                })
+                .collect(),
             model_generation: 0,
             approval_generation: 0,
+            pending_approval: None,
             user_chose_model_controls: false,
         }
     }
@@ -358,15 +367,20 @@ fn finish_sidebar_op(
     is_latest
 }
 
+type LiveApprovalHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 struct RunUiState {
     endpoint_id: String,
     default_cwd: String,
     active_draft_target: Option<DraftProjectTarget>,
     project_approval_modes: BTreeMap<String, String>,
+    pending_project_approvals: BTreeMap<String, u64>,
+    live_approval_hook: Option<LiveApprovalHook>,
     live_kernel_tools: bool,
     filter_mode: SidebarFilterMode,
     search_query: String,
     selected_harness: String,
+    draft_model_default: Option<(Option<String>, String)>,
     default_controls: SessionControlState,
     session_controls: BTreeMap<String, SessionControlState>,
     desired_history_session: Option<String>,
@@ -473,6 +487,28 @@ impl RunUiState {
         }
     }
 
+    fn restore_draft_approval(&mut self) {
+        let cwd = self
+            .active_draft_target
+            .as_ref()
+            .map_or(self.default_cwd.as_str(), |t| t.cwd.as_str());
+        let controls = &mut self.default_controls;
+        if let Some(mode) = self.project_approval_modes.get(&normalize_cwd_key(cwd)) {
+            apply_approval_value_to_controls(controls, mode);
+        } else if controls
+            .approval_options
+            .iter()
+            .any(|o| o.value == "workspace-write")
+        {
+            apply_approval_value_to_controls(controls, "workspace-write");
+        } else {
+            // Pi has no workspace-write mode. Leave its policy to the endpoint
+            // instead of replaying a different project's choice or the first menu item.
+            controls.selected_approval_value = None;
+            controls.selected_preset = "Default".to_owned();
+        }
+    }
+
     fn controls_for_read(&self, session_id: Option<&str>) -> &SessionControlState {
         session_id
             .and_then(|sid| self.session_controls.get(sid))
@@ -532,6 +568,9 @@ fn effort_id_from_label(label: &str, catalog_efforts: &[String]) -> Option<Strin
 }
 
 fn approval_label_for(value: &str, title: Option<&str>) -> String {
+    if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+        return title.to_owned();
+    }
     match value {
         "workspace-write" => "Workspace Write".to_owned(),
         "read-only" => "Read Only".to_owned(),
@@ -539,10 +578,7 @@ fn approval_label_for(value: &str, title: Option<&str>) -> String {
         "allow-tools" => "Allow Tools".to_owned(),
         "ask-tools" => "Ask Every Time".to_owned(),
         "deny-tools" => "Deny Tools".to_owned(),
-        _ => title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or(value)
-            .to_owned(),
+        _ => value.to_owned(),
     }
 }
 
@@ -831,6 +867,13 @@ impl std::fmt::Debug for RunWorkbenchBinding {
     }
 }
 
+fn draft_accepts_transfer(draft: &ComposerDraft) -> bool {
+    draft.text.is_empty()
+        && draft.artifacts.is_empty()
+        && draft.annotations.is_empty()
+        && draft.settings.keys().all(|k| k == "harness")
+}
+
 impl RunWorkbenchBinding {
     pub fn new(
         endpoint_id: impl Into<String>,
@@ -853,10 +896,13 @@ impl RunWorkbenchBinding {
             default_cwd: "/fixture/tekes-agentkit".to_owned(),
             active_draft_target: None,
             project_approval_modes: BTreeMap::new(),
+            pending_project_approvals: BTreeMap::new(),
+            live_approval_hook: None,
             live_kernel_tools: false,
             filter_mode: SidebarFilterMode::All,
             search_query: String::new(),
             selected_harness,
+            draft_model_default: None,
             default_controls: SessionControlState::default(),
             session_controls: BTreeMap::new(),
             desired_history_session: None,
@@ -1463,6 +1509,15 @@ impl RunWorkbenchBinding {
         Ok(())
     }
 
+    /// Seed a fresh binding before its first catalog refresh. Existing sessions
+    /// keep the selection reported by session.models, including on cold restore.
+    pub fn set_draft_model_default(&self, provider: Option<String>, model: String) {
+        let mut ui = self.ui.lock().expect("run ui lock");
+        ui.draft_model_default = Some((provider.clone(), model.clone()));
+        ui.default_controls.selected_provider = provider;
+        ui.default_controls.selected_model = model;
+    }
+
     pub fn set_default_cwd(&self, cwd: impl Into<String>) {
         self.ui.lock().expect("run ui lock").default_cwd = cwd.into();
     }
@@ -1536,6 +1591,11 @@ impl RunWorkbenchBinding {
         )
     }
 
+    /// Called off the UI thread only after an explicit main-session selection succeeds.
+    pub fn set_live_approval_hook(&self, hook: impl Fn(&str, &str) + Send + Sync + 'static) {
+        self.ui.lock().expect("run ui lock").live_approval_hook = Some(Arc::new(hook));
+    }
+
     pub fn project_approval_mode(&self, cwd: &str) -> Option<String> {
         let key = normalize_cwd_key(cwd);
         self.ui
@@ -1553,6 +1613,7 @@ impl RunWorkbenchBinding {
         }
         let mode = mode.into();
         let mut guard = self.ui.lock().expect("run ui lock");
+        guard.pending_project_approvals.remove(&key);
         guard
             .project_approval_modes
             .insert(key.clone(), mode.clone());
@@ -1598,11 +1659,8 @@ impl RunWorkbenchBinding {
             guard.active_draft_target = Some(target.clone());
             if !target.cwd.trim().is_empty() {
                 guard.default_cwd = target.cwd.clone();
-                let key = normalize_cwd_key(&target.cwd);
-                if let Some(mode) = guard.project_approval_modes.get(&key).cloned() {
-                    apply_approval_value_to_controls(&mut guard.default_controls, &mode);
-                }
             }
+            guard.restore_draft_approval();
             guard.revision = guard.revision.saturating_add(1);
             prev
         };
@@ -1617,36 +1675,68 @@ impl RunWorkbenchBinding {
     }
 
     pub fn retarget_new_thread_draft(&self, target: DraftProjectTarget) {
-        let snap = self.controller.snapshot();
-        let prev_dest = snap.selection.as_ref().map(|s| s.destination.clone());
-        let saved_draft = snap.draft.clone();
-        let next_dest = ComposerDestination::NewThread {
+        if let Err(error) = self.retarget_new_thread_draft_from(self, target) {
+            self.ui.lock().expect("run ui lock").last_error = Some(error.user_facing_message());
+            self.bump_ui();
+        }
+    }
+
+    /// A project picker can select an independent draft or move the original one.
+    /// Return the two identities only when the move completed, including an empty
+    /// draft whose only explicit choice is stored by the host.
+    pub fn retarget_new_thread_draft_from(
+        &self,
+        source: &Self,
+        target: DraftProjectTarget,
+    ) -> Result<Option<(ComposerDestination, ComposerDestination)>> {
+        use tekes_agent_contract::{Error, require};
+        let snap = source.run_snapshot();
+        let Some(previous @ ComposerDestination::NewThread { .. }) =
+            snap.selection.as_ref().map(|s| &s.destination)
+        else {
+            return Err(Error::Protocol(
+                "Only a new thread can change projects".into(),
+            ));
+        };
+        let next = ComposerDestination::NewThread {
             endpoint_id: target.endpoint_id.clone(),
             workspace_id: target.workspace_id.clone(),
         };
-        let keep_separate = saved_draft
-            .artifacts
-            .iter()
-            .any(|a| matches!(a, ComposerArtifact::Attachment { .. }))
-            || self.controller.has_draft_attachments(&next_dest);
+        if previous == &next {
+            return Ok(None);
+        }
+        require(
+            !snap.submissions.iter().any(|s| s.blocks_submission()),
+            "Source requires reconciliation",
+        )?;
+        require(
+            target.endpoint_id == self.endpoint_id(),
+            "Target endpoint changed",
+        )?;
+        let existing = self.controller.available_new_thread_draft(&next)?;
+        let separate = !draft_accepts_transfer(&existing)
+            || snap
+                .draft
+                .artifacts
+                .iter()
+                .any(|a| matches!(a, ComposerArtifact::Attachment { .. }));
         self.begin_new_thread_draft(target);
-        if keep_separate {
-            return;
+        require(
+            self.current_destination().as_ref() == Some(&next),
+            "Target project is unavailable",
+        )?;
+        if separate {
+            return Ok(None);
         }
-        if !saved_draft.text.is_empty()
-            || !saved_draft.artifacts.is_empty()
-            || !saved_draft.annotations.is_empty()
-            || !saved_draft.settings.is_empty()
-        {
-            let _ = self.controller.edit(&next_dest, saved_draft);
-        }
-        if let Some(old_dest) = prev_dest
-            && matches!(old_dest, ComposerDestination::NewThread { .. })
-            && old_dest != next_dest
-        {
-            self.controller.forget_destination(&old_dest);
-        }
+        let mut incoming = snap.draft.clone();
+        // The binding's harness label belongs to its endpoint. The host moves
+        // any explicit instance choice with the draft via the returned pair.
+        incoming.settings.remove("harness");
+        incoming.settings.extend(existing.settings);
+        self.controller.edit(&next, incoming)?;
+        source.controller.forget_destination(previous);
         self.wake.wake();
+        Ok(Some((previous.clone(), next)))
     }
 
     pub fn supports_host_directory_picker(&self) -> bool {
@@ -1920,19 +2010,27 @@ impl RunWorkbenchBinding {
         }
     }
 
-    pub fn available_presets(&self) -> Vec<String> {
+    pub fn approval_options(&self) -> Vec<ApprovalModeOption> {
         let active_sid = self.active_session_id();
         let ui = self.ui.lock().expect("run ui lock");
-        let controls = ui.controls_for_read(active_sid.as_deref());
-        if controls.approval_options.is_empty() {
-            AVAILABLE_PRESETS.iter().map(|s| (*s).to_owned()).collect()
-        } else {
-            controls
-                .approval_options
-                .iter()
-                .map(|o| o.label.clone())
-                .collect()
-        }
+        ui.controls_for_read(active_sid.as_deref())
+            .approval_options
+            .clone()
+    }
+
+    pub fn available_presets(&self) -> Vec<String> {
+        self.approval_options()
+            .into_iter()
+            .map(|option| option.label)
+            .collect()
+    }
+
+    pub fn selected_approval_value(&self) -> Option<String> {
+        let active_sid = self.active_session_id();
+        let ui = self.ui.lock().expect("run ui lock");
+        ui.controls_for_read(active_sid.as_deref())
+            .selected_approval_value
+            .clone()
     }
 
     pub fn refresh_controls(&self) {
@@ -2249,22 +2347,42 @@ impl RunWorkbenchBinding {
     }
 
     pub fn submit_destination(&self, destination: &ComposerDestination) {
+        let _ = self.try_submit_destination(destination);
+    }
+
+    /// Success means a ticket was prepared and dispatched. A later RPC failure
+    /// is reconciled by the destination controller, never replayed at the source.
+    pub fn try_submit_destination(&self, destination: &ComposerDestination) -> Result<()> {
         let snap = self.controller.snapshot();
-        if snap.selection.as_ref().map(|s| &s.destination) != Some(destination) {
-            return;
+        tekes_agent_contract::require(
+            snap.selection.as_ref().map(|s| &s.destination) == Some(destination),
+            "Draft selection changed",
+        )?;
+        // Submission preparation reapplies the mode. Do not undo a pending downgrade.
+        if let ComposerDestination::Run { scope } = destination {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            if guard
+                .controls_for_read(Some(&scope.session_id))
+                .pending_approval
+                .is_some()
+            {
+                let message = "Message not sent while permissions were changing. Send again.";
+                record_session_error_locked(
+                    &mut guard,
+                    &scope.session_id,
+                    Some(message.to_owned()),
+                );
+                drop(guard);
+                self.wake.wake();
+                return Err(tekes_agent_contract::Error::Protocol(message.into()));
+            }
         }
-        let Ok(batch) = self
+        let batch = self
             .staging
-            .batch(destination, &snap.draft, snap.connection_epoch)
-        else {
-            return;
-        };
-        let Ok(ticket) =
+            .batch(destination, &snap.draft, snap.connection_epoch)?;
+        let ticket =
             self.controller
-                .prepare_inputs(destination, PromptMode::Queue, batch.is_some())
-        else {
-            return;
-        };
+                .prepare_inputs(destination, PromptMode::Queue, batch.is_some())?;
         let prep = self.preparation_for_destination(destination);
         let controller = Arc::clone(&self.controller);
         let runtime = Arc::clone(&self.runtime);
@@ -2296,11 +2414,11 @@ impl RunWorkbenchBinding {
                     std::result::Result::Err(err_msg) => {
                         let _ = self.controller.cancel_prepared(ticket);
                         let mut guard = self.ui.lock().expect("run ui lock");
-                        guard.last_error = Some(err_msg);
+                        guard.last_error = Some(err_msg.clone());
                         guard.revision = guard.revision.saturating_add(1);
                         drop(guard);
                         self.wake.wake();
-                        return;
+                        return Err(tekes_agent_contract::Error::Protocol(err_msg));
                     }
                 };
                 let execution = if live_tools && !target_cwd.trim().is_empty() {
@@ -2437,6 +2555,105 @@ impl RunWorkbenchBinding {
             }
         }
         self.bump_ui();
+        Ok(())
+    }
+
+    /// Hand off an unchanged new-thread draft to a different local endpoint.
+    /// Only the receiving binding's controls and approval defaults apply.
+    pub fn submit_new_thread_from(
+        &self,
+        source: &Self,
+        expected: &tekes_agent_presentation::SelectionToken,
+        draft: &ComposerDraft,
+        target: DraftProjectTarget,
+        policy: Option<&tekes_agent_contract::AttachmentPolicy>,
+    ) -> Result<()> {
+        use tekes_agent_contract::{Error, require};
+        let original = source.run_snapshot();
+        require(
+            matches!(&expected.destination, ComposerDestination::NewThread { .. })
+                && original.selection.as_ref() == Some(expected)
+                && &original.draft == draft
+                && !original.submissions.iter().any(|s| s.blocks_submission()),
+            "Source draft changed or requires reconciliation",
+        )?;
+        require(
+            target.endpoint_id == self.endpoint_id()
+                && target.endpoint_id != source.endpoint_id()
+                && !target.is_remote
+                && source
+                    .active_draft_target()
+                    .is_some_and(|p| !p.is_remote && p.cwd == target.cwd),
+            "Target project is incompatible",
+        )?;
+        require(!draft.artifacts.iter().any(|a| matches!(a, ComposerArtifact::Attachment { content, .. } if content["type"] != "staged")), "Only local attachments can change endpoints")?;
+        let batch =
+            source
+                .staging
+                .batch(&expected.destination, draft, original.connection_epoch)?;
+        let dest = ComposerDestination::NewThread {
+            endpoint_id: target.endpoint_id.clone(),
+            workspace_id: target.workspace_id.clone(),
+        };
+        let existing = self.controller.available_new_thread_draft(&dest)?;
+        require(
+            draft_accepts_transfer(&existing),
+            "Target already has a draft",
+        )?;
+        let preset = draft.settings.get("sessionPreset").and_then(Value::as_str);
+        require(
+            preset == self.selected_draft_session_preset_id().as_deref(),
+            "Select a compatible session preset before switching endpoints",
+        )?;
+        let caps = self
+            .runtime
+            .inspect(|state| state.endpoint_capabilities.clone());
+        require(
+            caps.supports("session.create"),
+            "Target cannot create sessions",
+        )?;
+        if let Some(batch) = &batch {
+            let policy = policy
+                .ok_or_else(|| Error::Protocol("Target attachment policy unavailable".into()))?;
+            require(
+                caps.supports("attachments.policy"),
+                "Target does not support attachments",
+            )?;
+            batch.copy_to(
+                &self.staging,
+                &dest,
+                policy,
+                caps.supports("session.uploadFile"),
+            )?;
+        }
+        let result = (|| {
+            self.begin_new_thread_draft(target);
+            let receiver = self.run_snapshot();
+            require(
+                receiver.selection.as_ref().map(|s| &s.destination) == Some(&dest)
+                    && receiver.can_submit,
+                "Target draft is unavailable",
+            )?;
+            let mut incoming = draft.clone();
+            incoming.settings.clone_from(&existing.settings);
+            self.controller.edit(&dest, incoming)?;
+            if let Err(error) = self.try_submit_destination(&dest) {
+                self.controller.edit(&dest, existing)?;
+                return Err(error);
+            }
+            Ok(())
+        })();
+        if let Some(batch) = batch {
+            batch.remove_from(if result.is_ok() {
+                &source.staging
+            } else {
+                &self.staging
+            });
+        }
+        result?;
+        source.controller.forget_destination(&expected.destination);
+        source.bump_ui();
+        Ok(())
     }
 
     pub fn cancel_scope(&self, scope: &RunScope) {
@@ -3251,83 +3468,181 @@ impl RunWorkbenchBinding {
     }
 
     pub fn set_preset(&self, index: usize) {
-        let presets = self.available_presets();
-        let Some(preset) = presets.get(index).cloned() else {
-            return;
-        };
+        self.apply_preset_on(&self.controller.snapshot(), |controls| {
+            controls.approval_options.get(index)
+        });
+    }
+
+    /// Apply a raw policy choice only to the selection that requested it.
+    pub fn select_approval_value(&self, value: &str, target: &RunSnapshot) -> bool {
         let snap = self.controller.snapshot();
-        let target_scope = snap.selection.as_ref().and_then(|t| match &t.destination {
-            ComposerDestination::Run { scope } => Some(scope.clone()),
+        if snap.selection.is_none()
+            || snap.selection != target.selection
+            || snap.connection_epoch != target.connection_epoch
+        {
+            return false;
+        }
+        self.apply_preset_on(&snap, |controls| {
+            if controls.selected_approval_value.as_deref() == Some(value) {
+                return None;
+            }
+            controls
+                .approval_options
+                .iter()
+                .find(|option| option.value == value)
+        })
+    }
+
+    fn apply_preset_on(
+        &self,
+        snap: &RunSnapshot,
+        choose: impl FnOnce(&SessionControlState) -> Option<&ApprovalModeOption>,
+    ) -> bool {
+        let scope = snap.selection.as_ref().and_then(|t| match &t.destination {
+            ComposerDestination::Run { scope } => Some(scope),
             _ => None,
         });
-        let target_sid = target_scope.as_ref().map(|s| s.session_id.clone());
-        let expected_epoch = self.runtime.inspect(|s| s.connection_epoch);
-        let active_cwd = self.active_cwd();
-        let approval_value = {
+        let sid = scope.map(|s| s.session_id.as_str());
+        let live = scope.filter(|_| {
+            self.runtime
+                .inspect(|s| s.endpoint_capabilities.supports("approvals.select"))
+        });
+        let cwd = self
+            .active_cwd()
+            .map(|cwd| normalize_cwd_key(&cwd))
+            .filter(|key| !key.is_empty());
+        let (option, generation, request_id) = {
             let mut guard = self.ui.lock().expect("run ui lock");
-            let raw_val = {
-                let controls = guard.controls_for_mut(target_sid.as_deref());
-                controls.selected_preset = preset.clone();
-                controls.approval_generation = controls.approval_generation.saturating_add(1);
-                let raw_val = controls
-                    .approval_options
-                    .get(index)
-                    .map(|o| o.value.clone())
-                    .or_else(|| match preset.as_str() {
-                        "Workspace Write" => Some("workspace-write".to_owned()),
-                        "Read Only" => Some("read-only".to_owned()),
-                        "Full Access" => Some("danger-full-access".to_owned()),
-                        _ => None,
-                    });
-                controls.selected_approval_value = raw_val.clone();
-                raw_val
+            let Some(option) = choose(guard.controls_for_read(sid)).cloned() else {
+                return false;
             };
-            if let (Some(cwd), Some(val)) = (&active_cwd, &raw_val) {
-                let key = normalize_cwd_key(cwd);
-                if !key.is_empty() {
-                    guard.project_approval_modes.insert(key, val.clone());
-                }
+            let controls = guard.controls_for_mut(sid);
+            if controls.pending_approval.as_deref() == Some(option.value.as_str()) {
+                return false;
+            }
+            controls.approval_generation = controls.approval_generation.saturating_add(1);
+            let generation = controls.approval_generation;
+            controls.pending_approval = live.map(|_| option.value.clone());
+            if live.is_none() {
+                apply_approval_value_to_controls(controls, &option.value);
             }
             guard.revision = guard.revision.saturating_add(1);
-            raw_val
+            let request_id = guard.revision;
+            if let Some(key) = &cwd {
+                if let Some(scope) = live {
+                    if scope.thread_id == scope.session_id {
+                        guard
+                            .pending_project_approvals
+                            .insert(key.clone(), request_id);
+                    }
+                } else {
+                    guard.pending_project_approvals.remove(key);
+                    guard
+                        .project_approval_modes
+                        .insert(key.clone(), option.value.clone());
+                }
+            }
+            (option, generation, request_id)
         };
-        self.commit_draft_setting_on(
-            snap.selection.as_ref(),
-            &snap.draft.settings,
-            "preset",
-            json!(preset),
-        );
-        if let Some(mode) = approval_value
-            && let Some(scope) = target_scope
-            && self
-                .runtime
-                .inspect(|s| s.endpoint_capabilities.supports("approvals.select"))
-        {
-            let runtime = Arc::clone(&self.runtime);
-            let runtime_check = Arc::clone(&self.runtime);
-            let wake = Arc::clone(&self.wake);
-            self.handle.spawn(async move {
-                let rpc = format!("approvals-select-{}", uuid::Uuid::new_v4());
-                let _ = runtime
-                    .call_optional_at_epoch_with_validation(
-                        expected_epoch,
-                        "approvals.select",
-                        json!({ "sessionId": scope.session_id, "mode": mode }),
-                        &rpc,
-                        move || {
-                            runtime_check.inspect(|state| {
-                                tekes_agent_contract::require(
-                                    state.connection == ConnectionState::Ready
-                                        && state.connection_epoch == expected_epoch,
-                                    "stale connection epoch at approval update",
-                                )
-                            })
-                        },
+        let Some(scope) = live else {
+            self.commit_draft_setting_on(
+                snap.selection.as_ref(),
+                &snap.draft.settings,
+                "preset",
+                json!(option.label),
+            );
+            return true;
+        };
+        let sid = scope.session_id.clone();
+        let selection = snap.selection.clone();
+        let expected_epoch = snap.connection_epoch;
+        let runtime = Arc::clone(&self.runtime);
+        let controller = Arc::clone(&self.controller);
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        let start_error_seq = current_session_error_seq(&ui, &sid);
+        self.handle.spawn(async move {
+            let rpc = format!("approvals-select-{}", uuid::Uuid::new_v4());
+            let result = runtime
+                .call_optional_at_epoch_with_validation(
+                    expected_epoch,
+                    "approvals.select",
+                    json!({ "sessionId": sid, "mode": option.value }),
+                    &rpc,
+                    || {
+                        let guard = ui.lock().expect("run ui lock");
+                        tekes_agent_contract::require(
+                            !guard.dropped
+                                && guard.controls_for_read(Some(&sid)).approval_generation
+                                    == generation,
+                            "Superseded permission change",
+                        )
+                    },
+                )
+                .await
+                .and_then(|reply| {
+                    // Kernel and Pi return the effective mode. DSH acknowledges the command.
+                    tekes_agent_contract::require(
+                        reply.get("mode").map_or_else(
+                            || reply["accepted"] == true || reply["ok"] == true,
+                            |actual| actual.as_str() == Some(option.value.as_str()),
+                        ),
+                        "Endpoint did not confirm the requested permission",
                     )
-                    .await;
-                wake.wake();
+                });
+            let current = runtime.inspect(|s| {
+                s.connection_epoch == expected_epoch && s.connection == ConnectionState::Ready
             });
-        }
+            let mut guard = ui.lock().expect("run ui lock");
+            let project =
+                cwd.filter(|key| guard.pending_project_approvals.get(key) == Some(&request_id));
+            if let Some(key) = &project {
+                guard.pending_project_approvals.remove(key);
+            }
+            if guard.dropped
+                || guard.controls_for_read(Some(&sid)).approval_generation != generation
+            {
+                return;
+            }
+            let controls = guard.controls_for_mut(Some(&sid));
+            controls.pending_approval = None;
+            controls.approval_generation = controls.approval_generation.saturating_add(1);
+            if !current {
+                drop(guard);
+                wake.wake();
+                return;
+            }
+            if let Err(err) = result {
+                let message = format!("Permission change failed: {}", err.user_facing_message());
+                record_session_error_locked(&mut guard, &sid, Some(message));
+                drop(guard);
+                wake.wake();
+                return;
+            }
+            apply_approval_value_to_controls(controls, &option.value);
+            clear_session_error_if_not_newer_locked(&mut guard, &sid, start_error_seq);
+            let hook = project.and_then(|key| {
+                guard
+                    .project_approval_modes
+                    .insert(key.clone(), option.value.clone());
+                guard.live_approval_hook.clone().map(|hook| (hook, key))
+            });
+            guard.revision = guard.revision.saturating_add(1);
+            drop(guard);
+            let now = controller.snapshot();
+            if let Some(token) = &selection
+                && now.selection.as_ref() == Some(token)
+            {
+                let mut settings = now.draft.settings.clone();
+                settings.insert("preset".into(), json!(option.label));
+                controller.commit_settings(token, settings, false);
+            }
+            if let Some((hook, key)) = hook {
+                hook(&key, &option.value);
+            }
+            wake.wake();
+        });
+        true
     }
 
     pub fn selected_effort(&self) -> String {
@@ -4833,32 +5148,46 @@ async fn refresh_controls_async(
                 let mut guard = ui.lock().expect("run ui lock");
                 let cur_controls = guard.controls_for_read(session_id.as_deref()).clone();
                 if cur_controls.model_generation == start_model_gen {
-                    let matched = cur_model
+                    let find = |provider: Option<&str>, model: &str| {
+                        entries
+                            .iter()
+                            .find(|e| e.id == model && provider.is_none_or(|pid| e.provider == pid))
+                    };
+                    let selected = || {
+                        find(
+                            cur_controls.selected_provider.as_deref(),
+                            &cur_controls.selected_model,
+                        )
+                    };
+                    // The endpoint's global default can lag a host's edited connection.
+                    // A model the user picked in this draft still takes precedence.
+                    let draft = if session_id.is_some() {
+                        None
+                    } else if cur_controls.user_chose_model_controls {
+                        selected()
+                    } else {
+                        guard
+                            .draft_model_default
+                            .as_ref()
+                            .and_then(|(provider, model)| find(provider.as_deref(), model))
+                    };
+                    let current = cur_model
                         .as_deref()
-                        .and_then(|mid| {
-                            entries.iter().find(|e| {
-                                e.id == mid
-                                    && cur_provider.as_deref().is_none_or(|pid| e.provider == pid)
-                            })
-                        })
-                        .or_else(|| {
-                            entries.iter().find(|e| {
-                                e.id == cur_controls.selected_model
-                                    && cur_controls
-                                        .selected_provider
-                                        .as_deref()
-                                        .is_none_or(|pid| e.provider == pid)
-                            })
-                        })
-                        .or_else(|| entries.first())
-                        .cloned();
+                        .and_then(|model| find(cur_provider.as_deref(), model));
+                    let matched = draft
+                        .or(current)
+                        .or_else(selected)
+                        .or_else(|| entries.first());
+                    // Pi advertises the current model's effort even if the draft
+                    // targets a different provider with no reasoning support.
+                    let current_effort = cur_effort.as_deref().filter(|_| current == matched);
+                    let matched = matched.cloned();
                     let controls = guard.controls_for_mut(session_id.as_deref());
                     controls.models_catalog = entries;
                     if let Some(entry) = matched {
                         controls.selected_provider = Some(entry.provider.clone());
                         controls.selected_model = entry.id.clone();
-                        if let Some(eff) = cur_effort
-                            .as_deref()
+                        if let Some(eff) = current_effort
                             .filter(|s| !s.is_empty())
                             .or(entry.default_effort.as_deref())
                             .or_else(|| entry.efforts.first().map(String::as_str))
@@ -4921,17 +5250,16 @@ async fn refresh_controls_async(
                 if !options.is_empty() {
                     let active_now = current_selected_session_id(&controller);
                     let mut guard = ui.lock().expect("run ui lock");
-                    if guard
-                        .controls_for_read(session_id.as_deref())
-                        .approval_generation
-                        == start_approval_gen
+                    let current = guard.controls_for_read(session_id.as_deref());
+                    if current.approval_generation == start_approval_gen
+                        && current.pending_approval.is_none()
                     {
                         let controls = guard.controls_for_mut(session_id.as_deref());
                         controls.approval_options = options;
-                        if let Some(val) = sel_val {
-                            controls.selected_approval_value = Some(val);
-                        }
-                        if let Some(label) = sel_label {
+                        if session_id.is_none() {
+                            guard.restore_draft_approval();
+                        } else if let (Some(value), Some(label)) = (sel_val, sel_label) {
+                            controls.selected_approval_value = Some(value);
                             controls.selected_preset = label;
                         }
                         if session_id.is_none() || active_now == session_id {

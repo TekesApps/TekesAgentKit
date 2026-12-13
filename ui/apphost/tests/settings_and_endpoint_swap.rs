@@ -203,20 +203,20 @@ impl SessionEndpoint for SettingsMockEndpoint {
     async fn call(&self, method: &str, payload: Value, _rpc_id: &str) -> AgentResult<Value> {
         match method {
             "session.models" | "models.list" => Ok(json!({
-                "selected": { "provider": "provider-a", "model": "gpt-5" },
+                "selected": { "provider": "provider-a", "model": "gpt-5", "reasoningEffort": "high" },
                 "providers": [
                     {
                         "id": "provider-a",
                         "name": "Provider A",
                         "models": [
-                            { "id": "gpt-5", "name": "gpt-5", "efforts": ["low", "medium"], "defaultEffort": "medium" }
+                            { "id": "gpt-5", "name": "gpt-5", "reasoning": { "efforts": ["low", "medium", "high"], "defaultEffort": "medium" } }
                         ]
                     },
                     {
                         "id": "provider-b",
                         "name": "Provider B",
                         "models": [
-                            { "id": "gpt-5", "name": "gpt-5", "efforts": ["high"], "defaultEffort": "high" }
+                            { "id": "gpt-5", "name": "gpt-5" }
                         ]
                     }
                 ]
@@ -224,6 +224,9 @@ impl SessionEndpoint for SettingsMockEndpoint {
             "session.selectModel" => {
                 let p = payload["provider"].as_str().unwrap_or("").to_owned();
                 let m = payload["model"].as_str().unwrap_or("").to_owned();
+                if p == "provider-b" {
+                    assert!(payload.get("reasoningEffort").is_none());
+                }
                 self.selected_models.lock().unwrap().push((p, m));
                 Ok(json!({ "ok": true }))
             }
@@ -299,6 +302,30 @@ fn replace_active_run_binding_swaps_endpoint_and_unregisters_previous() {
             session_id: "sess-2".to_owned(),
         })
     );
+
+    wb.attach_run_binding(run1);
+    wb.activate_project("ep-one", "/tmp/optional-project", false)
+        .unwrap();
+    wb.register_open_project("ep-two", "/tmp/old-default", false);
+    assert_eq!(sidebar.endpoint_count(), 2);
+    wb.replace_all_run_bindings(run2.clone());
+    assert_eq!(sidebar.endpoint_count(), 1);
+    assert!(wb.run_binding_for("ep-one").is_none());
+    assert_eq!(wb.run_binding().unwrap().endpoint_id(), "ep-two");
+    assert!(wb.active_project().is_none());
+    assert!(wb.active_workspace_id().is_none());
+    assert!(
+        wb.known_projects()
+            .iter()
+            .all(|p| p.endpoint_id == "ep-two")
+    );
+    assert!(sidebar.registered_workspaces("ep-one").is_empty());
+    assert_eq!(sidebar.registered_workspaces("ep-two").len(), 1);
+    let project = wb
+        .activate_project("ep-two", "/tmp/old-default", false)
+        .unwrap();
+    wb.replace_all_run_bindings(run2);
+    assert_eq!(wb.active_project(), Some(project));
 }
 
 #[test]
@@ -335,6 +362,18 @@ fn duplicate_model_ids_across_providers_select_exact_provider_and_model() {
             Arc::clone(&wake),
         )
     };
+    run.set_draft_model_default(Some("provider-b".into()), "gpt-5".into());
+    run.refresh_controls_blocking();
+    assert_eq!(run.selected_provider().as_deref(), Some("provider-b"));
+    assert_eq!(run.selected_effort(), "Default");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "draft initialization changed a live session"
+    );
+    assert!(run.select_provider_and_model(Some("provider-a"), "gpt-5"));
+    run.refresh_controls_blocking();
+    assert_eq!(run.selected_provider().as_deref(), Some("provider-a"));
+    assert_eq!(run.selected_effort(), "High");
     run.open_initial_session("sess-m").unwrap();
     run.refresh_controls_blocking();
 

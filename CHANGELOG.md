@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.4 — 2026-12-14
+
+- [#146](https://github.com/TekesApps/TekesAgentKit/issues/146) requires an explicit host confirmation for the native Full Access menu item. A denied live change leaves the last confirmed value in place. Use `set_live_approval_hook` to save an acknowledged session preference. New drafts recover the target project's own permission.
+- [#147](https://github.com/TekesApps/TekesAgentKit/issues/147) publishes committed search text. Sidebar queries no longer run on unfinished input method composition.
+- [#148](https://github.com/TekesApps/TekesAgentKit/issues/148) lets a host route a new draft to another local harness, keep its model default and move a choice with a transferred draft. A busy destination, an occupied draft or incompatible attachment policy prevents transfer. Existing sessions retain their endpoint.
+- [#38](https://github.com/TekesApps/TekesAgentKit/issues/38) shows a temporary waiting indicator when reasoning is hidden. Long expanded reasoning has a separate scrolling region.
+- Pin native consumers to [TekesUI 0.5.5](https://github.com/TekesApps/TekesUI/releases/tag/v0.5.5) at `3b736ec96c45260438d8834f27dd7db3677982f1`. Threads grouping and the Web contract remain unchanged. See the [native host guide](docs/tekesui-apphost-architecture.md). Tests with controlled endpoints do not verify every live provider, VoiceOver or physical input source.
+
 ## 0.7.3 — 2026-12-13
 
 - [#143](https://github.com/TekesApps/TekesAgentKit/issues/143) — Pin native consumers to [TekesUI 0.5.4](https://github.com/TekesApps/TekesUI/releases/tag/v0.5.4) at `f61b82721e4884c5b5eb34ea9c189b81337aebb0` for window headers and switch activation. Restore the saved Harness switch value when a retry returns the same rejection. Each click or Space activation sends one intent.

@@ -1,6 +1,13 @@
 # AgentKit × TekesUI `AppHost` 容器架构规范
 
-状态：正式设计基线（通过精确公开提交 `f61b82721e4884c5b5eb34ea9c189b81337aebb0`、`pinType: exact-commit` 消费 `TekesUI` `0.5.4` 包族）。
+状态：正式设计基线（通过精确公开提交 `3b736ec96c45260438d8834f27dd7db3677982f1`、`pinType: exact-commit` 消费 `TekesUI` `0.5.5` 包族）。
+
+## 原生草稿、权限和转录
+
+- [跨连接草稿](https://github.com/TekesApps/TekesAgentKit/issues/148)由宿主通过 `set_draft_harness_hooks` 选择本地实例并准备连接。连接准备好后，宿主为接收端绑定设置项目权限、附件策略和提供方，在首次刷新前用 `set_draft_model_default` 设置新建会话的模型。仅在端点当前的供应商和模型均与草稿匹配时沿用该端点的推理档位。其他模型采用自身的可用档位，不支持推理的模型省略该参数。调用 `submit_draft_to` 时再次核对用户选择和原始草稿。目标已有内容时保留两份输入。宿主应在 `set_draft_retarget_hook` 收到迁移通知时同步转移实例选择。已发送的线程固定在原端点。
+- [权限变更](https://github.com/TekesApps/TekesAgentKit/issues/146)使用协议值。交互式宿主通过 `set_full_access_confirmation` 提供确认入口。没有回调、取消或会话已切换时均放弃操作。普通会话的变更在端点确认后才生效。需要持久化的宿主可以用 `set_live_approval_hook` 保存已确认的主会话权限。该回调在后台线程执行，不应直接操作窗口。新草稿无用户设置时按目标策略选择，Pi 使用其端点默认值。
+- [侧栏搜索](https://github.com/TekesApps/TekesAgentKit/issues/147)保留输入法的组合文本，只向搜索绑定提交确认的值。切换项目或语言不改变 Threads 的分组规则。
+- [转录](https://github.com/TekesApps/TekesAgentKit/issues/38)隐藏推理时，在首段回复或工具调用前显示本地化的等待状态。展开推理后短内容按实际高度显示，长内容可单独滚动。工具操作和回答留在外层。
 
 ## 独立窗口与阅读样式
 

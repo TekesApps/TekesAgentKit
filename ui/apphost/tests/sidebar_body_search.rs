@@ -12,9 +12,10 @@ use std::sync::{
 };
 use tekes_agent_apphost::SharedAgentWorkbench;
 use tekes_agent_components_ui::{
-    ResponsiveWidthMode, SIDEBAR_LOAD_MORE_BTN_ID, SIDEBAR_ROW_DECOR_BASE,
-    SIDEBAR_SEARCH_RETRY_BTN_ID, SIDEBAR_SEARCH_STATUS_TEXT_ID, SidebarIntent,
-    SidebarSearchRetryTargetModel, SidebarSearchStatusModel, SidebarSurface, SidebarViewModel,
+    ResponsiveWidthMode, SIDEBAR_LOAD_MORE_BTN_ID, SIDEBAR_ROW_DECOR_BASE, SIDEBAR_SEARCH_ID,
+    SIDEBAR_SEARCH_RETRY_BTN_ID, SIDEBAR_SEARCH_STATUS_TEXT_ID, SIDEBAR_SEARCH_TOGGLE_BTN_ID,
+    SidebarIntent, SidebarSearchRetryTargetModel, SidebarSearchStatusModel, SidebarSurface,
+    SidebarViewModel,
 };
 use tekes_agent_contract::{
     EndpointCapabilities, EndpointConnector, Error as AgentError, FrameStream, HistoryPage,
@@ -27,9 +28,9 @@ use tekes_agent_ui_bindings::{RunWorkbenchBinding, SidebarWorkbenchBinding, UiWa
 use tekes_ui_controls::{
     ButtonTextAlign, ButtonTextRenderer, TextSurfaceHost, TextSurfaceTextRenderer,
     composition::{
-        ComponentId, ContentAction, ContentActionKind, ContentActionRecord, ContentActionSource,
-        ContentEvent, ContentHost, PointerButton, PointerEvent, PointerModifiers, PointerPhase,
-        TextContent,
+        AccessibilityAction, ComponentId, ContentAction, ContentActionKind, ContentActionRecord,
+        ContentActionSource, ContentEvent, ContentHost, PointerButton, PointerEvent,
+        PointerModifiers, PointerPhase, SearchFieldContent, TextContent,
     },
 };
 use tekes_ui_scene::{Point, Rect, Scene, Size};
@@ -458,6 +459,10 @@ fn render_sidebar(
         show_endpoint_badges: sidebar_binding.endpoint_count() > 1,
     };
     surface.sync(host, &vm, ResponsiveWidthMode::Expanded);
+    render_host(host, text);
+}
+
+fn render_host(host: &mut ContentHost, text: &mut TestTextBackend) {
     let rect = Rect::new(0.0, 0.0, 320.0, 720.0);
     host.render(
         &mut Scene::new(),
@@ -467,6 +472,86 @@ fn render_sidebar(
         Palette::from(Theme::LIGHT),
     )
     .unwrap();
+}
+
+#[test]
+fn sidebar_search_publishes_only_committed_input() {
+    let mut host = ContentHost::new(SidebarSurface::build_content()).unwrap();
+    host.set_window_active(true);
+    host.set_action_events(true);
+    let mut surface = SidebarSurface::new();
+    let mut text = TestTextBackend::new();
+    render_host(&mut host, &mut text);
+    host.accessibility_action(
+        SIDEBAR_SEARCH_TOGGLE_BTN_ID,
+        None,
+        AccessibilityAction::Press,
+    );
+    let records = host.drain_action_records();
+    surface.handle_actions(&mut host, None, &records);
+    render_host(&mut host, &mut text);
+    host.focus(Some(SIDEBAR_SEARCH_ID), true);
+
+    let mut edit = |host: &mut ContentHost, event: ContentEvent, expected: Option<&str>| {
+        assert!(host.event(&event).consumed);
+        let records = host.drain_action_records();
+        let intents = surface.handle_actions(host, None, &records);
+        if let Some(query) = expected {
+            assert_eq!(intents, [SidebarIntent::SearchChanged(query.into())]);
+        } else {
+            assert!(intents.is_empty(), "{event:?}: {intents:?}");
+        }
+        assert!(surface.handle_actions(host, None, &[]).is_empty());
+    };
+    let commit = |text: &str| ContentEvent::Commit {
+        text: text.into(),
+        replacement: None,
+    };
+    let preedit = |text: &str| {
+        let end = text.encode_utf16().count();
+        ContentEvent::Preedit {
+            text: text.into(),
+            selection: end..end,
+            clauses: Vec::new(),
+            replacement: None,
+        }
+    };
+
+    edit(&mut host, commit("A😀B"), Some("A😀B"));
+    render_host(&mut host, &mut text);
+    assert!(
+        host.accessibility_action(
+            SIDEBAR_SEARCH_ID,
+            None,
+            AccessibilityAction::SetSelection(1..3)
+        )
+        .consumed
+    );
+    edit(&mut host, preedit("ni"), None);
+    edit(&mut host, preedit("nihao"), None);
+    edit(&mut host, preedit(""), None);
+    let field = host
+        .get(SIDEBAR_SEARCH_ID)
+        .unwrap()
+        .component::<SearchFieldContent>()
+        .unwrap();
+    assert_eq!(field.query(), "A😀B");
+    assert_eq!(field.input().selection(), 1..3);
+    assert_eq!(field.input().marked(), None);
+
+    edit(&mut host, preedit("nihao"), None);
+    edit(&mut host, commit("你好"), Some("A你好B"));
+    edit(&mut host, commit("!"), Some("A你好!B"));
+    edit(&mut host, preedit("x"), None);
+    edit(&mut host, ContentEvent::Unmark, Some("A你好!xB"));
+    edit(
+        &mut host,
+        ContentEvent::Commit {
+            text: String::new(),
+            replacement: Some(0..6),
+        },
+        Some(""),
+    );
 }
 
 async fn wait_runtime_ready(runtime: &SessionRuntime) {

@@ -12,20 +12,21 @@ use crate::ui_helpers::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use tekes_agent_presentation::{
-    ActionablePrompt, ConnectionPhase, RunScope, RunSnapshot, TranscriptAttachmentDisplayItem,
-    TranscriptDocument, TranscriptItem, TranscriptItemKind, TranscriptToolReportWording,
-    TranscriptToolRowInputs, TranscriptToolRowWording,
+    ActionablePrompt, ConnectionPhase, RunPhase, RunScope, RunSnapshot,
+    TranscriptAttachmentDisplayItem, TranscriptBlockContent, TranscriptDocument, TranscriptItem,
+    TranscriptItemKind, TranscriptToolReportWording, TranscriptToolRowInputs,
+    TranscriptToolRowWording,
 };
 use tekes_ui_controls::{
     ButtonFramePolicy, ButtonTextAlign, ButtonTextRenderer, ButtonVariant, ReadingAnchorUpdate,
-    ReadingController, ReadingDocumentVersion, ScrollArea, ScrollRevealOptions, TextRangeMapping,
-    TextSurface, TextSurfacePresentation,
+    ReadingController, ReadingDocumentVersion, ScrollArea, ScrollPolicy, ScrollRevealOptions,
+    TextRangeMapping, TextSurface, TextSurfacePresentation,
     composition::{
         AccessibilityAction, Button, Component, ComponentId, Content, ContentActionKind,
         ContentActionPayload, ContentActionRecord, ContentEvent, ContentHost, ContentResponse,
         ContentRole, ContentSemantics, ContentTheme, CurveSubtreeCapability, ImageContent,
         ImageSemantics, RichContent, RichDocument, ScrollContent, SearchCommandKind,
-        SearchFieldContent, StackContent, TextContent,
+        SearchFieldContent, StackContent, TextContent, TextFieldContent, TextViewport,
     },
     layout::{Insets, MeasuredChild},
 };
@@ -375,34 +376,41 @@ struct TurnRenderModel {
     tools: Vec<TurnToolModel>,
     assistant_markdown: String,
     error_text: Option<String>,
+    show_thinking: bool,
     is_latest_settled: bool,
 }
 
 impl TurnRenderModel {
-    fn activity_title(&self) -> String {
+    fn activity_title(&self, locale: crate::AgentLocale) -> String {
         let has_reason = !self.reasoning_parts.is_empty();
         let tool_count = self.tools.len();
         let any_running = self.tools.iter().any(|t| t.running);
-        if has_reason && tool_count > 0 {
-            let prefix = if any_running {
-                "Thinking"
+        let thought = locale.text("Thought process", "推理过程");
+        if tool_count == 0 {
+            return if has_reason {
+                thought.to_owned()
             } else {
-                "Thought process"
+                String::new()
             };
-            format!(
-                "{prefix} · {tool_count} tool{}",
+        }
+        let count = match locale {
+            crate::AgentLocale::En => format!(
+                "{tool_count} tool{}",
                 if tool_count == 1 { "" } else { "s" }
-            )
-        } else if tool_count > 0 {
-            let verb = if any_running { "Working · " } else { "Used " };
-            format!(
-                "{verb}{tool_count} tool{}",
-                if tool_count == 1 { "" } else { "s" }
-            )
-        } else if has_reason {
-            "Thought process".to_owned()
+            ),
+            crate::AgentLocale::ZhHans => format!("{tool_count} 个工具"),
+        };
+        if has_reason {
+            let prefix = if any_running {
+                locale.text("Thinking", "思考中")
+            } else {
+                thought
+            };
+            format!("{prefix} · {count}")
+        } else if any_running {
+            format!("{} · {count}", locale.text("Working", "执行中"))
         } else {
-            String::new()
+            format!("{} {count}", locale.text("Used", "已使用"))
         }
     }
 }
@@ -737,7 +745,13 @@ impl TranscriptSurface {
             }
         }
 
-        let activity_title = turn.activity_title();
+        if turn.show_thinking {
+            children.push(Content::new(
+                ComponentId(base + 9),
+                secondary_text(self.locale.text("Thinking…", "思考中…")),
+            ));
+        }
+        let activity_title = turn.activity_title(self.locale);
         if !activity_title.is_empty() {
             let toggle_id = ComponentId(base + 5);
             self.turn_toggle_ids
@@ -768,10 +782,15 @@ impl TranscriptSurface {
             if expanded {
                 let mut detail_children = Vec::new();
                 if !turn.reasoning_parts.is_empty() {
-                    detail_children.push(Content::new(
-                        ComponentId(base + 8),
-                        secondary_text(turn.reasoning_parts.join("\n\n")),
-                    ));
+                    let mut reasoning = TextFieldContent::read_only_content(
+                        self.locale.text("Reasoning", "推理过程"),
+                        &turn.reasoning_parts.join("\n\n"),
+                        proposal::TextRole::UiSecondary,
+                    )
+                    .with_viewport(TextViewport::Grow { min: 0., max: 180. });
+                    reasoning.set_scroll_policy(ScrollPolicy::Disabled, ScrollPolicy::Auto);
+                    reasoning.set_scrollbar_visibility(false, true);
+                    detail_children.push(Content::new(ComponentId(base + 8), reasoning));
                 }
                 for tool in &turn.tools {
                     let action_target = if let Some(path) = &tool.artifact_path {
@@ -1131,10 +1150,22 @@ impl TranscriptSurface {
     }
 
     fn sync_turns(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot, dest_key: &str) {
+        let waiting_turn = snapshot
+            .live_presentation_turn()
+            .filter(|_| {
+                !self.show_reasoning
+                    && self.session_error.is_none()
+                    && snapshot
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.phase == RunPhase::Running && run.error.is_none())
+            })
+            .map(|turn| turn.id.as_str());
         let turns = collect_turn_models(
             snapshot,
             &self.search_query,
             self.show_reasoning,
+            waiting_turn,
             self.locale,
         );
         let reading_key = format!("transcript:{dest_key}:q:{}", self.search_query);
@@ -1687,10 +1718,30 @@ fn user_message_text(raw: &str, locale: crate::AgentLocale) -> Cow<'_, str> {
     Cow::Owned(parts.join("\n\n"))
 }
 
+fn ends_initial_wait(item: &TranscriptItem) -> bool {
+    match item.kind {
+        TranscriptItemKind::Error => true,
+        TranscriptItemKind::Assistant => {
+            item.is_final
+                || item.failure_message().is_some()
+                || !item.text.trim().is_empty()
+                || !item.attachments.is_empty()
+                // A streamed tool reference can arrive before its full tool row.
+                || item.content_blocks.iter().flatten().any(|block| match &block.content {
+                    TranscriptBlockContent::Reasoning { .. } => false,
+                    TranscriptBlockContent::Text { text } => !text.trim().is_empty(),
+                    _ => true,
+                })
+        }
+        _ => false,
+    }
+}
+
 fn collect_turn_models(
     snapshot: &RunSnapshot,
     search_query: &str,
     show_reasoning: bool,
+    waiting_turn: Option<&str>,
     locale: crate::AgentLocale,
 ) -> Vec<TurnRenderModel> {
     let query = search_query.trim().to_lowercase();
@@ -1731,6 +1782,7 @@ fn collect_turn_models(
                         tools: Vec::new(),
                         assistant_markdown: String::new(),
                         error_text: None,
+                        show_thinking: false,
                         is_latest_settled: false,
                     });
                 }
@@ -1745,6 +1797,7 @@ fn collect_turn_models(
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
                             error_text: None,
+                            show_thinking: false,
                             is_latest_settled: false,
                         }
                     });
@@ -1761,6 +1814,7 @@ fn collect_turn_models(
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
                             error_text: None,
+                            show_thinking: false,
                             is_latest_settled: false,
                         }
                     });
@@ -1791,6 +1845,7 @@ fn collect_turn_models(
                 tools: Vec::new(),
                 assistant_markdown: String::new(),
                 error_text: Some(format!("No messages matching \"{search_query}\".")),
+                show_thinking: false,
                 is_latest_settled: false,
             });
         }
@@ -1810,6 +1865,7 @@ fn collect_turn_models(
             tools: Vec::new(),
             assistant_markdown: String::new(),
             error_text: Some(notice.item.text.clone()),
+            show_thinking: false,
             is_latest_settled: false,
         });
     }
@@ -1918,7 +1974,14 @@ fn collect_turn_models(
             }
         }
 
-        if user_text.is_empty()
+        let show_thinking = waiting_turn == Some(section.id)
+            && tools.is_empty()
+            && !section
+                .outputs
+                .iter()
+                .any(|output| ends_initial_wait(output.item));
+        if !show_thinking
+            && user_text.is_empty()
             && attachments.is_empty()
             && reasoning_parts.is_empty()
             && tools.is_empty()
@@ -1937,6 +2000,7 @@ fn collect_turn_models(
             tools,
             assistant_markdown,
             error_text,
+            show_thinking,
             is_latest_settled: false,
         });
     }
@@ -1958,6 +2022,7 @@ fn collect_turn_models(
             tools: Vec::new(),
             assistant_markdown: String::new(),
             error_text: Some(format!("No messages matching \"{search_query}\".")),
+            show_thinking: false,
             is_latest_settled: false,
         });
     }
@@ -1966,7 +2031,7 @@ fn collect_turn_models(
 }
 
 pub(crate) fn format_transcript_body(snapshot: &RunSnapshot) -> String {
-    let models = collect_turn_models(snapshot, "", true, crate::AgentLocale::default());
+    let models = collect_turn_models(snapshot, "", true, None, crate::AgentLocale::default());
     let mut chunks = Vec::new();
     for m in models {
         if !m.user_text.is_empty() {

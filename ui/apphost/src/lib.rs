@@ -35,4 +35,4 @@ pub use sidechat::SideChatContainer;
 pub use summary::SummaryContainer;
 pub use tasks_queue::TasksQueueContainer;
 pub use tekes_agent_components_ui::AgentLocale;
-pub use workbench::{ActiveProjectContext, AppHostWakeHub, SharedAgentWorkbench};
+pub use workbench::{ActiveProjectContext, AppHostWakeHub, DraftSubmission, SharedAgentWorkbench};

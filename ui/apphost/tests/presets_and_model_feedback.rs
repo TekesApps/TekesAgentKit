@@ -492,18 +492,29 @@ fn setup_binding(
     caps: EndpointCapabilities,
     state: Arc<Mutex<MockState>>,
 ) -> (SharedAgentWorkbench, Arc<RunWorkbenchBinding>) {
+    let wb = SharedAgentWorkbench::new();
+    let run = endpoint_binding(rt, "kernel-local", caps, state);
+    wb.attach_run_binding(Arc::clone(&run));
+    (wb, run)
+}
+
+fn endpoint_binding(
+    rt: &tokio::runtime::Runtime,
+    endpoint: &str,
+    caps: EndpointCapabilities,
+    state: Arc<Mutex<MockState>>,
+) -> Arc<RunWorkbenchBinding> {
     let handle = rt.handle().clone();
     let wake: Arc<dyn UiWakeNotifier> = Arc::new(NoopWake);
-    let wb = SharedAgentWorkbench::new();
     let conn: Arc<dyn EndpointConnector> = Arc::new(PresetMockConnector {
-        endpoint_id: "kernel-local".to_owned(),
+        endpoint_id: endpoint.to_owned(),
         cwd: "/tmp/proj-26".to_owned(),
         caps,
         state,
     });
     let session_rt = {
         let _g = handle.enter();
-        Arc::new(SessionRuntime::spawn("kernel-local", conn))
+        Arc::new(SessionRuntime::spawn(endpoint, conn))
     };
     rt.block_on(session_rt.wait_ready(Duration::from_secs(3)))
         .unwrap();
@@ -511,12 +522,10 @@ fn setup_binding(
         let _g = handle.enter();
         Arc::new(RunController::new(Arc::clone(&session_rt)).unwrap())
     };
-    let run = {
+    {
         let _g = handle.enter();
-        RunWorkbenchBinding::new("kernel-local", session_rt, ctrl, handle, wake)
-    };
-    wb.attach_run_binding(Arc::clone(&run));
-    (wb, run)
+        RunWorkbenchBinding::new(endpoint, session_rt, ctrl, handle, wake)
+    }
 }
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -1073,6 +1082,7 @@ fn new_thread_attachment_retry_reuses_materialized_session_and_only_successful_r
     std::fs::write(&second, b"two").unwrap();
     run.retry_attachment(&draft, &failed);
     let b = wb.register_open_project("kernel-local", "/tmp/project-b", false);
+    wb.set_draft_retarget_hook(|_, _| panic!("A separated attachment draft must keep its route"));
     wb.retarget_draft_project("kernel-local", &b.workspace_id);
     assert!(run.draft_snapshot().artifacts.is_empty());
     wb.begin_new_thread_in_project("kernel-local", "/tmp/project-a", false);
@@ -1249,4 +1259,281 @@ fn pasted_image_only_is_inline_and_reopened_history_preview_is_scoped() {
     );
     run.select_session("other");
     assert!(run.attachment_preview(&run.run_snapshot()).is_none());
+}
+
+#[test]
+fn draft_harness_routes_only_the_captured_input_and_local_bytes_to_the_chosen_endpoint() {
+    use std::{cell::RefCell, rc::Rc};
+    use tekes_agent_ui_bindings::LocalAttachment;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let caps = caps_for(&[
+        "session.create",
+        "session.prompt",
+        "attachments.policy",
+        "session.uploadFile",
+    ]);
+    let source_state = Arc::new(Mutex::new(MockState::default()));
+    let target_state = Arc::new(Mutex::new(MockState::default()));
+    let (wb, source) = setup_binding(&rt, caps.clone(), source_state.clone());
+    let target = endpoint_binding(&rt, "pi-local", caps, target_state.clone());
+    let chosen = Rc::new(RefCell::new(None));
+    let pending = Rc::new(RefCell::new(None));
+    wb.set_draft_harness_hooks(
+        {
+            let chosen = chosen.clone();
+            move |_, dest| {
+                chosen
+                    .borrow()
+                    .as_ref()
+                    .filter(|(d, _)| d == dest)
+                    .map(|_| "Pi".to_owned())
+            }
+        },
+        {
+            let chosen = chosen.clone();
+            move |_, dest, label| *chosen.borrow_mut() = Some((dest.clone(), label.to_owned()))
+        },
+        {
+            let pending = pending.clone();
+            move |_, request| *pending.borrow_mut() = Some(request)
+        },
+    );
+    let action = LocalToolbarAction {
+        id: tekes_agent_apphost::RUN_TOOLBAR_HARNESS_CMD,
+        source: ContentActionSource::Programmatic,
+        payload: menu_selection_payload("Pi"),
+    };
+    source.select_session("empty");
+    assert!(AgentRunContainer::handle_toolbar_action(&wb, &action));
+    assert!(chosen.borrow().is_none());
+
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/proj-26", false);
+    let dest = source.current_destination().unwrap();
+    source.set_draft_text(&dest, "inspect".into());
+    let path = std::env::temp_dir().join(format!("route-{}.txt", uuid::Uuid::new_v4()));
+    std::fs::write(&path, b"one").unwrap();
+    source.stage_attachments(&dest, vec![LocalAttachment::File(path.clone())]);
+    let wait = Duration::from_secs(5);
+    assert!(wait_until(wait, || source
+        .attachment_statuses(&source.draft_snapshot())
+        .is_empty()));
+    std::fs::remove_file(path).unwrap();
+    let original = source.draft_snapshot();
+    assert!(AgentRunContainer::handle_toolbar_action(&wb, &action));
+    assert_eq!(*chosen.borrow(), Some((dest.clone(), "Pi".to_owned())));
+    assert_eq!(source.selected_harness(), "Tekes");
+    assert_eq!(source.draft_snapshot(), original);
+    let items = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(group) = &items[0] else {
+        panic!("setup group")
+    };
+    let LocalToolbarItem::Menu(menu) = &group.items[0] else {
+        panic!("harness menu")
+    };
+    assert!(
+        menu.entries.iter().any(
+            |e| matches!(e, MenuEntry::Item { value, checked: Some(true), .. } if value == "Pi")
+        )
+    );
+
+    assert_eq!(group.items.len(), 1);
+    assert!(menu.title.contains("Pi · "));
+    let approval = source.selected_approval_value();
+    let model = source.selected_model();
+    let effort = source.selected_effort();
+    for (id, value) in [
+        (
+            tekes_agent_apphost::RUN_TOOLBAR_APPROVAL_CMD,
+            "read-only".to_owned(),
+        ),
+        (
+            tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD,
+            source
+                .available_models()
+                .into_iter()
+                .find(|m| m != &model)
+                .unwrap(),
+        ),
+        (
+            RUN_TOOLBAR_EFFORT_CMD,
+            source
+                .available_efforts()
+                .into_iter()
+                .find(|e| e != &effort)
+                .unwrap(),
+        ),
+        (RUN_TOOLBAR_SESSION_PRESET_CMD, "preset:auto".to_owned()),
+    ] {
+        let stale = LocalToolbarAction {
+            id,
+            source: ContentActionSource::Programmatic,
+            payload: menu_selection_payload(&value),
+        };
+        assert!(AgentRunContainer::handle_toolbar_action(&wb, &stale));
+    }
+    assert_eq!(source.selected_approval_value(), approval);
+    assert_eq!(source.selected_model(), model);
+    assert_eq!(source.selected_effort(), effort);
+    assert_eq!(source.draft_snapshot(), original);
+
+    let capture = || {
+        wb.request_composer_send(&source, &dest);
+        pending.borrow_mut().take().unwrap()
+    };
+    let request = capture();
+    assert!(request.has_attachments());
+    assert!(wb.submit_draft_to(&request, "pi-local", None).is_err());
+    wb.attach_run_binding(target.clone());
+    let policy = rt
+        .block_on(target.runtime().attachment_policy(None))
+        .unwrap();
+    source.set_draft_text(&dest, "changed".into());
+    assert!(
+        wb.submit_draft_to(&request, "pi-local", Some(&policy))
+            .is_err()
+    );
+    source.set_draft_text(&dest, "inspect".into());
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/proj-26", false);
+    assert!(
+        wb.submit_draft_to(&request, "pi-local", Some(&policy))
+            .is_err()
+    );
+    let request = capture();
+    let mut restricted = policy.clone();
+    restricted.max_attachment_bytes = Some(2);
+    assert!(
+        wb.submit_draft_to(&request, "pi-local", Some(&restricted))
+            .is_err()
+    );
+    let project = wb.register_open_project("pi-local", &request.project.cwd, false);
+    target.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: project.endpoint_id,
+        workspace_id: project.workspace_id,
+        cwd: project.cwd,
+        label: project.label,
+        is_remote: false,
+    });
+    let other = target.current_destination().unwrap();
+    target.set_draft_text(&other, "keep this".into());
+    target.select_session("another-thread");
+    let selected = target.run_snapshot().selection.clone();
+    assert!(
+        wb.submit_draft_to(&request, "pi-local", Some(&policy))
+            .is_err()
+    );
+    assert_eq!(target.run_snapshot().selection, selected);
+    assert_eq!(
+        target
+            .controller()
+            .available_new_thread_draft(&other)
+            .unwrap()
+            .text,
+        "keep this"
+    );
+    assert_eq!(source.draft_snapshot(), original);
+    assert!(target_state.lock().unwrap().create_calls.is_empty());
+    target.set_draft_text(&other, String::new());
+    wb.submit_draft_to(&request, "pi-local", Some(&policy))
+        .unwrap();
+    assert!(
+        wb.submit_draft_to(&request, "pi-local", Some(&policy))
+            .is_err()
+    );
+    assert!(wait_until(wait, || !target_state
+        .lock()
+        .unwrap()
+        .prompt_calls
+        .is_empty()));
+    assert_eq!(wb.run_binding().unwrap().endpoint_id(), "pi-local");
+    assert_eq!(wb.active_project().unwrap().cwd, request.project.cwd);
+    assert!(source.current_destination().is_none());
+    let origin = source_state.lock().unwrap();
+    assert!(
+        origin.create_calls.is_empty()
+            && origin.upload_calls.is_empty()
+            && origin.prompt_calls.is_empty()
+    );
+    let received = target_state.lock().unwrap();
+    assert_eq!(received.create_calls.len(), 1);
+    assert_eq!(received.create_calls[0]["cwd"], request.project.cwd);
+    assert_eq!(received.upload_calls.len(), 1);
+    assert_eq!(received.upload_calls[0]["data"], "b25l");
+    assert_eq!(received.prompt_calls.len(), 1);
+    assert_eq!(
+        received.prompt_calls[0]["content"],
+        json!([
+            {"type":"text", "text":"inspect"}, {"type":"file", "receiptId":"receipt-1"}
+        ])
+    );
+}
+
+#[test]
+fn project_picker_moves_routes_only_with_unblocked_new_thread_inputs() {
+    use std::{cell::RefCell, rc::Rc};
+    use tekes_agent_contract::PromptMode;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let caps = caps_for(&["session.create", "session.prompt"]);
+    let (wb, source) = setup_binding(&rt, caps.clone(), Arc::default());
+    let target = endpoint_binding(&rt, "pi-local", caps, Arc::default());
+    wb.attach_run_binding(target.clone());
+    let moves = Rc::new(RefCell::new(Vec::new()));
+    wb.set_draft_retarget_hook({
+        let moves = moves.clone();
+        move |from, to| moves.borrow_mut().push((from.clone(), to.clone()))
+    });
+
+    // Identical project labels on two endpoints must not alias drafts.
+    wb.begin_new_thread_in_project("pi-local", "/tmp/team/b", false);
+    let pi = target.current_destination().unwrap();
+    target.set_draft_text(&pi, "separate input".into());
+    let remote_project = wb.active_project().unwrap();
+    let ticket = target.controller().prepare(&pi, PromptMode::Queue).unwrap();
+
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/team/a", false);
+    let original = source.current_destination().unwrap();
+    source.set_draft_text(&original, "my prompt".into());
+    let local_project = wb.register_open_project("kernel-local", "/tmp/team/b", false);
+    wb.retarget_draft_project("kernel-local", &local_project.workspace_id);
+    let local = source.current_destination().unwrap();
+    assert_eq!(source.draft_snapshot().text, "my prompt");
+    assert_eq!(*moves.borrow(), vec![(original.clone(), local.clone())]);
+    assert!(
+        source
+            .controller()
+            .available_new_thread_draft(&original)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+
+    // A pending ticket has already cleared the receiver's visible text.
+    wb.retarget_draft_project("pi-local", &remote_project.workspace_id);
+    assert_eq!(wb.active_project(), Some(local_project.clone()));
+    assert_eq!(moves.borrow().len(), 1);
+    target.controller().cancel_prepared(ticket).unwrap();
+    wb.retarget_draft_project("pi-local", &remote_project.workspace_id);
+    assert_eq!(wb.active_project(), Some(remote_project.clone()));
+    assert_eq!(target.draft_snapshot().text, "separate input");
+    assert_eq!(source.draft_snapshot().text, "my prompt");
+    assert_eq!(moves.borrow().len(), 1);
+
+    target.set_draft_text(&pi, String::new());
+    wb.retarget_draft_project("kernel-local", &local_project.workspace_id);
+    assert_eq!(source.draft_snapshot().text, "my prompt");
+    assert_eq!(moves.borrow().len(), 1);
+    let ticket = source
+        .controller()
+        .prepare(&local, PromptMode::Queue)
+        .unwrap();
+    wb.retarget_draft_project("pi-local", &remote_project.workspace_id);
+    assert_eq!(wb.active_project(), Some(local_project));
+    assert_eq!(moves.borrow().len(), 1);
+    source.controller().cancel_prepared(ticket).unwrap();
+    wb.retarget_draft_project("pi-local", &remote_project.workspace_id);
+    assert_eq!(target.draft_snapshot().text, "my prompt");
+    assert_eq!(
+        *moves.borrow(),
+        vec![(original, local.clone()), (local, pi)]
+    );
 }
