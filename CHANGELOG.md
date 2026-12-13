@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 — 2026-12-13
+
+- Pin the native workspace to [TekesUI 0.5.2](https://github.com/TekesApps/TekesUI/releases/tag/v0.5.2) at `eb96da1c93d84f12385f69dbb7b7508b1f516ce2`. Hosts should use this same revision so independent windows and AgentKit panels share AppHost types and Markdown reading preferences. Hosts own window activation, navigation history and keyboard focus. The existing Threads grouping and headless contracts stay unchanged ([#139](https://github.com/TekesApps/TekesAgentKit/issues/139), [integration guide](docs/tekesui-apphost-architecture.md)).
+
 ## 0.7.0 — 2026-12-13
 
 - **Native API migration** — Adopt [TekesUI 0.5.1](https://github.com/TekesApps/TekesUI/releases/tag/v0.5.1) by exact commit `c061474f9cd96cf5a08df234a5ab137bc287f448` and scoped navigation in both example hosts. Replace flat sidebar row/filter models with grouped, endpoint-aware Threads and v5 preferences. Workspace bindings now expose project-scoped file transfer and Git review. Hosts consuming 0.6.17 should review the [AppHost integration guide](docs/tekesui-apphost-architecture.md) and update their TekesUI pin together with AgentKit (#42, #46, #132).

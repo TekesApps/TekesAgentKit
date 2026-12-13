@@ -1,6 +1,12 @@
 # AgentKit × TekesUI `AppHost` 容器架构规范
 
-状态：正式设计基线（通过精确公开提交 `c061474f9cd96cf5a08df234a5ab137bc287f448`、`pinType: exact-commit` 消费 `TekesUI` `0.5.1` 包族）。
+状态：正式设计基线（通过精确公开提交 `eb96da1c93d84f12385f69dbb7b7508b1f516ce2`、`pinType: exact-commit` 消费 `TekesUI` `0.5.2` 包族）。
+
+## 独立窗口与阅读样式
+
+[Tekes 主窗口](https://github.com/TekesApps/Tekes/issues/34)为每扇窗口创建各自的工作台、RunController、Composer 草稿、侧栏绑定、面板工厂和唤醒句柄。同一端点可共享 SessionRuntime 和线程偏好，历史订阅按窗口释放。宿主负责隔离导航目录，确定前台命令目标，并在无法同步切换所有窗口时保护仍被使用的运行时。键盘区域的顺序属于宿主。侧栏按实际挂载的分组列表获取焦点，不能假定只有一个固定列表。
+
+[阅读偏好](https://github.com/TekesApps/Tekes/issues/35)由宿主选择，转录和阅读器复用 TekesUI 的可选 Markdown 样式。主程序和原生 AgentKit 应引用相同的 TekesUI 发布提交，以保持组件类型及线程内偏好的一致性。无界面端不依赖这些窗口或排版 API。
 
 ## 0.7.0 宿主接入变更
 
