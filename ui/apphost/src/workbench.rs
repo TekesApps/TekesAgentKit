@@ -526,6 +526,27 @@ impl SharedAgentWorkbench {
         self.last_observed_ws_revision.set(rev);
         {
             let mut inner = self.inner.borrow_mut();
+            // Single-workspace hosts may attach a binding before the first
+            // render discovers the selected session's project. Keep its actual
+            // ID for that project only, never as a fallback for a different one.
+            if inner.workspace_resolver.is_none() {
+                let key = inner
+                    .active_project
+                    .as_ref()
+                    .map(|p| (p.endpoint_id.clone(), p.cwd.clone()))
+                    .or_else(|| {
+                        let session = inner.active_session.as_ref()?;
+                        let run = inner.run_bindings.get(&session.endpoint_id)?;
+                        let cwd = run.session_cwd(&session.session_id)?;
+                        Some((
+                            session.endpoint_id.clone(),
+                            Self::canonicalize_project_cwd(&cwd, false),
+                        ))
+                    });
+                if let Some(key) = key {
+                    inner.workspace_cache.insert(key, Arc::clone(&binding));
+                }
+            }
             inner.active_workspace_id = Some(ws_id);
             inner.workspace = Some(binding);
             inner.revision = inner.revision.saturating_add(1);
