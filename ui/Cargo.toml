@@ -27,17 +27,17 @@ tekes-agent-components-ui = { path = "components" }
 tekes-agent-ui-bindings = { path = "bindings" }
 tekes-agent-apphost = { path = "apphost" }
 
-tekes-ui-controls = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5", features = ["svg-icons", "bitmap-images", "syntax-highlighting"] }
-tekes-ui-scene = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5" }
-tekes-ui-tokens = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5" }
-tekes-ui-text = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5" }
-tekes-ui-motion = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5" }
-tekes-ui-render = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5", features = ["macos-shared-surface"] }
-tekes-ui-platform-macos = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5" }
-tekes-ui-icons = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5" }
-tekes-ui-app-protocol = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5" }
-tekes-ui-app-host = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5" }
-tekes-ui-settings = { git = "https://github.com/TekesApps/TekesUI.git", rev = "5e66d5d99729e79c904b8b589badc0b6b15f8bf5", features = ["ui", "fs-store"] }
+tekes-ui-controls = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448", features = ["svg-icons", "bitmap-images", "syntax-highlighting"] }
+tekes-ui-scene = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448" }
+tekes-ui-tokens = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448" }
+tekes-ui-text = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448" }
+tekes-ui-motion = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448" }
+tekes-ui-render = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448", features = ["macos-shared-surface"] }
+tekes-ui-platform-macos = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448" }
+tekes-ui-icons = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448" }
+tekes-ui-app-protocol = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448" }
+tekes-ui-app-host = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448" }
+tekes-ui-settings = { git = "https://github.com/TekesApps/TekesUI.git", rev = "c061474f9cd96cf5a08df234a5ab137bc287f448", features = ["ui", "fs-store"] }
 
 anyhow = "1"
 async-trait = "0.1"
