@@ -6042,7 +6042,12 @@ mod tests {
 
     #[test]
     fn reconcile_sidebar_overrides_is_noop_without_revision_bump_when_idle() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        // ui_revision also includes background controller and runtime publications.
+        // Drive those tasks only inside block_on so the two idle reads are isolated.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (runtime, lease) = rt.block_on(async {
             let runtime = Arc::new(SessionRuntime::spawn(
                 "idle-test",
