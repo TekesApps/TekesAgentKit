@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.2 — 2026-12-13
+
+- [#34](https://github.com/TekesApps/TekesAgentKit/issues/34) — Register `set_local_files_picker` before mounting the native composer to accept selected files, dropped files and pasted images. Attachments stay with their draft. Send resolves the active session’s policy and receipts, retains failed inputs for explicit retry or removal, and offers authorized previews in history. The legacy picker still adds path references. See the [attachment guide](docs/native-attachments.md).
+- [#61](https://github.com/TekesApps/TekesAgentKit/issues/61) — Localize the Files panel in English and Simplified Chinese and display the bound project and current directory. Keep the existing Threads grouping.
+- [#66](https://github.com/TekesApps/TekesAgentKit/issues/66) — Discover session commands, skills and workspace files from the native composer. Selecting a command leaves it in the draft until submission. Escape dismisses the panel, and picking a file preserves the editor for continued typing.
+- [#141](https://github.com/TekesApps/TekesAgentKit/issues/141) — Pin the native workspace to [TekesUI 0.5.3](https://github.com/TekesApps/TekesUI/releases/tag/v0.5.3) at `baed63659e7ff18a7e96722461b89220614095e9` for native attachment input and styled Markdown. Use the same revision in host applications.
+- Framework checks do not certify signed-app input, VoiceOver or live upload and preview behavior on every endpoint. Unsent attachments remain in memory. The DSH adapter lacks a generic historical file read.
+
 ## 0.7.1 — 2026-12-13
 
 - Pin the native workspace to [TekesUI 0.5.2](https://github.com/TekesApps/TekesUI/releases/tag/v0.5.2) at `eb96da1c93d84f12385f69dbb7b7508b1f516ce2`. Hosts should use this same revision so independent windows and AgentKit panels share AppHost types and Markdown reading preferences. Hosts own window activation, navigation history and keyboard focus. The existing Threads grouping and headless contracts stay unchanged ([#139](https://github.com/TekesApps/TekesAgentKit/issues/139), [integration guide](docs/tekesui-apphost-architecture.md)).
