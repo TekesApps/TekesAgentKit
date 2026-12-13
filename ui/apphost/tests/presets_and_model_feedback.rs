@@ -952,6 +952,15 @@ fn disabled_session_preset_control_keeps_legacy_four_item_toolbar() {
     match &items[0] {
         LocalToolbarItem::Group(group) => {
             assert_eq!(group.items.len(), 4);
+            // This endpoint supplies neither models nor an effort catalog.
+            for item in &group.items[2..] {
+                let LocalToolbarItem::Menu(menu) = item else {
+                    panic!("expected setup menu")
+                };
+                assert!(!menu.enabled);
+                assert!(menu.entries.is_empty());
+                assert!(matches!(menu.title.as_str(), "Model" | "Effort"));
+            }
         }
         other => panic!("expected group, got {other:?}"),
     }

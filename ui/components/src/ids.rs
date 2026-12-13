@@ -57,6 +57,7 @@ pub const TRANSCRIPT_SCROLL_INNER_ID: ComponentId = ComponentId(144);
 pub const TRANSCRIPT_TURNS_STACK_ID: ComponentId = ComponentId(145);
 pub const TRANSCRIPT_EARLIER_ROW_ID: ComponentId = ComponentId(146);
 pub const TRANSCRIPT_EMPTY_STATE_ID: ComponentId = ComponentId(147);
+pub const TRANSCRIPT_SETTINGS_BTN_ID: ComponentId = ComponentId(148);
 pub const TRANSCRIPT_ERROR_PANEL_ID: ComponentId = ComponentId(149);
 pub const TRANSCRIPT_NAV_NOTICE_PANEL_ID: ComponentId = ComponentId(390);
 pub const TRANSCRIPT_NAV_NOTICE_TEXT_ID: ComponentId = ComponentId(391);

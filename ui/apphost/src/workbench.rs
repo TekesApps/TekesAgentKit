@@ -2,11 +2,11 @@
 //! Enforces zero-sibling-borrow coordination across `nav_bar`, `focus`, and `others`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tekes_agent_contract::{ArtifactSelectionReference, SessionAddress};
-use tekes_agent_presentation::SidebarWorkspaceEntry;
+use tekes_agent_presentation::{ComposerDestination, SidebarWorkspaceEntry};
 use tekes_agent_ui_bindings::{
     ArtifactOpenRequest, ChildRunBinding, ChildRunOpenRequest, ComposerQuoteRequest,
     DraftProjectTarget, HarnessSettingsBinding, RunWorkbenchBinding, SideChatBinding,
@@ -56,9 +56,10 @@ pub struct ActiveProjectContext {
 }
 
 type WorkspaceResolverFn = Rc<dyn Fn(&str, &str, bool) -> anyhow::Result<Arc<WorkspaceBinding>>>;
-type LocalFolderPickerFn = Rc<dyn Fn(Option<&str>) -> Option<String>>;
+type LocalPathPickerFn = Rc<dyn Fn(Option<&str>) -> Option<String>>;
 type HostFolderPickerFn = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
 type ProjectChangedHookFn = Rc<dyn Fn(&ActiveProjectContext)>;
+type NewThreadHookFn = Rc<dyn Fn(&SharedAgentWorkbench, &str, &str, bool)>;
 type OpenSettingsHookFn = Rc<dyn Fn()>;
 type HostPollHookFn = Rc<dyn Fn(&SharedAgentWorkbench)>;
 
@@ -70,12 +71,16 @@ struct WorkbenchInner {
     known_projects: BTreeMap<(String, String), ActiveProjectContext>,
     workspace_cache: BTreeMap<(String, String), Arc<WorkspaceBinding>>,
     workspace_resolver: Option<WorkspaceResolverFn>,
-    local_folder_picker: Option<LocalFolderPickerFn>,
+    local_folder_picker: Option<LocalPathPickerFn>,
+    local_file_picker: Option<LocalPathPickerFn>,
     host_folder_picker: Option<HostFolderPickerFn>,
     project_changed_hook: Option<ProjectChangedHookFn>,
     open_settings_hook: Option<OpenSettingsHookFn>,
+    new_thread_hook: Option<NewThreadHookFn>,
     host_poll_hook: Option<HostPollHookFn>,
     expand_thinking_default: bool,
+    show_reasoning: bool,
+    format_composer_text: bool,
     diff_context_lines: usize,
     shows_session_preset_control: bool,
     host_session_preset_entries: Vec<tekes_agent_ui_bindings::SessionPresetEntry>,
@@ -94,8 +99,6 @@ struct WorkbenchInner {
     navigation_notice: Option<String>,
     pending_turn_reveal: Option<(SessionAddress, String)>,
     last_revealed_turn: Option<(SessionAddress, String)>,
-    next_navigation_seq: u64,
-    seen_navigation_ids: BTreeSet<String>,
     pending_commands: VecDeque<WorkbenchCommand>,
     pending_quotes: VecDeque<ComposerQuoteRequest>,
     pending_artifacts: VecDeque<ArtifactOpenRequest>,
@@ -153,11 +156,15 @@ impl SharedAgentWorkbench {
                 workspace_cache: BTreeMap::new(),
                 workspace_resolver: None,
                 local_folder_picker: None,
+                local_file_picker: None,
                 host_folder_picker: None,
                 project_changed_hook: None,
                 open_settings_hook: None,
+                new_thread_hook: None,
                 host_poll_hook: None,
                 expand_thinking_default: false,
+                show_reasoning: true,
+                format_composer_text: false,
                 diff_context_lines: 3,
                 shows_session_preset_control: false,
                 host_session_preset_entries: Vec::new(),
@@ -176,8 +183,6 @@ impl SharedAgentWorkbench {
                 navigation_notice: None,
                 pending_turn_reveal: None,
                 last_revealed_turn: None,
-                next_navigation_seq: 1,
-                seen_navigation_ids: BTreeSet::new(),
                 pending_commands: VecDeque::new(),
                 pending_quotes: VecDeque::new(),
                 pending_artifacts: VecDeque::new(),
@@ -361,6 +366,30 @@ impl SharedAgentWorkbench {
         self.inner.borrow().host_session_preset_entries.clone()
     }
 
+    /// Opt into editable Markdown live preview. Source text owns the draft and submission.
+    pub fn set_format_composer_text(&self, enabled: bool) {
+        if self.format_composer_text() != enabled {
+            self.inner.borrow_mut().format_composer_text = enabled;
+            self.bump_revision();
+        }
+    }
+
+    pub fn format_composer_text(&self) -> bool {
+        self.inner.borrow().format_composer_text
+    }
+
+    /// Hide reasoning text independently of tool activity disclosure.
+    pub fn set_show_reasoning(&self, show: bool) {
+        if self.show_reasoning() != show {
+            self.inner.borrow_mut().show_reasoning = show;
+            self.bump_revision();
+        }
+    }
+
+    pub fn show_reasoning(&self) -> bool {
+        self.inner.borrow().show_reasoning
+    }
+
     pub fn set_expand_thinking_default(&self, expanded: bool) {
         let changed = {
             let mut inner = self.inner.borrow_mut();
@@ -403,9 +432,15 @@ impl SharedAgentWorkbench {
 
     pub fn set_open_settings_hook<F: Fn() + 'static>(&self, hook: F) {
         self.inner.borrow_mut().open_settings_hook = Some(Rc::new(hook));
+        self.bump_revision();
     }
 
-    pub(crate) fn trigger_open_settings(&self) {
+    pub(crate) fn has_settings_hook(&self) -> bool {
+        self.inner.borrow().open_settings_hook.is_some()
+    }
+
+    /// Invoke the host’s settings action from the sidebar, a menu, or navigation recovery.
+    pub fn trigger_open_settings(&self) {
         let hook = self.inner.borrow().open_settings_hook.clone();
         if let Some(cb) = hook {
             cb();
@@ -683,13 +718,7 @@ impl SharedAgentWorkbench {
                         if changed {
                             inner.active_session = Some(scope_addr.clone());
                             inner.navigation_notice = None;
-                            let nav_id = Self::allocate_unique_nav_id(
-                                &mut inner,
-                                format!(
-                                    "visit:{}:{}",
-                                    scope_addr.endpoint_id, scope_addr.session_id
-                                ),
-                            );
+                            let nav_id = Self::navigation_id("visit");
                             inner.pending_navigation.push_back(navigation::Entry {
                                 id: nav_id,
                                 route: "agent-session".to_owned(),
@@ -796,22 +825,16 @@ impl SharedAgentWorkbench {
         self.inner.borrow().active_session.clone()
     }
 
-    fn allocate_unique_nav_id(inner: &mut WorkbenchInner, base: String) -> String {
-        if !base.is_empty() && inner.seen_navigation_ids.insert(base.clone()) {
-            return base;
-        }
-        loop {
-            let seq = inner.next_navigation_seq;
-            inner.next_navigation_seq = inner.next_navigation_seq.saturating_add(1);
-            let candidate = if base.is_empty() {
-                format!("visit-{seq}")
-            } else {
-                format!("{base}#{seq}")
-            };
-            if inner.seen_navigation_ids.insert(candidate.clone()) {
-                return candidate;
-            }
-        }
+    pub fn active_session_title(&self) -> Option<String> {
+        let address = self.active_session()?;
+        self.run_binding_for(&address.endpoint_id)?
+            .session_title(&address.session_id)
+    }
+
+    // History spans processes. A fresh workbench cannot infer previously used
+    // visit IDs from its own sequence or from the most recently restored entry.
+    fn navigation_id(base: &str) -> String {
+        format!("{base}#{}", uuid::Uuid::new_v4())
     }
 
     pub fn select_session(&self, address: SessionAddress) {
@@ -831,12 +854,7 @@ impl SharedAgentWorkbench {
         let session_cwd = target_run.session_cwd(&address.session_id);
         self.set_active_session(address.clone());
         if let Some(cwd) = session_cwd {
-            let is_remote = self
-                .inner
-                .borrow()
-                .known_projects
-                .get(&(address.endpoint_id.clone(), cwd.clone()))
-                .is_some_and(|p| p.is_remote);
+            let is_remote = self.known_project_is_remote(&address.endpoint_id, &cwd);
             let _ = self.activate_project(&address.endpoint_id, &cwd, is_remote);
         }
     }
@@ -857,12 +875,7 @@ impl SharedAgentWorkbench {
         }
         target_run.select_session(&address.session_id);
         if let Some(cwd) = target_run.session_cwd(&address.session_id) {
-            let is_remote = self
-                .inner
-                .borrow()
-                .known_projects
-                .get(&(address.endpoint_id.clone(), cwd.clone()))
-                .is_some_and(|p| p.is_remote);
+            let is_remote = self.known_project_is_remote(&address.endpoint_id, &cwd);
             let _ = self.activate_project(&address.endpoint_id, &cwd, is_remote);
         }
         self.notify_wakes();
@@ -909,13 +922,7 @@ impl SharedAgentWorkbench {
             let mut inner = self.inner.borrow_mut();
             inner.navigation_notice = None;
             inner.pending_turn_reveal = Some((address.clone(), turn_key.clone()));
-            let nav_id = Self::allocate_unique_nav_id(
-                &mut inner,
-                format!(
-                    "turn:{}:{}:{}",
-                    address.endpoint_id, address.session_id, turn_key
-                ),
-            );
+            let nav_id = Self::navigation_id("turn");
             inner.pending_navigation.push_back(navigation::Entry {
                 id: nav_id,
                 route: "agent-session".to_owned(),
@@ -970,30 +977,21 @@ impl SharedAgentWorkbench {
 
         match activation.kind {
             NavigationActivationKind::Restore => {
-                if let Some(current) = self.active_session() {
-                    if current != target {
-                        let nav_id =
-                            format!("visit:{}:{}", current.endpoint_id, current.session_id);
-                        self.enqueue_navigation(navigation::Entry {
-                            id: nav_id,
-                            route: "agent-session".to_owned(),
-                            params: serde_json::json!({
-                                "endpointId": current.endpoint_id,
-                                "sessionId": current.session_id,
-                            }),
-                        });
-                    }
-                    return true;
-                }
-                if !self.select_session_without_history(target.clone()) {
-                    return false;
-                }
+                // Restored history never selects a send destination. A host may be
+                // starting in an unconfirmed workspace or an explicit new-thread draft.
+                if let Some(current) = self.active_session()
+                    && current != target
                 {
-                    let mut inner = self.inner.borrow_mut();
-                    inner.pending_turn_reveal = turn_key.map(|k| (target, k));
-                    inner.revision = inner.revision.saturating_add(1);
+                    let nav_id = format!("visit:{}:{}", current.endpoint_id, current.session_id);
+                    self.enqueue_navigation(navigation::Entry {
+                        id: nav_id,
+                        route: "agent-session".to_owned(),
+                        params: serde_json::json!({
+                            "endpointId": current.endpoint_id,
+                            "sessionId": current.session_id,
+                        }),
+                    });
                 }
-                self.notify_wakes();
                 true
             }
             NavigationActivationKind::Push => {
@@ -1094,6 +1092,33 @@ impl SharedAgentWorkbench {
         self.inner.borrow_mut().local_folder_picker = Some(Rc::new(picker));
     }
 
+    /// Install the host's file-reference picker. Cancellation leaves the draft unchanged.
+    pub fn set_local_file_picker<F>(&self, picker: F)
+    where
+        F: Fn(Option<&str>) -> Option<String> + 'static,
+    {
+        self.inner.borrow_mut().local_file_picker = Some(Rc::new(picker));
+        self.bump_revision();
+    }
+
+    pub fn has_local_file_picker(&self) -> bool {
+        self.inner.borrow().local_file_picker.is_some()
+    }
+
+    /// Resolve the original destination before opening a modal picker. The panel
+    /// can re-enter the host and change the active session.
+    pub fn pick_file_reference(&self, destination: ComposerDestination) {
+        let picker = self.inner.borrow().local_file_picker.clone();
+        if let Some(picker) = picker
+            && let Some(run) = self.run_binding_for(destination.endpoint_id())
+        {
+            let project = self.active_project().filter(|p| !p.is_remote);
+            if let Some(path) = picker(project.as_ref().map(|p| p.cwd.as_str())) {
+                run.attach_file_path(Some(destination), path);
+            }
+        }
+    }
+
     pub fn set_host_folder_picker<F>(&self, picker: F)
     where
         F: Fn(&str, Option<&str>) -> Option<String> + 'static,
@@ -1160,28 +1185,6 @@ impl SharedAgentWorkbench {
         format!("ws-{slug}-{:08x}", (hash & 0xffff_ffff) as u32)
     }
 
-    fn extract_summary_cwd(summary: &serde_json::Value) -> Option<String> {
-        [
-            summary.get("cwd").and_then(serde_json::Value::as_str),
-            summary
-                .get("workspace")
-                .and_then(|w| w.get("cwd"))
-                .and_then(serde_json::Value::as_str),
-            summary
-                .get("execution")
-                .and_then(|e| e.get("cwd"))
-                .and_then(serde_json::Value::as_str),
-            summary
-                .get("workspacePath")
-                .and_then(serde_json::Value::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .map(str::to_owned)
-    }
-
     fn make_project_context(endpoint_id: &str, cwd: &str, is_remote: bool) -> ActiveProjectContext {
         let canonical = Self::canonicalize_project_cwd(cwd, is_remote);
         ActiveProjectContext {
@@ -1197,6 +1200,14 @@ impl SharedAgentWorkbench {
         self.inner.borrow().active_project.clone()
     }
 
+    fn known_project_is_remote(&self, endpoint_id: &str, cwd: &str) -> bool {
+        self.inner
+            .borrow()
+            .known_projects
+            .get(&(endpoint_id.to_owned(), cwd.to_owned()))
+            .is_some_and(|p| p.is_remote)
+    }
+
     pub fn known_projects(&self) -> Vec<ActiveProjectContext> {
         let (mut known, runs) = {
             let inner = self.inner.borrow();
@@ -1209,15 +1220,12 @@ impl SharedAgentWorkbench {
         };
         for run in runs {
             let endpoint_id = run.endpoint_id();
-            let snap = run.effective_sidebar_snapshot();
-            for proj in snap.sessions.values() {
-                if let Some(raw_cwd) = proj.summary.as_ref().and_then(Self::extract_summary_cwd) {
-                    let ctx = Self::make_project_context(&endpoint_id, &raw_cwd, false);
-                    if !ctx.cwd.is_empty() {
-                        known
-                            .entry((ctx.endpoint_id.clone(), ctx.cwd.clone()))
-                            .or_insert(ctx);
-                    }
+            for raw_cwd in run.project_directories() {
+                let ctx = Self::make_project_context(&endpoint_id, &raw_cwd, false);
+                if !ctx.cwd.is_empty() {
+                    known
+                        .entry((ctx.endpoint_id.clone(), ctx.cwd.clone()))
+                        .or_insert(ctx);
                 }
             }
         }
@@ -1319,6 +1327,28 @@ impl SharedAgentWorkbench {
         Some(ctx)
     }
 
+    /// Route an explicit New Thread request to the host's chosen endpoint. A
+    /// hook owns completion, including any decision to leave the current draft
+    /// untouched. Call begin_new_thread_in_project to select a registered target.
+    pub fn set_new_thread_hook<F>(&self, hook: F)
+    where
+        F: Fn(&SharedAgentWorkbench, &str, &str, bool) + 'static,
+    {
+        self.inner.borrow_mut().new_thread_hook = Some(Rc::new(hook));
+    }
+
+    pub fn request_new_thread_in_project(&self, endpoint_id: &str, cwd: &str, is_remote: bool) {
+        // Folder groups carry only an endpoint and path. Recover remote
+        // ownership before the host chooses a default for a new thread.
+        let is_remote = is_remote || self.known_project_is_remote(endpoint_id, cwd);
+        let hook = self.inner.borrow().new_thread_hook.clone();
+        if let Some(hook) = hook {
+            hook(self, endpoint_id, cwd, is_remote);
+        } else {
+            self.begin_new_thread_in_project(endpoint_id, cwd, is_remote);
+        }
+    }
+
     pub fn begin_new_thread_for_active_project(&self) {
         let Some(run) = self.run_binding() else {
             return;
@@ -1334,7 +1364,7 @@ impl SharedAgentWorkbench {
                 false,
             ),
         };
-        self.begin_new_thread_in_project(&endpoint_id, &cwd, is_remote);
+        self.request_new_thread_in_project(&endpoint_id, &cwd, is_remote);
     }
 
     pub fn begin_new_thread_in_project(&self, endpoint_id: &str, cwd: &str, is_remote: bool) {
@@ -1431,29 +1461,48 @@ impl SharedAgentWorkbench {
         self.notify_wakes();
     }
 
-    pub fn open_local_project(&self, for_draft: bool) -> Option<ActiveProjectContext> {
-        let (picker, initial_dir, endpoint_id, currently_in_draft) = {
-            let inner = self.inner.borrow();
-            let run = Self::active_run_from_inner(&inner);
-            (
-                inner.local_folder_picker.clone(),
-                inner.active_project.as_ref().map(|p| p.cwd.clone()),
-                run.as_ref()
-                    .map(|r| r.endpoint_id())
-                    .or_else(|| inner.active_endpoint_id.clone())
-                    .unwrap_or_default(),
-                run.as_ref().is_some_and(|r| r.is_new_thread_draft()),
-            )
-        };
-        let picker = picker?;
-        let chosen = picker(initial_dir.as_deref())?;
-        if endpoint_id.is_empty() {
+    /// Choose a recovery workspace without activating it or migrating the current draft.
+    pub fn pick_project_folder(&self) -> Option<String> {
+        let project = self.active_project();
+        if let Some(remote) = project.as_ref().filter(|p| p.is_remote) {
+            let picker = self.inner.borrow().host_folder_picker.clone()?;
+            picker(&remote.endpoint_id, Some(&remote.cwd))
+        } else {
+            let picker = self.inner.borrow().local_folder_picker.clone()?;
+            picker(project.as_ref().map(|p| p.cwd.as_str()))
+        }
+    }
+
+    /// Selecting a different folder opens its own draft. Only an explicit
+    /// project change in the composer can move an existing draft.
+    pub fn select_project(
+        &self,
+        endpoint_id: &str,
+        cwd: &str,
+        is_remote: bool,
+    ) -> Option<ActiveProjectContext> {
+        self.run_binding_for(endpoint_id)?;
+        let is_remote = is_remote || self.known_project_is_remote(endpoint_id, cwd);
+        let ctx = Self::make_project_context(endpoint_id, cwd, is_remote);
+        if ctx.cwd.is_empty() {
             return None;
         }
-        let ctx = self.activate_project(&endpoint_id, &chosen, false)?;
-        if for_draft || currently_in_draft {
-            self.retarget_draft_project(&ctx.endpoint_id, &ctx.workspace_id);
+        if self.active_project().as_ref() != Some(&ctx) {
+            self.begin_new_thread_in_project(endpoint_id, &ctx.cwd, is_remote);
         }
+        self.active_project()
+    }
+
+    pub fn open_local_project(&self, for_draft: bool) -> Option<ActiveProjectContext> {
+        let endpoint_id = self.run_binding()?.endpoint_id();
+        let picker = self.inner.borrow().local_folder_picker.clone()?;
+        let project = self.active_project().filter(|p| !p.is_remote);
+        let chosen = picker(project.as_ref().map(|p| p.cwd.as_str()))?;
+        if !for_draft {
+            return self.select_project(&endpoint_id, &chosen, false);
+        }
+        let ctx = self.register_open_project(&endpoint_id, &chosen, false);
+        self.retarget_draft_project(&ctx.endpoint_id, &ctx.workspace_id);
         Some(ctx)
     }
 
@@ -1490,15 +1539,7 @@ impl SharedAgentWorkbench {
             inner.active_session = Some(address.clone());
             if changed {
                 inner.revision = inner.revision.saturating_add(1);
-                let nav_id = loop {
-                    let seq = inner.next_navigation_seq;
-                    inner.next_navigation_seq = inner.next_navigation_seq.saturating_add(1);
-                    let candidate =
-                        format!("visit-{seq}:{}:{}", address.endpoint_id, address.session_id);
-                    if inner.seen_navigation_ids.insert(candidate.clone()) {
-                        break candidate;
-                    }
-                };
+                let nav_id = Self::navigation_id("visit");
                 inner.pending_navigation.push_back(navigation::Entry {
                     id: nav_id,
                     route: "agent-session".to_owned(),
@@ -1530,8 +1571,7 @@ impl SharedAgentWorkbench {
     pub fn enqueue_navigation(&self, mut entry: navigation::Entry) {
         {
             let mut inner = self.inner.borrow_mut();
-            let base = std::mem::take(&mut entry.id);
-            entry.id = Self::allocate_unique_nav_id(&mut inner, base);
+            entry.id = Self::navigation_id(&entry.id);
             inner.pending_navigation.push_back(entry);
             inner.revision = inner.revision.saturating_add(1);
         }

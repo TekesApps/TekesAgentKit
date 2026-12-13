@@ -246,6 +246,10 @@ pub fn initialize_topology_a_runtime(options: &TopologyALaunchOptions) -> Result
     std::fs::create_dir_all(&data_root)?;
 
     let workbench = SharedAgentWorkbench::new();
+    workbench.set_local_file_picker(|initial_dir| {
+        tekes_ui_platform_macos::pick_file(initial_dir)
+            .map(|path| path.to_string_lossy().into_owned())
+    });
     let wake: Arc<dyn UiWakeNotifier> = workbench.wake_hub();
 
     struct EndpointInputs {
@@ -547,9 +551,6 @@ pub fn build_topology_a_app(
     let settings_file = rt.data_root.join("settings/agentkit.toml");
     let settings_owner = build_agent_settings_owner(settings_file)?;
 
-    let nav_dir = rt.data_root.join("navigation");
-    std::fs::create_dir_all(&nav_dir)?;
-
     let initial_session = rt
         .run_binding
         .current_scope()
@@ -559,22 +560,21 @@ pub fn build_topology_a_app(
         .app_name("Tekes")
         .window_title("Tekes")
         .theme(options.theme)
-        .navigation(NavigationOptions {
-            directory: nav_dir,
-            history_id: "topology-a-workbench".to_owned(),
-            initial_entries: vec![navigation::Entry {
-                id: format!(
-                    "visit-0:{}:{}",
-                    initial_session.endpoint_id, initial_session.session_id
-                ),
-                route: "agent-session".to_owned(),
-                params: json!({
-                    "endpointId": initial_session.endpoint_id,
-                    "sessionId": initial_session.session_id,
-                }),
-            }],
-            view_command: None,
-        })
+        .navigation(
+            NavigationOptions::scoped(&rt.data_root, "topology-a-workbench")?.initial_entries(
+                vec![navigation::Entry {
+                    id: format!(
+                        "visit-0:{}:{}",
+                        initial_session.endpoint_id, initial_session.session_id
+                    ),
+                    route: "agent-session".to_owned(),
+                    params: json!({
+                        "endpointId": initial_session.endpoint_id,
+                        "sessionId": initial_session.session_id,
+                    }),
+                }],
+            ),
+        )
         .shared_settings(settings_owner)
         .container_factories(factories)?;
 

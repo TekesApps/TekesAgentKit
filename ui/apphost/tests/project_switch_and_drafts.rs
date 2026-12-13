@@ -420,7 +420,37 @@ fn project_switch_updates_files_artifact_and_draft_target() {
     let open_intents =
         sb_surface.handle_actions(&mut sb_host, workbench.active_session().as_ref(), &records);
     assert_eq!(open_intents, vec![SidebarIntent::OpenProject]);
+    let session_b = run_binding.current_destination().unwrap();
+    run_binding.set_draft_text(&session_b, "For session B".to_owned());
+    workbench
+        .select_project("kernel-main", &canon_b, false)
+        .unwrap();
+    assert_eq!(run_binding.current_destination().as_ref(), Some(&session_b));
     let ctx_c = workbench.open_local_project(false).unwrap();
+    assert!(workbench.active_session().is_none());
+    assert!(run_binding.is_new_thread_draft());
+    assert_eq!(run_binding.active_draft_target().unwrap().cwd, canon_c);
+    assert!(run_binding.run_snapshot().draft.text.is_empty());
+    let folder_c = run_binding.current_destination().unwrap();
+    run_binding.set_draft_text(&folder_c, "Keep in C".to_owned());
+    workbench.select_session(SessionAddress {
+        endpoint_id: "kernel-main".to_owned(),
+        session_id: "sess-b".to_owned(),
+    });
+    assert_eq!(run_binding.run_snapshot().draft.text, "For session B");
+    workbench
+        .select_project("kernel-main", &canon_a, false)
+        .unwrap();
+    let folder_a = run_binding.current_destination().unwrap();
+    run_binding.set_draft_text(&folder_a, "Keep in A".to_owned());
+    workbench.open_local_project(false).unwrap();
+    assert_eq!(run_binding.run_snapshot().draft.text, "Keep in C");
+    workbench
+        .select_project("kernel-main", &canon_a, false)
+        .unwrap();
+    assert_eq!(run_binding.run_snapshot().draft.text, "Keep in A");
+    run_binding.set_draft_text(&folder_a, String::new());
+    workbench.open_local_project(false).unwrap();
     assert_eq!(ctx_c.cwd, canon_c);
 
     let vm = SidebarViewModel {

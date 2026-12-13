@@ -1,6 +1,14 @@
 # AgentKit × TekesUI `AppHost` 容器架构规范
 
-状态：正式设计基线（通过精确公开提交 `8c1dbdc44928e9621a315e896d395a14afec4de2`、`pinType: exact-commit` 消费 `TekesUI` `0.4.13` 包族；旧公开 tag `v0.4.13` 仍指向 `effa355710424bd0211ea91c7433418cdaeb9b24`）。
+状态：正式设计基线（通过精确公开提交 `5e66d5d99729e79c904b8b589badc0b6b15f8bf5`、`pinType: exact-commit` 消费 `TekesUI` `0.5.1` 包族）。
+
+## 0.7.0 宿主接入变更
+
+- #46、#132：`NavigationOptions::scoped(data_root, scope)` 接收宿主数据根目录。初始条目由宿主明确提供。恢复历史不能给未选中的工作区或新会话草稿指定发送目标。新访问和轮次条目使用跨启动唯一的 ID，目标仍由 route 和 params 表达。`pick_project_folder()` 仅选目录，项目切换由宿主负责。侧栏打开其他文件夹时选择该项目独立的 NewThread 草稿，重选当前项目保留原会话，只有输入框内显式改选项目才迁移草稿。宿主注册 `set_new_thread_hook` 后，仅明确的新对话命令通过回调选择目标，宿主检查端点已注册再调用 `begin_new_thread_in_project`。默认值变更不新建或切换会话。侧栏、菜单和恢复入口通过 `trigger_open_settings()` 共用宿主回调。
+- #21：宿主通过 `active_session_title()` 获取当前线程标题（含待确认的重命名），通过 `active_project()` 获取项目标签。未配置端点（`unconfigured`）隐藏模型等工具栏菜单。注册设置回调后，空白对话显示可打开设置的提示。未取得目录且用户没有选择模型时，模型与推理菜单显示为禁用的通用标签。缺少已锁定预设时不显示虚构的预设名。
+- #34：宿主用 `set_local_file_picker` 返回所选文件路径，取消时返回 `None`。选取前捕获草稿目的地，文件按 `ComposerArtifact::Reference` 编入 `user_references` 文本，文件内容仍由目标环境的访问权限决定。未提供选择器时容器禁用加号。Return 提交，Shift+Return 换行，组合输入由 TekesUI 文本控件处理。宿主可通过 `set_format_composer_text(true)` 使用 MarkdownEditorContent 实时预览，默认使用纯文本控件。格式切换避开组合输入，选择区域保持在源码 UTF-16 坐标，发送与草稿始终取 Markdown 源码。
+- #38、#133：正文、输入卡和回到底部按钮共用居中列。普通宽度单侧留白 50 pt，正文最多 770 pt。低于 420 pt 先压缩边距以保留 320 pt 正文，低于 360 pt 保留双侧各 20 pt 的滚动及焦点空间。Markdown 正文、SideChat 和 Markdown 预览消费 TekesUI 的样式偏好。`set_show_reasoning` 与工具展开互相独立。更新操作提示时比较完整提示，按当前控件挂载身份、RunScope、操作 ID 和版本处理点击。
+- #42：单端无本地覆盖时在同一运行时读锁内投影 Threads，路径先去重再离锁解析。多端分别取快照，避免持有不同端的嵌套读锁。局部修改使用独立快照，保持活动、归档和改名语义。
 
 ## 1. 四层所有权与边界
 

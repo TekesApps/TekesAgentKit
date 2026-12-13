@@ -48,6 +48,22 @@ struct SidebarEndpointEntry {
     search_controller: Arc<SidebarSearchController>,
 }
 
+impl SidebarEndpointEntry {
+    fn source<'a>(
+        &'a self,
+        store: &'a tekes_agent_session::MemoryProjectionStore,
+        application_archived: &'a BTreeSet<String>,
+    ) -> SidebarEndpointSource<'a> {
+        SidebarEndpointSource {
+            endpoint_id: &self.endpoint_id,
+            endpoint_label: &self.endpoint_label,
+            harness_kind: &self.harness_kind,
+            store,
+            application_archived,
+        }
+    }
+}
+
 struct SidebarBindingState {
     endpoints: Vec<SidebarEndpointEntry>,
     watchers: BTreeMap<String, Vec<JoinHandle<()>>>,
@@ -887,41 +903,45 @@ impl SidebarWorkbenchBinding {
             }
         }
 
-        let snapshots: Vec<_> = endpoints
-            .iter()
-            .map(|ep| {
-                let store = ep.run_binding.effective_sidebar_snapshot();
-                let archived_set = per_endpoint_archived
-                    .get(&ep.endpoint_id)
-                    .cloned()
-                    .unwrap_or_default();
-                (ep, store, archived_set)
-            })
-            .collect();
-
-        let sources: Vec<SidebarEndpointSource<'_>> = snapshots
-            .iter()
-            .map(|(ep, store, archived_set)| SidebarEndpointSource {
-                endpoint_id: &ep.endpoint_id,
-                endpoint_label: &ep.endpoint_label,
-                harness_kind: &ep.harness_kind,
-                store,
-                application_archived: archived_set,
-            })
-            .collect();
-
         let augmentation = SidebarSearchAugmentation {
             content_hits,
             page_limit: Some(visible_limit),
         };
-        project_sidebar_with_search(
-            &sources,
-            &registered_workspaces,
-            &pinned_addresses,
-            &preferences,
-            &query,
-            &augmentation,
-            now_epoch_ms(),
-        )
+        let project = |sources: &[SidebarEndpointSource<'_>]| {
+            project_sidebar_with_search(
+                sources,
+                &registered_workspaces,
+                &pinned_addresses,
+                &preferences,
+                &query,
+                &augmentation,
+                now_epoch_ms(),
+            )
+        };
+        let empty = BTreeSet::new();
+        if let [ep] = endpoints.as_slice() {
+            return ep.run_binding.with_effective_sidebar(|store| {
+                project(&[ep.source(
+                    &store,
+                    per_endpoint_archived.get(&ep.endpoint_id).unwrap_or(&empty),
+                )])
+            });
+        }
+        // Never nest runtime read locks for different endpoints.
+        let snapshots: Vec<_> = endpoints
+            .iter()
+            .map(|ep| ep.run_binding.effective_sidebar_snapshot())
+            .collect();
+        let sources: Vec<_> = endpoints
+            .iter()
+            .zip(&snapshots)
+            .map(|(ep, store)| {
+                ep.source(
+                    store,
+                    per_endpoint_archived.get(&ep.endpoint_id).unwrap_or(&empty),
+                )
+            })
+            .collect();
+        project(&sources)
     }
 }

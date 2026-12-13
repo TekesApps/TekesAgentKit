@@ -241,7 +241,7 @@ impl AgentContainerAdapter for SidebarAdapter {
                         endpoint_id
                     };
                     if !ep.is_empty() {
-                        let _ = workbench.activate_project(&ep, &path, false);
+                        let _ = workbench.select_project(&ep, &path, false);
                     }
                 }
                 SidebarIntent::CreateThreadInWorkspace {
@@ -256,7 +256,7 @@ impl AgentContainerAdapter for SidebarAdapter {
                         endpoint_id
                     };
                     if !ep.is_empty() {
-                        workbench.begin_new_thread_in_project(&ep, &path, false);
+                        workbench.request_new_thread_in_project(&ep, &path, false);
                     }
                 }
                 SidebarIntent::SearchChanged(q) => {

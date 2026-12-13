@@ -351,21 +351,33 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                 if let Some(run) = workbench.run_binding() {
                     let snapshot = run.run_snapshot();
                     let actionables: Vec<ActionablePrompt> = run.actionables_for(&snapshot);
+                    transcript.set_show_reasoning(workbench.show_reasoning());
                     transcript.sync(host, &snapshot, &actionables, width_mode);
                 }
             }
             MountedSurface::Composer(composer) => {
                 if let Some(run) = workbench.run_binding() {
                     let snapshot = run.run_snapshot();
+                    composer.set_format_composer_text(workbench.format_composer_text());
                     composer.sync(host, &snapshot, width_mode);
+                    ComposerSurface::set_file_picker_available(
+                        host,
+                        workbench.has_local_file_picker() && snapshot.selection.is_some(),
+                    );
                 }
             }
             MountedSurface::AgentRun(transcript, composer) => {
                 if let Some(run) = workbench.run_binding() {
                     let snapshot = run.run_snapshot();
                     let actionables: Vec<ActionablePrompt> = run.actionables_for(&snapshot);
+                    transcript.set_show_reasoning(workbench.show_reasoning());
                     transcript.sync(host, &snapshot, &actionables, width_mode);
+                    composer.set_format_composer_text(workbench.format_composer_text());
                     composer.sync(host, &snapshot, width_mode);
+                    ComposerSurface::set_file_picker_available(
+                        host,
+                        workbench.has_local_file_picker() && snapshot.selection.is_some(),
+                    );
                 }
             }
             MountedSurface::Sidebar(sidebar) => {
@@ -515,12 +527,12 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                         SidebarIntent::SelectWorkspace {
                             endpoint_id, path, ..
                         } => {
-                            let _ = workbench.activate_project(&endpoint_id, &path, false);
+                            let _ = workbench.select_project(&endpoint_id, &path, false);
                         }
                         SidebarIntent::CreateThreadInWorkspace {
                             endpoint_id, path, ..
                         } => {
-                            workbench.begin_new_thread_in_project(&endpoint_id, &path, false);
+                            workbench.request_new_thread_in_project(&endpoint_id, &path, false);
                         }
                         SidebarIntent::SearchChanged(q) => {
                             if let Some(sb) = &sidebar_binding {
@@ -816,8 +828,9 @@ fn apply_transcript_intents(
                 choice_index,
             } => {
                 let actionables = run.actionables_for(snapshot);
-                if let Some(prompt) = actionables.iter().find(|p| p.id() == actionable_id)
-                    && let Some(choice) = prompt.choices.get(choice_index)
+                if let Some(prompt) = actionables.iter().find(|p| {
+                    p.scope() == &scope && p.id() == actionable_id && p.revision() == revision
+                }) && let Some(choice) = prompt.choices.get(choice_index)
                 {
                     run.respond_actionable(
                         &scope,
@@ -828,6 +841,7 @@ fn apply_transcript_intents(
                 }
             }
             TranscriptIntent::Reconnect => run.reconnect(),
+            TranscriptIntent::OpenSettings => workbench.trigger_open_settings(),
             TranscriptIntent::OpenLink(link) => {
                 workbench.open_transcript_link(&link, run.current_scope());
             }
@@ -888,11 +902,8 @@ fn apply_composer_intents(
                 connection_epoch,
             } => run.cancel_scope_at_epoch(connection_epoch, &scope),
             ComposerIntent::Reconnect => run.reconnect(),
-            ComposerIntent::AttachDemoFile { destination } => {
-                run.attach_file_path(
-                    Some(destination),
-                    "docs/tekesui-apphost-architecture.md".to_owned(),
-                );
+            ComposerIntent::PickFileReference { destination } => {
+                workbench.pick_file_reference(destination);
             }
             ComposerIntent::RemoveArtifact {
                 destination,

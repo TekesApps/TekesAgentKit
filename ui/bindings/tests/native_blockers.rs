@@ -4978,6 +4978,9 @@ fn dual_endpoint_same_session_id_archive_and_unarchive_are_isolated_by_full_addr
 
     rt.block_on(rt_a.stop()).unwrap();
     rt.block_on(rt_b.stop()).unwrap();
+    // Hint persistence can finish after the binding publishes the restored row.
+    // Join the fixture's workers before deleting their preferences directory.
+    drop(rt);
     std::fs::remove_dir_all(&temp_dir).unwrap();
 }
 

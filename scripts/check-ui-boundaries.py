@@ -156,6 +156,7 @@ EXPECTED_DEPS = {
     },
     "apphost": {
         "anyhow",
+        "uuid",
         "serde",
         "serde_json",
         "tokio",

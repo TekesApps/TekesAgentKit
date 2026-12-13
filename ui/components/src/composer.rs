@@ -6,19 +6,17 @@
 
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
-use crate::ui_helpers::{
-    CONVERSATION_COLUMN_MAX_WIDTH, CenteredColumn, card_panel, secondary_text,
-};
+use crate::ui_helpers::{CONVERSATION_GUTTER, CenteredColumn, card_panel, secondary_text};
 use std::collections::BTreeMap;
 use tekes_agent_presentation::{ComposerArtifact, ComposerDestination, RunScope, RunSnapshot};
 use tekes_ui_controls::{
     ButtonTextRenderer, ButtonVariant, DraftRevision, ExternalSelection, ExternalUndo,
-    TextSurfacePresentation,
+    ExternalValueResult, TextSurfacePresentation,
     composition::{
         Button, Component, ComponentId, Content, ContentActionKind, ContentActionPayload,
         ContentActionRecord, ContentHost, ContentRole, ContentSemantics, ContentTheme,
-        CurveSubtreeCapability, MenuContent, MenuEntry, SeparatorContent, StackContent,
-        TextFieldContent, TextSubmitPolicy, TextViewport,
+        CurveSubtreeCapability, MarkdownEditorContent, MenuContent, MenuEntry, SeparatorContent,
+        StackContent, TextFieldContent, TextSubmitPolicy, TextViewport,
     },
     extended::Axis,
     layout::{AlignmentOverride, Insets, MeasuredChild, layout_measured_children},
@@ -563,7 +561,7 @@ pub enum ComposerIntent {
         connection_epoch: u64,
     },
     Reconnect,
-    AttachDemoFile {
+    PickFileReference {
         destination: ComposerDestination,
     },
     RemoveArtifact {
@@ -609,6 +607,8 @@ struct QueuedStripItem {
 pub struct ComposerSurface {
     selected: Option<ComposerDestination>,
     editors: BTreeMap<String, Content>,
+    format_composer_text: bool,
+    restore_editor_focus: bool,
     committed_text: String,
     synced_rev: u64,
     chips_sig: String,
@@ -629,6 +629,8 @@ impl ComposerSurface {
         Self {
             selected: None,
             editors: BTreeMap::new(),
+            format_composer_text: false,
+            restore_editor_focus: false,
             committed_text: String::new(),
             synced_rev: 0,
             chips_sig: String::new(),
@@ -639,17 +641,64 @@ impl ComposerSurface {
         }
     }
 
-    fn make_editor() -> Content {
-        let mut field = TextFieldContent::new("输入消息", "");
-        field.set_surface_presentation(TextSurfacePresentation::Content);
-        field.show_metadata = false;
-        field.viewport = TextViewport::Grow {
+    pub fn set_format_composer_text(&mut self, enabled: bool) {
+        self.format_composer_text = enabled;
+    }
+
+    /// A replacement editor must have been laid out before ContentHost can focus it.
+    pub fn restore_focus_after_layout(&mut self, host: &mut ContentHost) {
+        if self.restore_editor_focus
+            && host
+                .get(COMPOSER_EDITOR_ID)
+                .is_some_and(|n| n.frame().size.width > 0.0)
+        {
+            self.restore_editor_focus = false;
+            if host.focused().is_none() {
+                host.focus(Some(COMPOSER_EDITOR_ID), true);
+            }
+        }
+    }
+
+    pub fn needs_focus_after_layout(&self) -> bool {
+        self.restore_editor_focus
+    }
+
+    fn make_editor(formatted: bool, key: &str, source: &str, selection: (usize, usize)) -> Content {
+        let viewport = TextViewport::Grow {
             min: 28.0,
             max: 140.0,
         };
-        field.submit_policy = TextSubmitPolicy::CommandEnter;
-        field.set_placeholder(Some("Describe what you want Tekes to do...".to_owned()));
-        Content::new(COMPOSER_EDITOR_ID, field)
+        let placeholder = "Describe what you want Tekes to do...";
+        if formatted {
+            let mut field = MarkdownEditorContent::new(key, 1, source)
+                .expect("composer storage keys are nonempty")
+                .with_viewport(viewport)
+                .with_label("输入消息")
+                .with_placeholder(placeholder)
+                .with_submit_policy(TextSubmitPolicy::Enter);
+            field.select_source_range(selection.0, selection.1);
+            Content::new(COMPOSER_EDITOR_ID, field)
+        } else {
+            let mut field = TextFieldContent::multiline("输入消息", source);
+            field.set_surface_presentation(TextSurfacePresentation::Content);
+            field.show_metadata = false;
+            field.viewport = viewport;
+            field.submit_policy = TextSubmitPolicy::Enter;
+            field.set_placeholder(Some(placeholder.to_owned()));
+            field.set_selection(selection.0, selection.1);
+            Content::new(COMPOSER_EDITOR_ID, field)
+        }
+    }
+
+    /// The author’s source, including Markdown delimiters hidden by the active projection.
+    pub fn editor_source(host: &ContentHost) -> Option<&str> {
+        let node = host.get(COMPOSER_EDITOR_ID)?;
+        node.component::<MarkdownEditorContent>()
+            .map(MarkdownEditorContent::source)
+            .or_else(|| {
+                node.component::<TextFieldContent>()
+                    .map(TextFieldContent::text)
+            })
     }
 
     pub fn build_content() -> Content {
@@ -663,7 +712,7 @@ impl ComposerSurface {
             StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
         );
 
-        let mut attach_btn = Button::new("+").with_accessible_name("Attach context");
+        let mut attach_btn = Button::new("+").with_accessible_name("Add file reference");
         attach_btn.set_variant(ButtonVariant::Panel);
         attach_btn.set_transparent_chrome(true);
 
@@ -677,7 +726,7 @@ impl ComposerSurface {
                 COMPOSER_EDITOR_ID,
                 vec![
                     Content::new(COMPOSER_ATTACH_BTN_ID, attach_btn),
-                    Self::make_editor(),
+                    Self::make_editor(false, "none", "", (0, 0)),
                     Content::new(COMPOSER_SEND_BTN_ID, send_btn),
                 ],
             ),
@@ -702,21 +751,35 @@ impl ComposerSurface {
             ComponentId(426),
             StackContent::vertical(0.0, vec![queued_slot, draft_project_slot, card]),
         );
-        let centered = CenteredColumn::content(
-            COMPOSER_CENTER_COLUMN_ID,
-            CONVERSATION_COLUMN_MAX_WIDTH,
-            20.0,
-            column_body,
-        );
+        let centered = CenteredColumn::content(COMPOSER_CENTER_COLUMN_ID, column_body);
 
-        StackContent::vertical(0.0, vec![centered])
-            .into_content_with_padding(COMPOSER_ROOT_ID, Insets::new(0.0, 0.0, 12.0, 0.0))
+        StackContent::vertical(0.0, vec![centered]).into_content_with_padding(
+            COMPOSER_ROOT_ID,
+            Insets::new(0.0, CONVERSATION_GUTTER, 12.0, CONVERSATION_GUTTER),
+        )
+    }
+
+    pub fn set_file_picker_available(host: &mut ContentHost, available: bool) {
+        if let Some(button) = host
+            .get_mut(COMPOSER_ATTACH_BTN_ID)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            button.set_disabled(!available);
+        }
+    }
+
+    /// Native marked range in the currently displayed editor, in UTF-16 units.
+    pub fn marked_range(host: &ContentHost) -> Option<std::ops::Range<usize>> {
+        let node = host.get(COMPOSER_EDITOR_ID)?;
+        if let Some(editor) = node.component::<MarkdownEditorContent>() {
+            editor.text_surface()?.marked()
+        } else {
+            node.component::<TextFieldContent>()?.input().marked()
+        }
     }
 
     pub fn composing(host: &ContentHost) -> bool {
-        host.get(COMPOSER_EDITOR_ID)
-            .and_then(|c| c.component::<TextFieldContent>())
-            .is_some_and(TextFieldContent::composing)
+        Self::marked_range(host).is_some()
     }
 
     fn sync_queued_strip(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot) {
@@ -992,33 +1055,70 @@ impl ComposerSurface {
                 .filter(|d| matches!(d, ComposerDestination::NewThread { .. }))
                 .and(draft_projects),
         );
-        let is_composing = Self::composing(host);
-        if self.selected != destination && !is_composing {
-            host.focus(None, false);
-            if let Ok(old_editor) = host.remove(COMPOSER_EDITOR_ID)
-                && let Some(old_dest) = &self.selected
-            {
-                self.editors.insert(old_dest.storage_key(), old_editor);
+        let switching = self.selected != destination;
+        let formatted = host
+            .get(COMPOSER_EDITOR_ID)
+            .is_some_and(|node| node.component::<MarkdownEditorContent>().is_some());
+        if (switching || formatted != self.format_composer_text) && !Self::composing(host) {
+            self.restore_editor_focus = !switching && host.focused() == Some(COMPOSER_EDITOR_ID);
+            if host.focused() == Some(COMPOSER_EDITOR_ID) {
+                host.focus(None, false);
             }
+            let old = host
+                .remove(COMPOSER_EDITOR_ID)
+                .expect("mounted composer editor");
             let next_key = destination
                 .as_ref()
                 .map(ComposerDestination::storage_key)
-                .unwrap_or_default();
-            let next_editor = self
-                .editors
-                .remove(&next_key)
-                .unwrap_or_else(Self::make_editor);
-            let _ = host.insert(COMPOSER_INPUT_ROW_ID, next_editor);
-            let _ = host.reorder(
+                .unwrap_or_else(|| "none".to_owned());
+            let cached = if switching {
+                if let Some(old_dest) = &self.selected {
+                    self.editors.insert(old_dest.storage_key(), old);
+                }
+                self.editors.remove(&next_key)
+            } else {
+                Some(old)
+            };
+            let next_editor = match cached {
+                Some(node)
+                    if node.component::<MarkdownEditorContent>().is_some()
+                        == self.format_composer_text =>
+                {
+                    node
+                }
+                other => {
+                    let selection = other
+                        .as_ref()
+                        .and_then(|node| {
+                            node.component::<MarkdownEditorContent>()
+                                .map(MarkdownEditorContent::source_selection)
+                                .or_else(|| {
+                                    node.component::<TextFieldContent>()
+                                        .map(|f| (f.input().anchor(), f.input().caret()))
+                                })
+                        })
+                        .unwrap_or_default();
+                    Self::make_editor(
+                        self.format_composer_text,
+                        &next_key,
+                        &snapshot.draft.text,
+                        selection,
+                    )
+                }
+            };
+            host.insert(COMPOSER_INPUT_ROW_ID, next_editor)
+                .expect("mounted composer input row");
+            host.reorder(
                 COMPOSER_INPUT_ROW_ID,
                 &[
                     COMPOSER_ATTACH_BTN_ID,
                     COMPOSER_EDITOR_ID,
                     COMPOSER_SEND_BTN_ID,
                 ],
-            );
+            )
+            .expect("composer input row has attach, editor and send controls");
             self.selected = destination.clone();
-            self.committed_text = snapshot.draft.text.clone();
+            self.committed_text = Self::editor_source(host).unwrap_or_default().to_owned();
         }
 
         if let Some(field) = host
@@ -1043,6 +1143,34 @@ impl ComposerSurface {
                 ExternalUndo::Transaction,
             );
             self.committed_text = snapshot.draft.text.clone();
+        } else if let Some(field) = host
+            .get_mut(COMPOSER_EDITOR_ID)
+            .and_then(|node| node.component_mut::<MarkdownEditorContent>())
+            && !field.is_composing()
+            && field.source() != snapshot.draft.text
+            && field.source() == self.committed_text
+        {
+            // A send can clear the draft in the same event batch as its last edit.
+            // Acknowledge only the previously delivered source before applying that clear.
+            let v = field.version();
+            if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
+                &v,
+                &self.committed_text,
+                v.revision() + 1,
+                ExternalSelection::Preserve,
+                ExternalUndo::Preserve,
+            ) {
+                let v = field.version();
+                if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
+                    &v,
+                    &snapshot.draft.text,
+                    v.revision() + 1,
+                    ExternalSelection::Preserve,
+                    ExternalUndo::Transaction,
+                ) {
+                    self.committed_text = field.source().to_owned();
+                }
+            }
         }
 
         self.sync_chips(host, snapshot);
@@ -1151,19 +1279,15 @@ impl ComposerSurface {
         let mut out = Vec::new();
         let composing = Self::composing(host);
         if !composing
-            && let Some(field) = host
-                .get(COMPOSER_EDITOR_ID)
-                .and_then(|c| c.component::<TextFieldContent>())
+            && let Some(text) = Self::editor_source(host)
+            && text != self.committed_text
         {
-            let text = field.text();
-            if text != self.committed_text {
-                self.committed_text = text.to_owned();
-                if let Some(dest) = &self.selected {
-                    out.push(ComposerIntent::EditText {
-                        destination: dest.clone(),
-                        text: self.committed_text.clone(),
-                    });
-                }
+            self.committed_text = text.to_owned();
+            if let Some(dest) = &self.selected {
+                out.push(ComposerIntent::EditText {
+                    destination: dest.clone(),
+                    text: self.committed_text.clone(),
+                });
             }
         }
 
@@ -1288,7 +1412,7 @@ impl ComposerSurface {
                     && matches!(record.action.kind, ContentActionKind::Activate) =>
                 {
                     if let Some(dest) = &self.selected {
-                        out.push(ComposerIntent::AttachDemoFile {
+                        out.push(ComposerIntent::PickFileReference {
                             destination: dest.clone(),
                         });
                     }

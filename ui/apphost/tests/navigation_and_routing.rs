@@ -614,7 +614,6 @@ fn history_back_forward_restores_session_draft_destination_and_turn_reveal() {
     let dir_path = make_temp_test_dir("history");
     let proj_a = dir_path.join("proj-a");
     let proj_b = dir_path.join("proj-b");
-    let nav_dir = dir_path.join("nav");
     std::fs::create_dir_all(&proj_a).unwrap();
     std::fs::create_dir_all(&proj_b).unwrap();
     std::fs::write(proj_a.join("alpha.rs"), "// ALPHA_FILE_CONTENT\n").unwrap();
@@ -673,12 +672,11 @@ fn history_back_forward_restores_session_draft_destination_and_turn_reveal() {
         .navigation_targets(vec!["agent-run".into()]);
     let app = AppWindow::from_containers(containers, pres)
         .unwrap()
-        .navigation(NavigationOptions {
-            directory: nav_dir,
-            history_id: "test-nav-history".to_owned(),
-            initial_entries: vec![initial_entry.clone()],
-            view_command: None,
-        })
+        .navigation(
+            NavigationOptions::scoped(&dir_path, "test-nav-history")
+                .unwrap()
+                .initial_entries(vec![initial_entry.clone()]),
+        )
         .container_factories(factories)
         .unwrap();
     let (_menus, mut hosted) = app.into_window_handler().unwrap();
@@ -707,6 +705,7 @@ fn history_back_forward_restores_session_draft_destination_and_turn_reveal() {
     }));
     assert_eq!(wb.active_session().as_ref(), Some(&addr_a));
     assert_eq!(run.current_destination(), Some(dest_a.clone()));
+    assert_eq!(wb.active_session_title().as_deref(), Some("Session A"));
     assert_eq!(run.run_snapshot().draft.text, "UNSENT_DRAFT_A");
     assert_eq!(
         wb.active_workspace_id().as_deref(),
@@ -720,15 +719,33 @@ fn history_back_forward_restores_session_draft_destination_and_turn_reveal() {
     }));
     assert_eq!(wb.active_session().as_ref(), Some(&addr_b));
     assert_eq!(run.current_destination(), Some(dest_b));
+    assert_eq!(wb.active_session_title().as_deref(), Some("Session B"));
     assert_eq!(run.run_snapshot().draft.text, "UNSENT_DRAFT_B");
 
     // Cold-launch Restore MUST NOT override an already-selected active session (preserves #16 project isolation).
     assert!(wb.apply_navigation_activation(&NavigationActivation {
         kind: NavigationActivationKind::Restore,
-        entry: initial_entry,
+        entry: initial_entry.clone(),
     }));
     assert_eq!(wb.active_session().as_ref(), Some(&addr_b));
     let _ = wb.pop_navigation();
+
+    wb.begin_new_thread_for_active_project();
+    let draft = run.current_destination().unwrap();
+    assert!(matches!(draft, ComposerDestination::NewThread { .. }));
+    run.set_draft_text(&draft, "workspace switch draft".to_owned());
+    wb.set_local_folder_picker(|_| Some("/picked/project".to_owned()));
+    let previous = wb.active_project();
+    assert_eq!(wb.pick_project_folder().as_deref(), Some("/picked/project"));
+    assert_eq!(wb.active_project(), previous);
+    assert!(wb.apply_navigation_activation(&NavigationActivation {
+        kind: NavigationActivationKind::Restore,
+        entry: initial_entry,
+    }));
+    assert_eq!(wb.active_session(), None);
+    assert_eq!(wb.active_session_title(), None);
+    assert_eq!(run.current_destination(), Some(draft));
+    assert_eq!(run.run_snapshot().draft.text, "workspace switch draft");
 
     // Navigate to specific turn in A -> verify TranscriptSurface + workbench reveal completes after layout.
     let mut tx_host = ContentHost::new(TranscriptSurface::build_content()).unwrap();
@@ -1094,12 +1111,11 @@ fn unified_tool_routing_dedups_and_avoids_stale_content() {
         .navigation_targets(vec!["agent-run".into()]);
     let app = AppWindow::from_containers(containers, pres)
         .unwrap()
-        .navigation(NavigationOptions {
-            directory: dir_path.join("nav2"),
-            history_id: "test-routing".to_owned(),
-            initial_entries: vec![initial_entry],
-            view_command: None,
-        })
+        .navigation(
+            NavigationOptions::scoped(&dir_path, "test-routing")
+                .unwrap()
+                .initial_entries(vec![initial_entry]),
+        )
         .container_factories(vec![
             ArtifactViewerContainer::factory("artifact-viewer", wb.clone(), None),
             ChildRunContainer::factory("child-run", wb.clone()),

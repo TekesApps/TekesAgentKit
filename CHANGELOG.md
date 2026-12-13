@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 — 2026-12-13
+
+- **Native API migration** — Adopt TekesUI 0.5.1 by exact commit and scoped navigation in both example hosts. Replace flat sidebar row/filter models with grouped, endpoint-aware Threads and v5 preferences. Workspace bindings now expose project-scoped file transfer and Git review. Hosts consuming 0.6.17 should review the [AppHost integration guide](docs/tekesui-apphost-architecture.md) and update their TekesUI pin together with AgentKit (#42, #46, #132).
+- Support active conversation body search with snippets, pagination and retry, offline session mirrors, endpoint replacement, project-scoped new-thread drafts, structured presets, and provider-aware model selection.
+- Preserve draft destinations during navigation recovery and file picking. Opening a different folder from the sidebar selects the new folder’s own draft. Use unique visit IDs across launches and share one host Settings hook. Route explicit New Thread actions with the optional `set_new_thread_hook`. The Composer emits `PickFileReference` in place of `AttachDemoFile`. Register a picker with `set_local_file_picker` to add the selected path as a prompt reference. Enable editable Markdown preview with `set_format_composer_text(true)` while sending the original Markdown. Return sends, Shift+Return inserts a newline, and marked text stays under IME control (#34, #46).
+- Hide setup controls on an unconfigured endpoint, offer Open Settings inline, and expose the current thread title for the host toolbar (#21).
+- Align transcript and Composer widths, honor Markdown reader preferences, allow hiding reasoning independently of tool expansion, and prevent stale approval or question controls from crossing sessions (#38, #133).
+- Avoid copying whole histories during ordinary single-endpoint sidebar projection, deduplicate project directory lookups, and reuse owned transcript turn models for change detection (#38, #42).
+
 ## 0.6.17 — 2026-11-29
 
 - Bump the `ui/` workspace (`Cargo.toml`, `Cargo.lock`, `tekesui-source.json`, and documentation) from `TekesUI v0.4.12` (`427c0e5d9e6fcdb0d71d203c402decdc05761df9`) to `TekesUI v0.4.13` (`effa355710424bd0211ea91c7433418cdaeb9b24`) so downstream consumers directly depending on official `TekesAgentKit` and `TekesUI v0.4.13` resolve a single unified set of `tekes-ui-*` crates (`TekesUI#44` / PR `#440` cross-container local overlay Escape routing fix) without duplicate crate-graph resolution or `[patch]` overrides (#59, #52, #56).

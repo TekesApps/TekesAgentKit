@@ -50,10 +50,6 @@ impl AgentRunAdapter {
         }
     }
 
-    fn catalog_index(catalog: &[&str], name: &str) -> usize {
-        catalog.iter().position(|item| *item == name).unwrap_or(0)
-    }
-
     fn try_apply_pending_turn_reveal(
         &mut self,
         host: &mut ContentHost,
@@ -88,14 +84,13 @@ fn approval_icon_and_tone(preset_name: &str) -> (&'static str, LocalToolbarTone)
     }
 }
 
-fn catalog_menu_entries(catalog: &[&str], selected_idx: usize, disabled: bool) -> Vec<MenuEntry> {
+fn catalog_menu_entries(catalog: &[&str], selected: &str, disabled: bool) -> Vec<MenuEntry> {
     catalog
         .iter()
-        .enumerate()
-        .map(|(idx, &label)| MenuEntry::Item {
+        .map(|&label| MenuEntry::Item {
             value: label.to_owned(),
             label: label.to_owned(),
-            checked: Some(idx == selected_idx),
+            checked: Some(label == selected),
             disabled,
         })
         .collect()
@@ -183,11 +178,18 @@ impl AgentContainerAdapter for AgentRunAdapter {
             let session_error = run.error_for_session(active_session.as_deref());
             self.transcript.set_session_error(session_error);
             self.transcript
+                .set_show_reasoning(workbench.show_reasoning());
+            self.transcript
                 .set_navigation_notice(workbench.navigation_notice());
             self.transcript
                 .set_history_cached(run.selected_history_cached());
-            self.transcript
-                .set_can_reconnect(run.endpoint_id() != "unconfigured");
+            let unconfigured = run.endpoint_id() == "unconfigured";
+            self.transcript.set_can_reconnect(!unconfigured);
+            self.transcript.set_show_setup(
+                unconfigured
+                    && workbench.has_settings_hook()
+                    && snapshot.transcript.items.is_empty(),
+            );
             self.transcript
                 .set_default_expand_thinking(workbench.expand_thinking_default());
             let actionables: Vec<ActionablePrompt> = run.actionables_for(&snapshot);
@@ -273,11 +275,21 @@ impl AgentContainerAdapter for AgentRunAdapter {
                 None
             };
             self.composer
+                .set_format_composer_text(workbench.format_composer_text());
+            self.composer
                 .sync_with_draft_projects(host, &snapshot, draft_bar.as_ref(), width_mode);
+            if self.composer.needs_focus_after_layout() {
+                workbench.notify_wakes();
+            }
+            ComposerSurface::set_file_picker_available(
+                host,
+                workbench.has_local_file_picker() && snapshot.selection.is_some(),
+            );
         }
     }
 
     fn drain_deferred_intents(&mut self, host: &mut ContentHost, workbench: &SharedAgentWorkbench) {
+        self.composer.restore_focus_after_layout(host);
         if self.composer_only {
             return;
         }
@@ -314,8 +326,11 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         choice_index,
                     } => {
                         let actionables = run.actionables_for(&snapshot);
-                        if let Some(prompt) = actionables.iter().find(|p| p.id() == actionable_id)
-                            && let Some(choice) = prompt.choices.get(choice_index)
+                        if let Some(prompt) = actionables.iter().find(|p| {
+                            p.scope() == &scope
+                                && p.id() == actionable_id
+                                && p.revision() == revision
+                        }) && let Some(choice) = prompt.choices.get(choice_index)
                         {
                             run.respond_actionable(
                                 &scope,
@@ -366,6 +381,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         }
                     }
                     TranscriptIntent::Reconnect => run.reconnect(),
+                    TranscriptIntent::OpenSettings => workbench.trigger_open_settings(),
                     TranscriptIntent::CopyLatest
                     | TranscriptIntent::FeedbackLatest { .. }
                     | TranscriptIntent::ForkLatest => {
@@ -389,11 +405,8 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         connection_epoch,
                     } => run.cancel_scope_at_epoch(connection_epoch, &scope),
                     ComposerIntent::Reconnect => run.reconnect(),
-                    ComposerIntent::AttachDemoFile { destination } => {
-                        run.attach_file_path(
-                            Some(destination),
-                            "docs/tekesui-apphost-architecture.md".to_owned(),
-                        );
+                    ComposerIntent::PickFileReference { destination } => {
+                        workbench.pick_file_reference(destination);
                     }
                     ComposerIntent::RemoveArtifact {
                         destination,
@@ -499,43 +512,42 @@ impl AgentRunContainer {
         let Some(run) = workbench.run_binding() else {
             return Vec::new();
         };
+        if run.endpoint_id() == "unconfigured" {
+            return Vec::new();
+        }
         let snapshot = run.run_snapshot();
         let harness_locked = snapshot.run.is_some() || !snapshot.transcript.items.is_empty();
 
         let available_presets = run.available_presets();
-        let available_models = run.available_models();
-        let available_efforts = run.available_efforts();
+        let has_model = run.has_model_selection();
+        let (model_name, effort_name, available_models, available_efforts) = if has_model {
+            (
+                run.selected_model(),
+                run.selected_effort(),
+                run.available_models(),
+                run.available_efforts(),
+            )
+        } else {
+            (
+                "Model".to_owned(),
+                "Effort".to_owned(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
         let preset_refs: Vec<&str> = available_presets.iter().map(String::as_str).collect();
         let model_refs: Vec<&str> = available_models.iter().map(String::as_str).collect();
         let effort_refs: Vec<&str> = available_efforts.iter().map(String::as_str).collect();
 
-        let harness_idx =
-            AgentRunAdapter::catalog_index(&AVAILABLE_HARNESSES, &run.selected_harness());
-        let preset_idx = AgentRunAdapter::catalog_index(&preset_refs, &run.selected_preset());
-        let model_idx = AgentRunAdapter::catalog_index(&model_refs, &run.selected_model());
-        let effort_idx = AgentRunAdapter::catalog_index(&effort_refs, &run.selected_effort());
-
-        let harness_name = AVAILABLE_HARNESSES
-            .get(harness_idx)
-            .copied()
-            .unwrap_or("Tekes");
-        let preset_name = preset_refs
-            .get(preset_idx)
-            .copied()
-            .unwrap_or("Workspace Write");
-        let model_name = model_refs
-            .get(model_idx)
-            .copied()
-            .unwrap_or("claude-sonnet-4");
-        let effort_name = effort_refs.get(effort_idx).copied().unwrap_or("Medium");
-
-        let (approval_icon, approval_tone) = approval_icon_and_tone(preset_name);
+        let harness_name = run.selected_harness();
+        let preset_name = run.selected_preset();
+        let (approval_icon, approval_tone) = approval_icon_and_tone(&preset_name);
         let mut group_items = vec![
             LocalToolbarItem::Menu(
                 LocalToolbarMenu::new(
                     RUN_TOOLBAR_HARNESS_CMD,
                     "",
-                    catalog_menu_entries(&AVAILABLE_HARNESSES, harness_idx, harness_locked),
+                    catalog_menu_entries(&AVAILABLE_HARNESSES, &harness_name, harness_locked),
                 )
                 .icon("tekes-app-server")
                 .tooltip(if harness_locked {
@@ -550,7 +562,7 @@ impl AgentRunContainer {
                 LocalToolbarMenu::new(
                     RUN_TOOLBAR_APPROVAL_CMD,
                     "",
-                    catalog_menu_entries(&preset_refs, preset_idx, false),
+                    catalog_menu_entries(&preset_refs, &preset_name, false),
                 )
                 .icon(approval_icon)
                 .tooltip(format!("Approval: {preset_name}"))
@@ -560,9 +572,10 @@ impl AgentRunContainer {
             LocalToolbarItem::Menu(
                 LocalToolbarMenu::new(
                     RUN_TOOLBAR_MODEL_CMD,
-                    model_name,
-                    catalog_menu_entries(&model_refs, model_idx, false),
+                    &model_name,
+                    catalog_menu_entries(&model_refs, &model_name, false),
                 )
+                .enabled(has_model)
                 .tooltip(format!("Model: {model_name}"))
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary),
@@ -570,16 +583,17 @@ impl AgentRunContainer {
             LocalToolbarItem::Menu(
                 LocalToolbarMenu::new(
                     RUN_TOOLBAR_EFFORT_CMD,
-                    effort_name,
-                    catalog_menu_entries(&effort_refs, effort_idx, false),
+                    &effort_name,
+                    catalog_menu_entries(&effort_refs, &effort_name, false),
                 )
+                .enabled(has_model)
                 .tooltip(format!("Reasoning Effort: {effort_name}"))
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary),
             ),
         ];
         if workbench.shows_session_preset_control() {
-            let preset_item = if run.is_new_thread_draft() {
+            if run.is_new_thread_draft() {
                 let pbar = build_draft_session_preset_bar(run.as_ref());
                 let mut entries = vec![MenuEntry::Item {
                     value: "preset:auto".to_owned(),
@@ -614,17 +628,18 @@ impl AgentRunContainer {
                         disabled: false,
                     });
                 }
-                LocalToolbarMenu::new(RUN_TOOLBAR_SESSION_PRESET_CMD, &pbar.active_label, entries)
-                    .tooltip(format!("Session preset: {}", pbar.active_label))
-                    .dropdown_indicator(false)
-                    .tone(LocalToolbarTone::Secondary)
-            } else {
-                let active_sid = run.current_scope().map(|s| s.session_id);
-                let title = run
-                    .locked_session_preset(active_sid.as_deref())
-                    .map(|p| p.title)
-                    .unwrap_or_else(|| "General".to_owned());
-                LocalToolbarMenu::new(
+                let menu = LocalToolbarMenu::new(
+                    RUN_TOOLBAR_SESSION_PRESET_CMD,
+                    &pbar.active_label,
+                    entries,
+                )
+                .tooltip(format!("Session preset: {}", pbar.active_label))
+                .dropdown_indicator(false)
+                .tone(LocalToolbarTone::Secondary);
+                group_items.push(LocalToolbarItem::Menu(menu));
+            } else if let Some(preset) = run.locked_session_preset(None) {
+                let title = preset.title;
+                let menu = LocalToolbarMenu::new(
                     RUN_TOOLBAR_SESSION_PRESET_CMD,
                     &title,
                     vec![MenuEntry::Item {
@@ -636,9 +651,9 @@ impl AgentRunContainer {
                 )
                 .tooltip(format!("Session preset: {title} (locked for this thread)"))
                 .dropdown_indicator(false)
-                .tone(LocalToolbarTone::Secondary)
-            };
-            group_items.push(LocalToolbarItem::Menu(preset_item));
+                .tone(LocalToolbarTone::Secondary);
+                group_items.push(LocalToolbarItem::Menu(menu));
+            }
         }
         vec![LocalToolbarItem::Group(
             LocalToolbarGroup::new(RUN_TOOLBAR_SETUP_GROUP_ID, group_items)
@@ -751,5 +766,59 @@ impl ComposerContainer {
             .title("Composer")
             .switcher_icon("tekes-send")
             .content_padding(0.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+    use tekes_agent_components_ui::{TRANSCRIPT_RECONNECT_BTN_ID, TRANSCRIPT_SETTINGS_BTN_ID};
+    use tekes_agent_presentation::RunController;
+    use tekes_agent_session::SessionRuntime;
+    use tekes_agent_ui_bindings::FixtureSessionEndpoint;
+    use tekes_ui_controls::composition::{ContentAction, ContentActionKind, ContentActionSource};
+
+    #[tokio::test]
+    async fn clean_start_offers_settings_instead_of_demo_setup_or_reconnect() {
+        let workbench = SharedAgentWorkbench::new();
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "unconfigured",
+            Arc::new(FixtureSessionEndpoint::with_timing(
+                Duration::ZERO,
+                Duration::ZERO,
+            )),
+        ));
+        let controller = Arc::new(RunController::new(runtime.clone()).unwrap());
+        let run = RunWorkbenchBinding::new(
+            "unconfigured",
+            runtime,
+            controller,
+            tokio::runtime::Handle::current(),
+            workbench.wake_hub(),
+        );
+        workbench.attach_run_binding(run);
+        let opened = Rc::new(Cell::new(false));
+        let flag = opened.clone();
+        workbench.set_open_settings_hook(move || flag.set(true));
+        assert!(AgentRunContainer::build_toolbar_items(&workbench).is_empty());
+        let mut adapter = AgentRunAdapter::new(false, true, false);
+        let mut host = ContentHost::with_actions(TranscriptSurface::build_content()).unwrap();
+        adapter.sync_from_workbench(&mut host, &workbench, ResponsiveWidthMode::Expanded);
+        assert!(host.get(TRANSCRIPT_RECONNECT_BTN_ID).is_none());
+        let button = host
+            .get(TRANSCRIPT_SETTINGS_BTN_ID)
+            .expect("mounted settings button");
+        let actions = vec![ContentActionRecord {
+            action: ContentAction {
+                target: TRANSCRIPT_SETTINGS_BTN_ID,
+                kind: ContentActionKind::Activate,
+                source: ContentActionSource::Programmatic,
+            },
+            mount: button.mount_identity(),
+            payload: None,
+        }];
+        adapter.handle_actions(&mut host, &workbench, actions);
+        assert!(opened.get());
     }
 }
