@@ -96,6 +96,7 @@ impl SummaryContainer {
         id: impl Into<String>,
         workbench: SharedAgentWorkbench,
     ) -> Result<LocalContainer> {
+        let title = workbench.locale().text("Summary", "摘要");
         let container = ManagedAgentContainer::build_local(
             id,
             SUMMARY_SHELL_ID,
@@ -105,7 +106,7 @@ impl SummaryContainer {
             false,
         )?;
         Ok(container
-            .title("Summary")
+            .title(title)
             .switcher_icon("tekes-tab-summary")
             .content_padding(0.0)
             .presentation(ContainerPresentation::Tab))
@@ -116,6 +117,7 @@ impl SummaryContainer {
         height: f32,
         workbench: SharedAgentWorkbench,
     ) -> Result<LocalContainer> {
+        let title = workbench.locale().text("Summary", "摘要");
         let container = ManagedAgentContainer::build_local(
             id,
             SUMMARY_SHELL_ID,
@@ -125,7 +127,7 @@ impl SummaryContainer {
             false,
         )?;
         Ok(container
-            .title("Summary")
+            .title(title)
             .switcher_icon("tekes-tab-summary")
             .content_padding(0.0)
             .list_height(height))

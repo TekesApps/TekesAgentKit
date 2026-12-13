@@ -157,6 +157,7 @@ pub struct WorkspaceFilesContainer;
 
 impl WorkspaceFilesContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
+        let title = workbench.locale().text("Files", "文件");
         let mut container = ManagedAgentContainer::build_local(
             id,
             FILES_SHELL_ID,
@@ -166,6 +167,6 @@ impl WorkspaceFilesContainer {
             false,
         )?;
         container.with_host(&mut WorkspaceFilesSurface::bind_context_menu);
-        Ok(container.title("Files").switcher_icon("tekes-files"))
+        Ok(container.title(title).switcher_icon("tekes-files"))
     }
 }

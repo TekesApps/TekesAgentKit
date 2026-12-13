@@ -90,7 +90,7 @@ impl SideChatSurface {
                     "Start a **SideChat** branch to discuss an aside without touching the main run.",
                 ),
             )
-            .expect("valid sidechat RichContent"),
+            .expect("valid sidechat RichContent").with_markdown_preferences(),
         );
         let scroll = Content::new(
             SIDECHAT_SCROLL_ID,

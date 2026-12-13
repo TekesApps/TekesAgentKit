@@ -13,6 +13,54 @@ use tekes_ui_controls::composition::{ComponentId, Content, ContentActionRecord, 
 use tekes_ui_platform_macos::WindowWake;
 use tekes_ui_tokens::Spacing;
 
+/// Keep a dynamic panel's controls and unsent edits together while another
+/// project is active. Removing the children also drops their focus and AX nodes.
+#[derive(Default)]
+pub(crate) struct ProjectPanel {
+    parked: Option<Vec<Content>>,
+}
+
+impl ProjectPanel {
+    pub(crate) fn sync(
+        &mut self,
+        host: &mut ContentHost,
+        root: ComponentId,
+        wb: &SharedAgentWorkbench,
+        available: bool,
+    ) {
+        use tekes_ui_controls::composition::{StackContent, TextContent};
+        const NOTICE: ComponentId = ComponentId(1900);
+        if available {
+            if let Some(children) = self.parked.take() {
+                host.remove(NOTICE).expect("parked panel notice");
+                for child in children {
+                    host.insert(root, child).expect("restore project panel");
+                }
+            }
+        } else if self.parked.is_none() {
+            let ids: Vec<_> = host
+                .get(root)
+                .and_then(|node| node.component::<StackContent>())
+                .expect("project panel root")
+                .children()
+                .iter()
+                .map(Content::id)
+                .collect();
+            self.parked = Some(
+                ids.into_iter()
+                    .map(|id| host.remove(id).expect("park project panel"))
+                    .collect(),
+            );
+            let message = wb.locale().text(
+                "This panel is available in its original workspace.",
+                "此面板仅在原工作区可用。",
+            );
+            host.insert(root, Content::new(NOTICE, TextContent::new(message)))
+                .expect("show project panel notice");
+        }
+    }
+}
+
 /// Optional GPU resource hook for containers owning decoded images (inline images, artifact previews).
 pub trait ResourceContextOps {
     fn prepare_resources(
@@ -157,42 +205,17 @@ impl<A: AgentContainerAdapter + 'static> ManagedAgentContainer<A> {
         adapter: A,
         emits_navigation: bool,
     ) -> Result<LocalContainer> {
-        let active_flag = Rc::new(Cell::new(true));
-        let arranged_width = Rc::new(Cell::new(0.0));
-        let width_mode = Rc::new(Cell::new(ResponsiveWidthMode::Expanded));
-        let shell = AgentContainerShell::new(
+        let source = Self::build_source(
+            shell_id,
             root_child,
-            Rc::clone(&active_flag),
-            Rc::clone(&arranged_width),
-            Rc::clone(&width_mode),
-        );
-        let mut host = ContentHost::new(Content::new(shell_id, shell))
-            .map_err(|err| anyhow::anyhow!("Agent ContentHost init failed: {err:?}"))?;
-        host.set_action_events(true);
-
-        let adapter_rc = Rc::new(RefCell::new(adapter));
-        adapter_rc
-            .borrow_mut()
-            .sync_from_workbench(&mut host, &workbench, width_mode.get());
-        let initial_rev = workbench.revision();
-
-        let source = Self {
-            host,
-            workbench: workbench.clone(),
-            adapter: Rc::clone(&adapter_rc),
+            workbench.clone(),
+            adapter,
             emits_navigation,
-            active_flag,
-            arranged_width,
-            width_mode,
-            last_applied_revision: initial_rev,
-            last_applied_width_mode: ResponsiveWidthMode::Expanded,
-            render_sync_count: 0,
-        };
-
+        )?;
         let action_workbench = workbench.clone();
-        let action_adapter = Rc::clone(&adapter_rc);
+        let action_adapter = Rc::clone(&source.adapter);
         let cmd_workbench = workbench;
-        let cmd_adapter = adapter_rc;
+        let cmd_adapter = Rc::clone(&source.adapter);
 
         Ok(LocalContainer::from_source(id, source)
             .content_padding(Spacing::Loose.value())
@@ -231,7 +254,18 @@ impl<A: AgentContainerAdapter + 'static> ManagedAgentContainer<A> {
         adapter_rc
             .borrow_mut()
             .sync_from_workbench(&mut host, &workbench, width_mode.get());
-        let initial_rev = workbench.revision();
+        // Dynamic factories defer binding until AppHost has supplied an optional
+        // dedup key. A menu-created instance has no key callback and must still
+        // confirm its scope on the first render, even in an idle workbench.
+        use tekes_agent_components_ui::{ARTIFACT_SHELL_ID, CHILD_RUN_SHELL_ID, SIDECHAT_SHELL_ID};
+        let initial_rev = if matches!(
+            shell_id,
+            ARTIFACT_SHELL_ID | CHILD_RUN_SHELL_ID | SIDECHAT_SHELL_ID
+        ) {
+            0
+        } else {
+            workbench.revision()
+        };
         Ok(Self {
             host,
             workbench,
@@ -327,6 +361,11 @@ impl<A: AgentContainerAdapter + 'static> ContainerContent for ManagedAgentContai
         self.adapter
             .borrow_mut()
             .handle_toolbar_action(&mut self.host, &self.workbench, action)
+    }
+
+    fn on_navigation_status(&mut self, status: &navigation::NavigationStatus) {
+        self.workbench
+            .set_navigation_confirmed(matches!(status, navigation::NavigationStatus::Ready { .. }));
     }
 
     fn on_navigation_entry(&mut self, activation: &NavigationActivation) -> Result<()> {

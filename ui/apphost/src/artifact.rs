@@ -61,10 +61,15 @@ impl ArtifactViewerAdapter {
     ) -> Option<(Arc<WorkspaceBinding>, Option<String>)> {
         if let Some(key) = &self.bound_key {
             let req = workbench.artifact_request_for_key(key)?;
-            let ws = workbench.workspace_binding_for(&req.workspace_id)?;
+            let ws = workbench.artifact_workspace(&req)?;
             return Some((ws, Some(req.path)));
         }
         let ws = workbench.workspace_binding()?;
+        if !workbench.navigation_confirmed()
+            || workbench.active_workspace_id() != Some(ws.workspace_id())
+        {
+            return None;
+        }
         let path = self.resolve_target_path(workbench);
         Some((ws, path))
     }
@@ -322,6 +327,7 @@ impl AgentContainerAdapter for ArtifactViewerAdapter {
 struct ResourceAwareArtifactAdapter {
     inner: ArtifactViewerAdapter,
     last_image_artifact: Option<LoadedArtifact>,
+    panel: crate::container::ProjectPanel,
 }
 
 impl ResourceAwareArtifactAdapter {
@@ -333,6 +339,7 @@ impl ResourceAwareArtifactAdapter {
         Self {
             inner: ArtifactViewerAdapter::new(instance_id, provider, skip_first_sync),
             last_image_artifact: None,
+            panel: Default::default(),
         }
     }
 }
@@ -348,7 +355,14 @@ impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
             self.inner.skip_first_sync = false;
             return;
         }
-        if let Some((ws, target_path)) = self.inner.resolve_target(workbench) {
+        let target = self.inner.resolve_target(workbench);
+        self.panel.sync(
+            host,
+            tekes_agent_components_ui::ARTIFACT_ROOT_ID,
+            workbench,
+            target.is_some(),
+        );
+        if let Some((ws, target_path)) = target {
             if let Some(p) = &target_path {
                 let art = ws
                     .get_artifact(p)
@@ -503,6 +517,7 @@ impl ArtifactViewerContainer {
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
         let adapter = ResourceAwareArtifactAdapter::new(id.clone(), provider, skip_first_sync);
+        let title = workbench.locale().text("Artifact", "产物");
         let container = ManagedAgentContainer::build_local(
             id,
             ARTIFACT_SHELL_ID,
@@ -511,7 +526,7 @@ impl ArtifactViewerContainer {
             adapter,
             false,
         )?;
-        Ok(container.title("Artifact").switcher_icon("tekes-file-code"))
+        Ok(container.title(title).switcher_icon("tekes-file-code"))
     }
 
     pub fn build(
@@ -668,6 +683,67 @@ mod tests {
             assert!(hdr.contains("beta.rs"), "got `{hdr}`");
             assert!(code.contains("222"), "got `{code}`");
             assert!(!code.contains("111"), "leaked alpha into beta");
+        });
+        use tekes_agent_components_ui::ARTIFACT_QUOTE_BTN_ID;
+        use tekes_ui_app_host::navigation::NavigationStatus;
+        use tekes_ui_controls::composition::{
+            ContentAction, ContentActionKind, ContentActionSource,
+        };
+        // An accessibility action can outlive the selection that produced it.
+        let mut dispatch = ResourceAwareArtifactAdapter::new("v1", None, false);
+        dispatch.handle_container_key(&k1, &wb);
+        c1.with_host(&mut |host| {
+            let action = ContentActionRecord {
+                action: ContentAction {
+                    target: ARTIFACT_QUOTE_BTN_ID,
+                    kind: ContentActionKind::Activate,
+                    source: ContentActionSource::Accessibility,
+                },
+                mount: host.get(ARTIFACT_QUOTE_BTN_ID).unwrap().mount_identity(),
+                payload: None,
+            };
+            host.set_window_active(false);
+            wb.set_active_workspace_id(Some("ws-other".into()));
+            dispatch.handle_actions(host, &wb, vec![action]);
+            assert!(wb.latest_quote().is_none());
+        });
+        c1.prepare_for_render();
+        c1.with_host(&mut |host| host.set_window_active(true));
+        c1.prepare_for_render();
+        c1.with_host(&mut |h| {
+            assert!(h.get(ARTIFACT_CODE_EDITOR_ID).is_none());
+            assert!(h.get(ARTIFACT_QUOTE_BTN_ID).is_none());
+        });
+        wb.set_active_workspace_id(Some("ws-test".into()));
+        c2.on_navigation_status(&NavigationStatus::Recovering { scope: "A".into() });
+        let mut menu = ManagedAgentContainer::build_source(
+            ARTIFACT_SHELL_ID,
+            ArtifactViewerSurface::build_content(),
+            wb.clone(),
+            ResourceAwareArtifactAdapter::new("menu", None, true),
+            false,
+        )
+        .unwrap();
+        menu.prepare_for_render();
+        menu.with_host(&mut |h| assert!(h.get(ARTIFACT_QUOTE_BTN_ID).is_none()));
+        c1.prepare_for_render();
+        c1.with_host(&mut |h| assert!(h.get(ARTIFACT_QUOTE_BTN_ID).is_none()));
+        c1.on_navigation_status(&NavigationStatus::Ready {
+            scope: "A".into(),
+            revision: 2,
+            current: None,
+        });
+        c1.prepare_for_render();
+        c1.with_host(&mut |h| {
+            assert!(
+                h.get(ARTIFACT_CODE_EDITOR_ID)
+                    .unwrap()
+                    .component::<TextFieldContent>()
+                    .unwrap()
+                    .text()
+                    .contains("111")
+            );
+            assert!(h.get(ARTIFACT_QUOTE_BTN_ID).is_some());
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

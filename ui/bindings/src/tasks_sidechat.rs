@@ -322,6 +322,10 @@ impl ChildRunBinding {
         }
     }
 
+    pub fn parent_scope(&self) -> &RunScope {
+        &self.parent_scope
+    }
+
     pub fn child_session_id(&self) -> &str {
         &self.child_scope.session_id
     }
@@ -597,6 +601,19 @@ impl SideChatBinding {
             state,
             _watcher: watcher,
         })
+    }
+
+    pub fn parent_scope(&self) -> Option<RunScope> {
+        let state = self.state.lock().expect("sidechat lock");
+        state
+            .active_chat
+            .as_ref()
+            .map(|chat| chat.parent.clone())
+            .or_else(|| state.parent_scope.clone())
+    }
+
+    pub fn runtime(&self) -> &Arc<SessionRuntime> {
+        &self.runtime
     }
 
     pub fn active_scope(&self) -> Option<RunScope> {

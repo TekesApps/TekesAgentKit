@@ -260,6 +260,12 @@ fn body(value: &Value) -> String {
         .map(String::from)
         .unwrap_or_else(|| text_blocks(value, "text"))
 }
+pub(crate) fn journal_user_text(data: &Value) -> String {
+    data["text"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| body(&data["content"]))
+}
 fn attachments(content: &Value) -> Vec<Value> {
     content
         .as_array()
@@ -636,10 +642,7 @@ fn journal(scope: &RunScope, session: &SessionProjection) -> Result<TranscriptSn
                     let authored = data["source"]["kind"]
                         .as_str()
                         .is_none_or(|kind| kind == "user");
-                    row.text = data["text"]
-                        .as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| body(&data["content"]));
+                    row.text = journal_user_text(data);
                     row.record_id = data["id"].as_str().map(String::from);
                     row.reconciliation_id = data["source"]["rpcId"]
                         .as_str()

@@ -485,3 +485,66 @@ fn phase3_sidechat_isolation_ime_preedit_and_settings_cas_masking() {
 
     let _ = std::fs::remove_dir_all(&settings_dir);
 }
+
+#[test]
+fn inactive_project_cannot_send_from_a_restored_sidechat() {
+    let (rt, _endpoint, runtime, _run, wb) = setup_phase3_workbench();
+    let side = SideChatBinding::new(runtime, rt.handle().clone(), wb.wake_hub());
+    side.create_for_parent_blocking(
+        RunScope::main("fixture", DEFAULT_MAIN_SESSION_ID),
+        Some("private"),
+    )
+    .unwrap();
+    side.set_draft_text("private draft".into());
+    wb.attach_sidechat_binding("side", side);
+    for (endpoint, cwd, visible) in [
+        ("fixture", "/fixture/tekes-agentkit", true),
+        ("fixture", "/fixture/workspace-qa", false),
+        ("other", "/fixture/tekes-agentkit", false),
+        ("fixture", "/fixture/tekes-agentkit", true),
+    ] {
+        wb.activate_project(endpoint, cwd, false).unwrap();
+        SideChatContainer::build("side", wb.clone())
+            .unwrap()
+            .with_host(&mut |host| {
+                assert_eq!(
+                    host.get(tekes_agent_components_ui::SIDECHAT_SEND_BTN_ID)
+                        .is_some(),
+                    visible,
+                    "{endpoint} {cwd}"
+                );
+                assert_eq!(
+                    host.get(SIDECHAT_EDITOR_ID)
+                        .and_then(|node| node.component::<TextFieldContent>())
+                        .map(|field| field.text()),
+                    visible.then_some("private draft")
+                );
+            });
+    }
+}
+
+#[test]
+fn inactive_project_cannot_read_a_restored_child_run() {
+    let (rt, _endpoint, runtime, _run, wb) = setup_phase3_workbench();
+    let child = ChildRunBinding::open_for_child(
+        runtime,
+        RunScope::main("fixture", SECONDARY_SESSION_ID),
+        CHILD_SUBAGENT_SESSION_ID,
+        rt.handle().clone(),
+        wb.wake_hub(),
+    )
+    .unwrap();
+    child.refresh_blocking().unwrap();
+    wb.attach_child_run_binding("child", child);
+    for (cwd, visible) in [
+        ("/fixture/tekes-agentkit", false),
+        ("/fixture/workspace-qa", true),
+    ] {
+        wb.activate_project("fixture", cwd, false).unwrap();
+        ChildRunContainer::build("child", wb.clone())
+            .unwrap()
+            .with_host(&mut |h| {
+                assert_eq!(h.get(CHILD_RUN_READER_ID).is_some(), visible);
+            });
+    }
+}

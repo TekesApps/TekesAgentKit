@@ -5,6 +5,7 @@ use crate::UiWakeNotifier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
@@ -1455,6 +1456,33 @@ impl RunWorkbenchBinding {
         self.ui.lock().expect("run ui lock").default_cwd.clone()
     }
 
+    /// Read only this session's sidebar title, including an outstanding rename.
+    pub fn session_title(&self, session_id: &str) -> Option<String> {
+        let pending = self
+            .ui
+            .lock()
+            .expect("run ui lock")
+            .pending_renames
+            .get(session_id)
+            .cloned();
+        self.runtime.inspect(|store| {
+            let projection = store.sessions.get(session_id)?;
+            let (title, seq) = authoritative_title_info(projection)?;
+            if let Some(rename) = pending
+                && !pending_rename_is_retired_fields(
+                    &rename,
+                    store.connection_epoch,
+                    Some((&title, seq)),
+                )
+            {
+                return Some(rename.title);
+            }
+            Some(tekes_agent_presentation::session_display_title(
+                projection, title,
+            ))
+        })
+    }
+
     pub fn session_cwd(&self, session_id: &str) -> Option<String> {
         self.runtime.inspect(|store| {
             store
@@ -1812,6 +1840,14 @@ impl RunWorkbenchBinding {
                 .await?;
             Ok(serde_json::from_value(raw)?)
         })
+    }
+
+    /// The compatibility catalog is not evidence that a runtime has selected a model.
+    pub fn has_model_selection(&self) -> bool {
+        let active_sid = self.active_session_id();
+        let ui = self.ui.lock().expect("run ui lock");
+        let controls = ui.controls_for_read(active_sid.as_deref());
+        controls.user_chose_model_controls || !controls.models_catalog.is_empty()
     }
 
     pub fn available_models(&self) -> Vec<String> {
@@ -3309,6 +3345,25 @@ impl RunWorkbenchBinding {
     }
 
     pub fn effective_sidebar_snapshot(&self) -> MemoryProjectionStore {
+        self.with_effective_sidebar(|store| store.into_owned())
+    }
+
+    pub fn project_directories(&self) -> BTreeSet<String> {
+        self.with_effective_sidebar(|store| {
+            store
+                .sessions
+                .values()
+                .filter_map(|s| s.summary.as_ref().and_then(extract_summary_cwd))
+                .collect()
+        })
+    }
+
+    /// Read the uncontended inventory without copying journals. The callback must
+    /// only project data, never re-enter this runtime or perform file I/O.
+    pub(crate) fn with_effective_sidebar<T>(
+        &self,
+        read: impl FnOnce(Cow<'_, MemoryProjectionStore>) -> T,
+    ) -> T {
         let (endpoint_id, pending_renames, pending_archive_ops, archived_records) = {
             let ui = self.ui.lock().expect("run ui lock");
             (
@@ -3324,7 +3379,19 @@ impl RunWorkbenchBinding {
                     .collect::<Vec<_>>(),
             )
         };
-        let mut store = (*self.runtime.snapshot()).clone();
+        if pending_renames.is_empty()
+            && pending_archive_ops.is_empty()
+            && archived_records.is_empty()
+        {
+            return self.runtime.inspect(|store| {
+                let mut inventory = Cow::Borrowed(store);
+                if store.endpoint_id.is_empty() {
+                    inventory.to_mut().endpoint_id = endpoint_id;
+                }
+                read(inventory)
+            });
+        }
+        let mut store = self.runtime.inspect(Clone::clone);
         if store.endpoint_id.is_empty() {
             store.endpoint_id = endpoint_id;
         }
@@ -3364,15 +3431,16 @@ impl RunWorkbenchBinding {
             }
         }
         let connection_epoch = store.connection_epoch;
-        for (id, projection) in &mut store.sessions {
+        for (id, pending) in &pending_renames {
+            let Some(projection) = store.sessions.get_mut(id) else {
+                continue;
+            };
             let auth_title = authoritative_title_info(projection);
-            if let Some(pending) = pending_renames.get(id)
-                && !pending_rename_is_retired_fields(
-                    pending,
-                    connection_epoch,
-                    auth_title.as_ref().map(|(t, s)| (t.as_str(), *s)),
-                )
-                && let Some(summary) = &mut projection.summary
+            if !pending_rename_is_retired_fields(
+                pending,
+                connection_epoch,
+                auth_title.as_ref().map(|(t, s)| (t.as_str(), *s)),
+            ) && let Some(summary) = &mut projection.summary
             {
                 summary["title"] = Value::String(pending.title.clone());
                 if let Some(values) = summary
@@ -3419,7 +3487,7 @@ impl RunWorkbenchBinding {
                 }
             }
         }
-        store
+        read(Cow::Owned(store))
     }
 
     pub fn local_pins(&self) -> BTreeSet<String> {
@@ -3515,7 +3583,11 @@ impl RunWorkbenchBinding {
                     .map_or_else(
                         || {
                             auth_title
-                                .map(|(title, _)| title)
+                                .map(|(title, _)| {
+                                    tekes_agent_presentation::session_display_title(
+                                        projection, title,
+                                    )
+                                })
                                 .unwrap_or_else(|| "New conversation".to_owned())
                         },
                         |pending| pending.title.clone(),
@@ -3596,8 +3668,9 @@ impl RunWorkbenchBinding {
         if let Some(facts) = &snapshot.summary {
             return Some(facts.clone());
         }
-        let store = self.runtime.snapshot();
-        SummaryFacts::read_with_store(&scope, &store, &snapshot.transcript).ok()
+        self.runtime.inspect(|store| {
+            SummaryFacts::read_with_store(&scope, store, &snapshot.transcript).ok()
+        })
     }
 
     pub fn transcript_sections_text<'a>(

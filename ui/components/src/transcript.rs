@@ -6,9 +6,10 @@
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{
-    CONVERSATION_COLUMN_MAX_WIDTH, CenteredColumn, UserBubble, card_panel, icon_button, label_text,
+    CONVERSATION_GUTTER, CenteredColumn, UserBubble, card_panel, icon_button, label_text,
     secondary_icon_row, secondary_text,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use tekes_agent_presentation::{
     ActionablePrompt, ConnectionPhase, RunScope, RunSnapshot, TranscriptDocument,
@@ -52,6 +53,7 @@ pub enum TranscriptIntent {
         turn_key: String,
     },
     Reconnect,
+    OpenSettings,
     CopyLatest,
     FeedbackLatest {
         positive: bool,
@@ -282,18 +284,6 @@ struct TurnToolModel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct TurnSignature {
-    dest_key: String,
-    user_text: String,
-    reasoning_parts: Vec<String>,
-    tools: Vec<TurnToolModel>,
-    assistant_markdown: String,
-    error_text: Option<String>,
-    is_latest_settled: bool,
-    expanded: bool,
-}
-
-#[derive(Clone, Debug)]
 struct TurnRenderModel {
     turn_key: String,
     user_text: String,
@@ -305,19 +295,6 @@ struct TurnRenderModel {
 }
 
 impl TurnRenderModel {
-    fn signature(&self, dest_key: &str, expanded: bool) -> TurnSignature {
-        TurnSignature {
-            dest_key: dest_key.to_owned(),
-            user_text: self.user_text.clone(),
-            reasoning_parts: self.reasoning_parts.clone(),
-            tools: self.tools.clone(),
-            assistant_markdown: self.assistant_markdown.clone(),
-            error_text: self.error_text.clone(),
-            is_latest_settled: self.is_latest_settled,
-            expanded,
-        }
-    }
-
     fn activity_title(&self) -> String {
         let has_reason = !self.reasoning_parts.is_empty();
         let tool_count = self.tools.len();
@@ -348,6 +325,7 @@ impl TurnRenderModel {
 
 #[derive(Debug)]
 pub struct TranscriptSurface {
+    locale: crate::AgentLocale,
     selected_key: String,
     last_dest_key: String,
     next_turn_slot: u64,
@@ -356,7 +334,7 @@ pub struct TranscriptSurface {
     doc_revisions: BTreeMap<String, u64>,
     seen_doc_keys: BTreeSet<String>,
     doc_version: Option<ReadingDocumentVersion>,
-    mounted_turn_sigs: BTreeMap<String, TurnSignature>,
+    mounted_turn_sigs: BTreeMap<String, (TurnRenderModel, bool)>,
     mounted_turn_order: Vec<String>,
     turn_toggle_ids: BTreeMap<String, ComponentId>,
     turn_rich_ids: BTreeMap<String, ComponentId>,
@@ -366,6 +344,7 @@ pub struct TranscriptSurface {
     turn_tool_action_ids: BTreeMap<String, Vec<ComponentId>>,
     expanded_activity_turns: BTreeSet<String>,
     default_expand_thinking: bool,
+    show_reasoning: bool,
     search_query: String,
     search_open: bool,
     rich_doc_revision: u64,
@@ -376,9 +355,10 @@ pub struct TranscriptSurface {
     navigation_notice: Option<String>,
     history_cached: bool,
     can_reconnect: bool,
+    show_setup: bool,
     last_revealed_turn_key: Option<String>,
     choice_bindings: BTreeMap<ComponentId, ActionableChoiceBinding>,
-    rendered_actionables_sig: String,
+    rendered_actionables: Vec<ActionablePrompt>,
 }
 
 impl Default for TranscriptSurface {
@@ -389,7 +369,12 @@ impl Default for TranscriptSurface {
 
 impl TranscriptSurface {
     pub fn new() -> Self {
+        Self::localized(crate::AgentLocale::default())
+    }
+
+    pub fn localized(locale: crate::AgentLocale) -> Self {
         Self {
+            locale,
             selected_key: String::new(),
             last_dest_key: String::new(),
             next_turn_slot: 0,
@@ -408,6 +393,7 @@ impl TranscriptSurface {
             turn_tool_action_ids: BTreeMap::new(),
             expanded_activity_turns: BTreeSet::new(),
             default_expand_thinking: false,
+            show_reasoning: true,
             search_query: String::new(),
             search_open: false,
             rich_doc_revision: 1,
@@ -418,9 +404,10 @@ impl TranscriptSurface {
             navigation_notice: None,
             history_cached: true,
             can_reconnect: true,
+            show_setup: false,
             last_revealed_turn_key: None,
             choice_bindings: BTreeMap::new(),
-            rendered_actionables_sig: String::new(),
+            rendered_actionables: Vec::new(),
         }
     }
 
@@ -436,8 +423,16 @@ impl TranscriptSurface {
         self.history_cached = cached;
     }
 
+    pub fn set_show_setup(&mut self, show: bool) {
+        self.show_setup = show;
+    }
+
     pub fn set_can_reconnect(&mut self, can: bool) {
         self.can_reconnect = can;
+    }
+
+    pub fn set_show_reasoning(&mut self, show: bool) {
+        self.show_reasoning = show;
     }
 
     pub fn set_default_expand_thinking(&mut self, expanded: bool) {
@@ -481,23 +476,23 @@ impl TranscriptSurface {
             StackContent::vertical(18.0, vec![header, turns_stack, actionables_stack]),
         );
 
-        let centered_column = CenteredColumn::content(
-            TRANSCRIPT_SCROLL_COLUMN_ID,
-            CONVERSATION_COLUMN_MAX_WIDTH,
-            0.0,
-            scroll_inner,
-        );
+        let centered_column = CenteredColumn::content(TRANSCRIPT_SCROLL_COLUMN_ID, scroll_inner);
 
         let scroll_content = Content::new(
             TRANSCRIPT_SCROLL_ID,
             ScrollContent::new(ScrollArea::default(), centered_column)
                 .scrollbar(true)
-                .content_insets(Insets::new(16.0, 20.0, 16.0, 20.0)),
+                .content_insets(Insets::new(
+                    16.0,
+                    CONVERSATION_GUTTER,
+                    16.0,
+                    CONVERSATION_GUTTER,
+                )),
         );
 
-        let latest_slot = Content::new(
+        let latest_slot = StackContent::horizontal(0.0, Vec::new()).into_content_with_padding(
             TRANSCRIPT_LATEST_SLOT_ID,
-            StackContent::horizontal(0.0, Vec::new()),
+            Insets::new(0.0, CONVERSATION_GUTTER, 0.0, CONVERSATION_GUTTER),
         );
 
         Content::new(
@@ -514,8 +509,15 @@ impl TranscriptSurface {
         self.search_open = open;
         let mounted = host.get(TRANSCRIPT_SEARCH_ID).is_some();
         if open && !mounted {
-            let mut search = SearchFieldContent::new("Search messages", &self.search_query);
-            search.set_placeholder(Some("Find in conversation…".to_owned()));
+            let mut search = SearchFieldContent::new(
+                self.locale.text("Search messages", "搜索消息"),
+                &self.search_query,
+            );
+            search.set_placeholder(Some(
+                self.locale
+                    .text("Find in conversation…", "在对话中查找…")
+                    .to_owned(),
+            ));
             if let Some(row) = host
                 .get_mut(TRANSCRIPT_SEARCH_ROW_ID)
                 .and_then(|c| c.component_mut::<StackContent>())
@@ -716,7 +718,8 @@ impl TranscriptSurface {
                 self.rich_doc_revision,
                 doc,
             )
-            .expect("valid turn RichContent");
+            .expect("valid turn RichContent")
+            .with_markdown_preferences();
             self.turn_rich_ids.insert(turn.turn_key.clone(), rich_id);
             children.push(Content::new(rich_id, rich));
         }
@@ -757,38 +760,80 @@ impl TranscriptSurface {
             snapshot.selection.as_ref().map(|s| &s.destination),
             Some(tekes_agent_presentation::ComposerDestination::Run { .. })
         );
-        let notice_text: Option<String> = match snapshot.connection.phase {
-            ConnectionPhase::Connected => None,
-            ConnectionPhase::Connecting => {
-                if has_run_selection && snapshot.connection.history_is_stale {
-                    Some(
-                        if self.history_cached {
-                            "Connecting to endpoint… Viewing cached history (read-only)."
-                        } else {
-                            "Connecting to endpoint…"
-                        }
-                        .to_owned(),
+        let notice_text: Option<String> = if self.show_setup {
+            Some(
+                self.locale
+                    .text(
+                        "Set up an agent in Settings to start a conversation.",
+                        "请先在设置中配置智能体，再开始对话。",
                     )
-                } else {
-                    None
+                    .to_owned(),
+            )
+        } else {
+            match snapshot.connection.phase {
+                ConnectionPhase::Connected => None,
+                ConnectionPhase::Connecting => {
+                    if has_run_selection && snapshot.connection.history_is_stale {
+                        Some(
+                            if self.history_cached {
+                                self.locale.text(
+                                    "Connecting to endpoint… Viewing cached history (read-only).",
+                                    "正在连接，当前只读显示缓存记录。",
+                                )
+                            } else {
+                                self.locale.text("Connecting to endpoint…", "正在连接…")
+                            }
+                            .to_owned(),
+                        )
+                    } else {
+                        None
+                    }
                 }
-            }
-            ConnectionPhase::Reconnecting => {
-                Some("Reconnecting to runtime… Viewing cached history (read-only).".to_owned())
-            }
-            ConnectionPhase::Failed => {
-                if !self.can_reconnect && !has_run_selection {
-                    snapshot.connection.message.clone()
-                } else if self.history_cached && has_run_selection {
-                    Some("Endpoint offline (read-only) — viewing cached history.".to_owned())
-                } else {
-                    Some("Endpoint offline (read-only).".to_owned())
+                ConnectionPhase::Reconnecting => Some(
+                    self.locale
+                        .text(
+                            "Reconnecting to runtime… Viewing cached history (read-only).",
+                            "正在重新连接，当前只读显示缓存记录。",
+                        )
+                        .to_owned(),
+                ),
+                ConnectionPhase::Failed => {
+                    if !self.can_reconnect && !has_run_selection {
+                        snapshot.connection.message.clone()
+                    } else if self.history_cached && has_run_selection {
+                        Some(
+                            self.locale
+                                .text(
+                                    "Endpoint offline (read-only) — viewing cached history.",
+                                    "端点已离线，当前只读显示缓存记录。",
+                                )
+                                .to_owned(),
+                        )
+                    } else {
+                        Some(
+                            self.locale
+                                .text("Endpoint offline (read-only).", "端点已离线（只读）。")
+                                .to_owned(),
+                        )
+                    }
                 }
+                ConnectionPhase::Degraded => Some(
+                    self.locale
+                        .text("Connection degraded (read-only).", "连接不稳定（只读）。")
+                        .to_owned(),
+                ),
+                ConnectionPhase::Stopped => Some(
+                    self.locale
+                        .text(
+                            "Session connection stopped (read-only).",
+                            "对话连接已停止（只读）。",
+                        )
+                        .to_owned(),
+                ),
             }
-            ConnectionPhase::Degraded => Some("Connection degraded (read-only).".to_owned()),
-            ConnectionPhase::Stopped => Some("Session connection stopped (read-only).".to_owned()),
         };
-        let is_uncached_offline = has_run_selection
+        let is_uncached_offline = !self.show_setup
+            && has_run_selection
             && !self.history_cached
             && snapshot.connection.phase != ConnectionPhase::Connected;
         let has_earlier = snapshot.transcript.has_more_before;
@@ -818,8 +863,12 @@ impl TranscriptSurface {
         if let Some(msg) = notice_text {
             let mut row_children =
                 vec![Content::new(TRANSCRIPT_NOTICE_TEXT_ID, secondary_text(msg))];
-            if self.can_reconnect {
-                let mut reconnect_btn = Button::new("Reconnect");
+            if self.show_setup {
+                let mut button = Button::new(self.locale.text("Open Settings", "打开设置"));
+                button.set_variant(ButtonVariant::Panel);
+                row_children.push(Content::new(TRANSCRIPT_SETTINGS_BTN_ID, button));
+            } else if self.can_reconnect {
+                let mut reconnect_btn = Button::new(self.locale.text("Reconnect", "重新连接"));
                 reconnect_btn.set_variant(ButtonVariant::Panel);
                 row_children.push(Content::new(TRANSCRIPT_RECONNECT_BTN_ID, reconnect_btn));
             }
@@ -842,7 +891,7 @@ impl TranscriptSurface {
                 Content::new(
                     TRANSCRIPT_UNCACHED_TEXT_ID,
                     secondary_text(
-                        "Messages for this session are not cached locally. Reconnect to load history.",
+                        self.locale.text("Messages for this session are not cached locally. Reconnect to load history.", "本地没有缓存此对话的消息，重新连接后可加载历史记录。"),
                     ),
                 ),
                 Insets::new(8.0, 12.0, 8.0, 12.0),
@@ -859,16 +908,20 @@ impl TranscriptSurface {
 
         if has_earlier {
             let row_child = if connected {
-                let mut earlier_btn = Button::new("↑ Load earlier messages");
+                let mut earlier_btn = Button::new(
+                    self.locale
+                        .text("↑ Load earlier messages", "↑ 加载更早的消息"),
+                );
                 earlier_btn.set_variant(ButtonVariant::Quiet);
                 earlier_btn.set_transparent_chrome(true);
                 Content::new(TRANSCRIPT_EARLIER_BTN_ID, earlier_btn)
             } else {
                 Content::new(
                     TRANSCRIPT_OFFLINE_EARLIER_ID,
-                    secondary_text(
+                    secondary_text(self.locale.text(
                         "Earlier messages are not cached locally — reconnect to load more.",
-                    ),
+                        "本地没有缓存更早的消息，重新连接后可加载。",
+                    )),
                 )
             };
             let row = StackContent::horizontal(0.0, vec![row_child])
@@ -894,35 +947,36 @@ impl TranscriptSurface {
             let btn = icon_button(
                 TRANSCRIPT_LATEST_ICON_ID,
                 "tekes-jump-bottom",
-                "Jump to latest",
+                self.locale.text("Jump to latest", "跳至最新消息"),
             );
             let row =
                 StackContent::horizontal(0.0, vec![Content::new(TRANSCRIPT_LATEST_BTN_ID, btn)])
                     .into_content_with_distribution(ComponentId(139), MainAxisDistribution::End);
-            let aligned =
-                CenteredColumn::content(ComponentId(148), CONVERSATION_COLUMN_MAX_WIDTH, 20.0, row);
+            let aligned = CenteredColumn::content(TRANSCRIPT_LATEST_COLUMN_ID, row);
             replace_stack_children(host, TRANSCRIPT_LATEST_SLOT_ID, vec![aligned]);
         }
     }
 
     fn sync_turns(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot, dest_key: &str) {
-        let turns = collect_turn_models(snapshot, &self.search_query);
+        let turns = collect_turn_models(
+            snapshot,
+            &self.search_query,
+            self.show_reasoning,
+            self.locale,
+        );
         let reading_key = format!("transcript:{dest_key}:q:{}", self.search_query);
 
         let mut desired_keys = Vec::with_capacity(turns.len());
         let mut desired_sigs = BTreeMap::new();
         let mut turn_ids = Vec::with_capacity(turns.len());
-        let mut expanded_flags = Vec::with_capacity(turns.len());
 
-        for turn in &turns {
+        for turn in turns {
             let slot = self.slot_for_turn(&turn.turn_key);
             let expanded = self.default_expand_thinking
                 ^ self.expanded_activity_turns.contains(&turn.turn_key);
-            let sig = turn.signature(dest_key, expanded);
             desired_keys.push(turn.turn_key.clone());
-            desired_sigs.insert(turn.turn_key.clone(), sig);
+            desired_sigs.insert(turn.turn_key.clone(), (turn, expanded));
             turn_ids.push(ComponentId(TRANSCRIPT_TURN_BASE + slot * 32));
-            expanded_flags.push(expanded);
         }
 
         let switched_doc = self.selected_key != reading_key || self.doc_version.is_none();
@@ -934,9 +988,10 @@ impl TranscriptSurface {
             self.mounted_turn_sigs.clear();
             self.mounted_turn_order.clear();
 
-            let mut built_turns = Vec::with_capacity(turns.len());
-            for (turn, &expanded) in turns.iter().zip(&expanded_flags) {
-                built_turns.push(self.build_turn_content(dest_key, turn, expanded));
+            let mut built_turns = Vec::with_capacity(desired_keys.len());
+            for key in &desired_keys {
+                let (turn, expanded) = &desired_sigs[key];
+                built_turns.push(self.build_turn_content(dest_key, turn, *expanded));
             }
             let rev = self.next_doc_revision(&reading_key);
             if let Ok((ver, ())) = host.set_scroll_reading_document(
@@ -965,11 +1020,10 @@ impl TranscriptSurface {
             return;
         }
 
-        let desired_set: BTreeSet<&str> = desired_keys.iter().map(String::as_str).collect();
         let removed_keys: Vec<String> = self
             .mounted_turn_order
             .iter()
-            .filter(|k| !desired_set.contains(k.as_str()))
+            .filter(|k| !desired_sigs.contains_key(k.as_str()))
             .cloned()
             .collect();
 
@@ -998,13 +1052,13 @@ impl TranscriptSurface {
         }
         let mut insert_contents = Vec::with_capacity(changed_indices.len());
         for &idx in &changed_indices {
-            let turn = &turns[idx];
+            let (turn, expanded) = &desired_sigs[&desired_keys[idx]];
             if self.mounted_turn_sigs.contains_key(&turn.turn_key) {
                 self.release_turn_metadata(&turn.turn_key);
                 let slot = self.slot_for_turn(&turn.turn_key);
                 remove_ids.push(ComponentId(TRANSCRIPT_TURN_BASE + slot * 32));
             }
-            insert_contents.push(self.build_turn_content(dest_key, turn, expanded_flags[idx]));
+            insert_contents.push(self.build_turn_content(dest_key, turn, *expanded));
         }
 
         let Some(expected) = self.doc_version.clone() else {
@@ -1065,17 +1119,10 @@ impl TranscriptSurface {
     }
 
     fn sync_actionables(&mut self, host: &mut ContentHost, actionables: &[ActionablePrompt]) {
-        let mut sig = String::new();
-        for a in actionables {
-            sig.push_str(a.id());
-            sig.push(':');
-            sig.push_str(&a.revision().to_string());
-            sig.push(';');
-        }
-        if sig == self.rendered_actionables_sig {
+        if self.rendered_actionables == actionables {
             return;
         }
-        self.rendered_actionables_sig = sig;
+        actionables.clone_into(&mut self.rendered_actionables);
         self.choice_bindings.clear();
 
         let mut next_id = TRANSCRIPT_ACTIONABLE_BASE;
@@ -1148,6 +1195,9 @@ impl TranscriptSurface {
 
         for record in records {
             if let Some(binding) = self.choice_bindings.get(&record.action.target)
+                && host
+                    .get(record.action.target)
+                    .is_some_and(|node| node.mount_identity() == record.mount)
                 && matches!(record.action.kind, ContentActionKind::Activate)
             {
                 out.push(TranscriptIntent::RespondActionable {
@@ -1204,6 +1254,9 @@ impl TranscriptSurface {
                     id if id == TRANSCRIPT_LATEST_BTN_ID => {
                         Self::follow_latest(host);
                         self.sync_jump_pill(host);
+                    }
+                    id if id == TRANSCRIPT_SETTINGS_BTN_ID && self.show_setup => {
+                        out.push(TranscriptIntent::OpenSettings)
                     }
                     id if id == TRANSCRIPT_RECONNECT_BTN_ID => {
                         out.push(TranscriptIntent::Reconnect)
@@ -1427,7 +1480,38 @@ fn truncate_tool_detail(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn collect_turn_models(snapshot: &RunSnapshot, search_query: &str) -> Vec<TurnRenderModel> {
+fn user_message_text(raw: &str, locale: crate::AgentLocale) -> Cow<'_, str> {
+    let Some(input) = tekes_agent_presentation::presented_user_input(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut parts = Vec::new();
+    if !input.text.trim().is_empty() {
+        parts.push(input.text);
+    }
+    for path in input.files {
+        parts.push(format!("{} · {path}", locale.text("File", "文件")));
+    }
+    for annotation in input.annotations {
+        let mut quote = format!("{} · {}", locale.text("Quote", "引用"), annotation.source);
+        for line in annotation.excerpt.lines() {
+            quote.push_str("\n│ ");
+            quote.push_str(line);
+        }
+        if !annotation.comment.trim().is_empty() {
+            quote.push_str(locale.text("\nComment · ", "\n批注 · "));
+            quote.push_str(&annotation.comment);
+        }
+        parts.push(quote);
+    }
+    Cow::Owned(parts.join("\n\n"))
+}
+
+fn collect_turn_models(
+    snapshot: &RunSnapshot,
+    search_query: &str,
+    show_reasoning: bool,
+    locale: crate::AgentLocale,
+) -> Vec<TurnRenderModel> {
     let query = search_query.trim().to_lowercase();
     let matches_query = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
 
@@ -1439,7 +1523,12 @@ fn collect_turn_models(snapshot: &RunSnapshot, search_query: &str) -> Vec<TurnRe
             if !item.is_visible {
                 continue;
             }
-            if !matches_query(&item.text) {
+            let text = if item.kind == TranscriptItemKind::User {
+                user_message_text(&item.text, locale)
+            } else {
+                Cow::Borrowed(item.text.as_str())
+            };
+            if !matches_query(&text) {
                 continue;
             }
             match item.kind {
@@ -1455,7 +1544,7 @@ fn collect_turn_models(snapshot: &RunSnapshot, search_query: &str) -> Vec<TurnRe
                     idx += 1;
                     current = Some(TurnRenderModel {
                         turn_key: key,
-                        user_text: item.text.clone(),
+                        user_text: text.into_owned(),
                         reasoning_parts: Vec::new(),
                         tools: Vec::new(),
                         assistant_markdown: String::new(),
@@ -1491,8 +1580,11 @@ fn collect_turn_models(snapshot: &RunSnapshot, search_query: &str) -> Vec<TurnRe
                             is_latest_settled: false,
                         }
                     });
-                    if !item.reasoning.trim().is_empty() {
-                        entry.reasoning_parts.push(item.reasoning.trim().to_owned());
+                    if show_reasoning {
+                        let reasoning = item.display_reasoning();
+                        if !reasoning.trim().is_empty() {
+                            entry.reasoning_parts.push(reasoning.trim().to_owned());
+                        }
                     }
                     if !item.text.trim().is_empty() {
                         if !entry.assistant_markdown.is_empty() {
@@ -1547,7 +1639,7 @@ fn collect_turn_models(snapshot: &RunSnapshot, search_query: &str) -> Vec<TurnRe
         let user_text = section
             .inputs
             .iter()
-            .map(|i| i.item.text.trim())
+            .map(|i| user_message_text(i.item.text.trim(), locale))
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
@@ -1601,8 +1693,11 @@ fn collect_turn_models(snapshot: &RunSnapshot, search_query: &str) -> Vec<TurnRe
                 }
                 continue;
             }
-            if !output.item.reasoning.trim().is_empty() {
-                reasoning_parts.push(output.item.reasoning.trim().to_owned());
+            if show_reasoning {
+                let reasoning = output.item.display_reasoning();
+                if !reasoning.trim().is_empty() {
+                    reasoning_parts.push(reasoning.trim().to_owned());
+                }
             }
             if !output.item.text.trim().is_empty() {
                 assistant_chunks.push(output.item.text.clone());
@@ -1676,7 +1771,7 @@ fn collect_turn_models(snapshot: &RunSnapshot, search_query: &str) -> Vec<TurnRe
 }
 
 pub(crate) fn format_transcript_body(snapshot: &RunSnapshot) -> String {
-    let models = collect_turn_models(snapshot, "");
+    let models = collect_turn_models(snapshot, "", true, crate::AgentLocale::default());
     let mut chunks = Vec::new();
     for m in models {
         if !m.user_text.is_empty() {

@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tekes_agent_apphost::{
-    AgentRunContainer, RUN_TOOLBAR_SESSION_PRESET_CMD, RUN_TOOLBAR_SETUP_GROUP_ID,
-    SharedAgentWorkbench,
+    AgentRunContainer, RUN_TOOLBAR_EFFORT_CMD, RUN_TOOLBAR_SESSION_PRESET_CMD,
+    RUN_TOOLBAR_SETUP_GROUP_ID, SharedAgentWorkbench,
 };
 use tekes_agent_contract::{
     EndpointCapabilities, EndpointConnector, Error as AgentError, FrameStream, HistoryPage,
@@ -391,7 +391,8 @@ impl SessionEndpoint for PresetMockEndpoint {
                                     "efforts": [{ "id": "low" }, { "id": "high" }],
                                     "defaultEffort": "low"
                                 }
-                            }
+                            },
+                            {"id":"plain", "name":"plain", "enabled":true}
                         ]
                     }]
                 }))
@@ -939,6 +940,43 @@ fn select_model_reconciles_success_rolls_back_rejection_and_isolates_sessions() 
 }
 
 #[test]
+fn switching_to_a_model_without_reasoning_removes_effort_but_keeps_the_preset_menu() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&["models.list", "session.presets.describe"]),
+        Arc::new(Mutex::new(MockState::default())),
+    );
+    wb.set_shows_session_preset_control(true);
+    run.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: "kernel-local".into(),
+        workspace_id: "ws-1".into(),
+        cwd: "/tmp/proj-26".into(),
+        label: "proj-26".into(),
+        is_remote: false,
+    });
+    run.refresh_controls_blocking();
+    for (model, supports_effort) in [("gpt-5", true), ("plain", false), ("gpt-5-mini", true)] {
+        assert!(run.select_provider_and_model(Some("p1"), model));
+        let items = AgentRunContainer::build_toolbar_items(&wb);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            panic!("expected setup group")
+        };
+        assert_eq!(
+            group
+                .items
+                .iter()
+                .any(|item| item.id() == RUN_TOOLBAR_EFFORT_CMD),
+            supports_effort
+        );
+        assert_eq!(
+            group.items.last().unwrap().id(),
+            RUN_TOOLBAR_SESSION_PRESET_CMD
+        );
+    }
+}
+
+#[test]
 fn disabled_session_preset_control_keeps_legacy_four_item_toolbar() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let state = Arc::new(Mutex::new(MockState::default()));
@@ -952,6 +990,15 @@ fn disabled_session_preset_control_keeps_legacy_four_item_toolbar() {
     match &items[0] {
         LocalToolbarItem::Group(group) => {
             assert_eq!(group.items.len(), 4);
+            // This endpoint supplies neither models nor an effort catalog.
+            for item in &group.items[2..] {
+                let LocalToolbarItem::Menu(menu) = item else {
+                    panic!("expected setup menu")
+                };
+                assert!(!menu.enabled);
+                assert!(menu.entries.is_empty());
+                assert!(matches!(menu.title.as_str(), "Model" | "Effort"));
+            }
         }
         other => panic!("expected group, got {other:?}"),
     }

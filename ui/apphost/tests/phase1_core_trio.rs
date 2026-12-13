@@ -47,11 +47,11 @@ use tekes_ui_text::{
 };
 use tekes_ui_tokens::{Palette, Theme, proposal};
 
-struct TestTextBackend(CoreTextShaper);
+struct TestTextBackend(CoreTextShaper, Option<BTreeSet<String>>);
 
 impl TestTextBackend {
     fn new() -> Self {
-        Self(CoreTextShaper::new(CoreTextFonts::new()))
+        Self(CoreTextShaper::new(CoreTextFonts::new()), None)
     }
 }
 
@@ -74,6 +74,9 @@ impl tekes_ui_controls::TextSurfaceHost for TestTextBackend {
         role: proposal::TextRole,
         width: Option<f32>,
     ) -> std::rc::Rc<tekes_ui_text::Paragraph> {
+        if let Some(labels) = &mut self.1 {
+            labels.insert(text.to_owned());
+        }
         std::rc::Rc::new(self.0.shape(
             text,
             &tekes_ui_text::TextStyle::system(role.style().size),
@@ -736,6 +739,13 @@ fn navbar_repeated_session_switches_emit_strictly_unique_navigation_ids() {
         emitted_ids.push(entry.id);
     }
     assert_eq!(emitted_ids.len(), sequence.len() + 1);
+    // A fresh window reopens persisted history whose earlier visits it has not observed.
+    let reopened = SharedAgentWorkbench::new();
+    reopened.set_active_session(SessionAddress {
+        endpoint_id: "fixture".into(),
+        session_id: SECONDARY_SESSION_ID.into(),
+    });
+    emitted_ids.push(reopened.pop_navigation().unwrap().id);
     let unique: BTreeSet<&str> = emitted_ids.iter().map(String::as_str).collect();
     assert_eq!(
         unique.len(),
@@ -859,6 +869,20 @@ fn transcript_structural_reading_anchor_and_activity_toggle_work() {
         expanded_has_tool_details,
         "expanded activity disclosure must mount tool/reasoning detail stack"
     );
+
+    let has_reasoning = |host: &ContentHost| {
+        host.semantics()
+            .iter()
+            .any(|node| node.semantics.name.contains("正在核对 WindowWake"))
+    };
+    assert!(has_reasoning(&host));
+    surface.set_show_reasoning(false);
+    surface.sync(&mut host, &snap_after, &[], ResponsiveWidthMode::Expanded);
+    host.render(&mut scene, &mut text, area, area, palette)
+        .unwrap();
+    assert!(!has_reasoning(&host));
+    assert!(surface.is_turn_activity_expanded(&latest_key));
+    assert!(!surface.tool_action_ids_for_turn_key(&latest_key).is_empty());
 
     let collapse_record = ContentActionRecord {
         action: ContentAction {
@@ -1186,5 +1210,382 @@ fn phase1_grouped_sidebar_switches_modes_collapses_and_selects_across_endpoints(
     sync_and_render(&mut surface, &mut host, &mut scene, &mut text);
 
     let _ = host.accessibility_action(first_trigger, None, AccessibilityAction::Press);
+    // Registering a new-thread policy must not disturb the currently selected
+    // endpoint, and routing a new thread must not evict its pending draft.
+    let dest = pi_binding.current_destination().unwrap();
+    pi_binding.set_draft_text(&dest, "Unsent Pi draft".to_owned());
+    workbench.register_open_project("pi-local", "/remote/project", true);
+    workbench.set_new_thread_hook(|wb, endpoint, cwd, remote| {
+        if remote {
+            assert_eq!(cwd, "/remote/project");
+            return;
+        }
+        assert_eq!(endpoint, "pi-local");
+        wb.begin_new_thread_in_project("fixture", cwd, remote);
+    });
+    assert_eq!(workbench.run_binding().unwrap().endpoint_id(), "pi-local");
+    workbench.request_new_thread_in_project("pi-local", "/remote/project", false);
+    assert_eq!(workbench.run_binding().unwrap().endpoint_id(), "pi-local");
+    workbench.begin_new_thread_for_active_project();
+    assert!(binding.is_new_thread_draft());
+    assert_eq!(workbench.run_binding().unwrap().endpoint_id(), "fixture");
+    assert_eq!(pi_binding.current_destination(), Some(dest));
+    assert_eq!(pi_binding.run_snapshot().draft.text, "Unsent Pi draft");
     rt.block_on(pi_runtime.stop()).unwrap();
+}
+
+#[test]
+fn switching_endpoints_rebinds_same_id_prompt_and_rejects_previous_click() {
+    use tekes_agent_components_ui::TranscriptIntent;
+    use tekes_agent_presentation::ActionablePrompt;
+
+    let (_rt, _endpoint, binding, _workbench) = setup_workbench();
+    let snap = binding.run_snapshot();
+    let mut surface = TranscriptSurface::new();
+    let mut host = ContentHost::new(TranscriptSurface::build_content()).unwrap();
+    let mut text = TestTextBackend::new();
+    let area = Rect::new(0.0, 0.0, 960.0, 620.0);
+    let mut mount =
+        |ep: &str| {
+            let prompt = ActionablePrompt::read(RunScope::main(ep, "s"), serde_json::json!({
+            "id":"q", "sessionId":"s", "revision":1, "kind":"question",
+            "payload":{"questions":[{"id":"q","question":"Confirm?", "options":[{"label":ep}]}]}
+        })).unwrap();
+            surface.sync(&mut host, &snap, &[prompt], ResponsiveWidthMode::Expanded);
+            host.render(
+                &mut Scene::new(),
+                &mut text,
+                area,
+                area,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+            let target = host
+                .semantics()
+                .into_iter()
+                .find(|n| n.semantics.name == ep)
+                .expect("current endpoint choice")
+                .id;
+            ContentActionRecord {
+                action: ContentAction {
+                    target,
+                    kind: ContentActionKind::Activate,
+                    source: ContentActionSource::Pointer,
+                },
+                mount: host.get(target).unwrap().mount_identity(),
+                payload: None,
+            }
+        };
+    let old = mount("endpoint-a");
+    let current = mount("endpoint-b");
+    assert!(surface.handle_actions(&mut host, &snap, &[old]).is_empty());
+    let intents = surface.handle_actions(&mut host, &snap, &[current]);
+    assert!(
+        matches!(&intents[..], [TranscriptIntent::RespondActionable { scope, .. }] if scope.endpoint_id == "endpoint-b")
+    );
+}
+
+#[test]
+fn composer_uses_return_for_send_but_not_for_line_break_or_ime() {
+    use tekes_agent_components_ui::{ComposerIntent, ComposerSurface};
+    use tekes_ui_controls::{
+        ControlKey,
+        composition::{ContentKeyEvent, InputModifiers},
+    };
+    let (_rt, _endpoint, binding, _wb) = setup_workbench();
+    for formatted in [false, true] {
+        let mut surface = ComposerSurface::new();
+        surface.set_format_composer_text(formatted);
+        let mut host = ContentHost::with_actions(ComposerSurface::build_content()).unwrap();
+        let snap = binding.run_snapshot();
+        surface.sync(&mut host, &snap, ResponsiveWidthMode::Expanded);
+        let area = Rect::new(0.0, 0.0, 720.0, 200.0);
+        host.render(
+            &mut Scene::new(),
+            &mut TestTextBackend::new(),
+            area,
+            area,
+            Palette::from(Theme::LIGHT),
+        )
+        .unwrap();
+        assert!(
+            host.semantics()
+                .iter()
+                .any(|node| node.semantics.name == "Message input")
+        );
+        assert!(host.focus(Some(COMPOSER_EDITOR_ID), true));
+        let enter = |shift| {
+            ContentEvent::KeyInput(ContentKeyEvent {
+                key: Some(ControlKey::Enter),
+                down: true,
+                repeat: false,
+                modifiers: InputModifiers {
+                    shift,
+                    ..Default::default()
+                },
+                native_code: 36,
+                characters: "\r".into(),
+                characters_ignoring_modifiers: "\r".into(),
+            })
+        };
+        host.event(&ContentEvent::Commit {
+            text: "# hello".into(),
+            replacement: None,
+        });
+        host.event(&enter(true));
+        let records = host.drain_action_records();
+        let intents = surface.handle_actions(&host, &snap, &records);
+        assert!(
+            matches!(&intents[..], [ComposerIntent::EditText { text, .. }] if text == "# hello\n"),
+            "{intents:?}"
+        );
+        host.event(&ContentEvent::Preedit {
+            text: "ni".into(),
+            selection: 2..2,
+            clauses: std::iter::once(0..2).collect(),
+            replacement: None,
+        });
+        assert!(ComposerSurface::composing(&host));
+        assert_eq!(ComposerSurface::marked_range(&host).unwrap().len(), 2);
+        host.event(&enter(false));
+        let records = host.drain_action_records();
+        assert!(surface.handle_actions(&host, &snap, &records).is_empty());
+        host.event(&ContentEvent::Commit {
+            text: "你".into(),
+            replacement: None,
+        });
+        host.event(&enter(false));
+        let records = host.drain_action_records();
+        let intents = surface.handle_actions(&host, &snap, &records);
+        assert!(
+            matches!(&intents[..], [ComposerIntent::EditText {text, ..}, ComposerIntent::Send{..}] if text == "# hello\n你"),
+            "{intents:?}"
+        );
+        // A send can clear the draft in this same event batch, before the preceding
+        // edit has been reflected in a separate snapshot.
+        surface.sync(&mut host, &snap, ResponsiveWidthMode::Expanded);
+        assert_eq!(ComposerSurface::editor_source(&host), Some(""));
+    }
+}
+
+#[test]
+fn file_picker_cancel_keeps_draft_and_selection_sends_the_picked_path() {
+    let (_rt, _endpoint, binding, wb) = setup_workbench();
+    let dest = binding.current_destination().unwrap();
+    binding.set_draft_text(&dest, "Review".into());
+    wb.set_local_file_picker(|_| None);
+    wb.pick_file_reference(dest.clone());
+    assert!(binding.draft_snapshot().artifacts.is_empty());
+    assert_eq!(binding.draft_snapshot().text, "Review");
+    wb.set_local_file_picker(|_| Some("/project/实测 file.md".into()));
+    wb.pick_file_reference(dest.clone());
+    binding.submit_destination(&dest);
+    for _ in 0..100 {
+        if binding.runtime().inspect(|store| {
+            store.sessions[DEFAULT_MAIN_SESSION_ID]
+                .entries
+                .values()
+                .any(|e| {
+                    e.event.kind == "user/message"
+                        && e.event.data["content"][0]["text"]
+                            .as_str()
+                            .is_some_and(|s| {
+                                s.contains("/project/实测 file.md") && s.contains("Review")
+                            })
+                })
+        }) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("selected path missing from the fixture endpoint's user message");
+}
+
+#[test]
+fn conversation_and_composer_share_swift_widths_even_when_compact() {
+    use tekes_agent_components_ui::TRANSCRIPT_SCROLL_INNER_ID;
+    let (_rt, _endpoint, _binding, wb) = setup_workbench();
+    let mut run = AgentRunContainer::build("agent-run", wb).unwrap();
+    run.with_host(&mut |host| {
+        let mut text = TestTextBackend::new();
+        for (width, expected) in [
+            (300.0, 260.0),
+            (360.0, 320.0),
+            (420.0, 320.0),
+            (720.0, 620.0),
+            (870.0, 770.0),
+            (1100.0, 770.0),
+        ] {
+            let area = Rect::new(0.0, 0.0, width, 740.0);
+            host.render(
+                &mut Scene::new(),
+                &mut text,
+                area,
+                area,
+                Palette::from(Theme::LIGHT),
+            )
+            .unwrap();
+            let editor = host.get(COMPOSER_EDITOR_ID).unwrap().frame();
+            let send = host.get(COMPOSER_SEND_BTN_ID).unwrap().frame();
+            let add = host.get(COMPOSER_ATTACH_BTN_ID).unwrap().frame();
+            let card = host.get(COMPOSER_CARD_ID).unwrap().frame();
+            assert!(editor.size.width > 0.0 && editor.max_x() <= send.min_x());
+            assert!(send.max_x() <= add.min_x() && add.max_x() <= card.max_x());
+            for action in [send, add] {
+                assert!(
+                    action.size.width >= 28.0 && action.size.height >= 28.0,
+                    "{action:?}"
+                );
+                assert!(action.min_y() >= card.min_y() && action.max_y() <= card.max_y());
+            }
+            for id in [TRANSCRIPT_SCROLL_INNER_ID, COMPOSER_CARD_ID] {
+                let frame = host.get(id).unwrap().frame();
+                assert_eq!(frame.size.width, expected, "width={width} id={id:?}");
+                assert_eq!(
+                    frame.min_x(),
+                    (width - expected) / 2.0,
+                    "width={width} id={id:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn toggling_markdown_keeps_source_focus_and_destination() {
+    use tekes_agent_components_ui::ComposerSurface;
+    use tekes_ui_controls::composition::MarkdownEditorContent;
+    let (_rt, _endpoint, binding, _wb) = setup_workbench();
+    let mut surface = ComposerSurface::new();
+    let mut host = ContentHost::with_actions(ComposerSurface::build_content()).unwrap();
+    let dest = binding.current_destination().unwrap();
+    let source = "# Header\n\n**你好** and `inline`";
+    binding.set_draft_text(&dest, source.into());
+    let snap = binding.run_snapshot();
+    surface.sync(&mut host, &snap, ResponsiveWidthMode::Expanded);
+    let area = Rect::new(0.0, 0.0, 720.0, 240.0);
+    let mut text = TestTextBackend::new();
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        area,
+        area,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    assert!(host.focus(Some(COMPOSER_EDITOR_ID), true));
+    host.get_mut(COMPOSER_EDITOR_ID)
+        .unwrap()
+        .component_mut::<TextFieldContent>()
+        .unwrap()
+        .set_selection(2, 5);
+    surface.set_format_composer_text(true);
+    surface.sync(&mut host, &snap, ResponsiveWidthMode::Expanded);
+    let field = host
+        .get(COMPOSER_EDITOR_ID)
+        .unwrap()
+        .component::<MarkdownEditorContent>()
+        .unwrap();
+    assert_eq!(field.source(), source);
+    assert_eq!(field.source_selection(), (2, 5));
+    assert!(!field.display_text().contains("**你好**"));
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        area,
+        area,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    surface.restore_focus_after_layout(&mut host);
+    assert_eq!(host.focused(), Some(COMPOSER_EDITOR_ID));
+    assert!(surface.handle_actions(&host, &snap, &[]).is_empty());
+    surface.set_format_composer_text(false);
+    surface.sync(&mut host, &snap, ResponsiveWidthMode::Expanded);
+    let field = host
+        .get(COMPOSER_EDITOR_ID)
+        .unwrap()
+        .component::<TextFieldContent>()
+        .unwrap();
+    assert_eq!(field.text(), source);
+    assert_eq!(field.input().selection(), 2..5);
+    assert_eq!(binding.current_destination(), Some(dest));
+}
+
+#[tokio::test]
+async fn chinese_clean_start_localizes_mounted_actions_and_preserves_project_names() {
+    use tekes_agent_apphost::AgentLocale;
+    use tekes_agent_components_ui::{SIDEBAR_SETTINGS_BTN_ID, TRANSCRIPT_SETTINGS_BTN_ID};
+    let wb = SharedAgentWorkbench::new();
+    wb.set_locale(AgentLocale::ZhHans);
+    wb.set_open_settings_hook(|| {});
+    let runtime = Arc::new(SessionRuntime::spawn(
+        "unconfigured",
+        Arc::new(FixtureSessionEndpoint::with_timing(
+            Duration::ZERO,
+            Duration::ZERO,
+        )),
+    ));
+    let controller = Arc::new(RunController::new(runtime.clone()).unwrap());
+    wb.attach_run_binding(RunWorkbenchBinding::new(
+        "unconfigured",
+        runtime,
+        controller,
+        tokio::runtime::Handle::current(),
+        wb.wake_hub(),
+    ));
+    // A real folder named Today must never be translated as a time bucket.
+    wb.register_open_project("unconfigured", "/local/Today", false);
+    let mut sidebar = SessionSidebarContainer::build("sidebar", wb.clone()).unwrap();
+    let mut text = TestTextBackend::new();
+    let mut render = |host: &mut ContentHost, width: f32| {
+        let rect = Rect::new(0.0, 0.0, width, 680.0);
+        text.1 = Some(BTreeSet::new());
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            rect,
+            rect,
+            Palette::from(Theme::LIGHT),
+        )
+        .unwrap();
+        text.1.take().unwrap()
+    };
+    sidebar.with_host(&mut |host| {
+        let labels = render(host, 300.0);
+        assert!(labels.contains("在「Today」中新建对话"), "{labels:?}");
+        assert!(
+            host.semantics()
+                .iter()
+                .any(|row| row.semantics.name == "设置")
+        );
+        assert!(
+            host.accessibility_action(SIDEBAR_SETTINGS_BTN_ID, None, AccessibilityAction::Press)
+                .activated
+        );
+    });
+    for formatted in [false, true] {
+        wb.set_format_composer_text(formatted);
+        let mut run = AgentRunContainer::build("run", wb.clone()).unwrap();
+        run.with_host(&mut |host| {
+            let labels = render(host, 720.0);
+            assert!(labels.contains("告诉 Tekes 你想做什么…"), "{labels:?}");
+            for expected in ["输入消息", "打开设置", "发送"] {
+                assert!(
+                    host.semantics()
+                        .iter()
+                        .any(|row| row.semantics.name == expected),
+                    "{expected}"
+                );
+            }
+            assert!(
+                host.accessibility_action(
+                    TRANSCRIPT_SETTINGS_BTN_ID,
+                    None,
+                    AccessibilityAction::Press
+                )
+                .activated
+            );
+        });
+    }
 }

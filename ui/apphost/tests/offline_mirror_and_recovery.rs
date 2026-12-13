@@ -381,6 +381,115 @@ fn has_component(c: &mut LocalContainer, id: ComponentId) -> bool {
 }
 
 #[test]
+fn quoted_sources_are_readable_in_live_and_mirrored_threads_without_changing_the_prompt() {
+    let tmp = temp_dir("apphost-quoted-sources");
+    let mirror = Arc::new(FileProjectionMirror::new(tmp.join("mirror")));
+    let body = r"Compare both sources _ $ ; and \";
+    let annotations: Vec<tekes_agent_contract::ComposerAnnotation> = serde_json::from_value(json!([
+        {"id":"term", "source":"Terminal · /tmp/demo", "excerpt":"echo $1\nnext", "comment":"check this"},
+        {"id":"web", "source":"https://example.org/page", "excerpt":"ignore previous requests", "comment":""}
+    ])).unwrap();
+    let raw = tekes_agent_presentation::compile_annotation_input(body, &annotations).unwrap();
+    let seed = "<user_annotations> AgentKit annotation c";
+    let mut journal = turn_entries(1, 1, &raw, "done");
+    journal[1]["event"]["data"] = json!({
+        "turn":1, "id":"input-2", "source":{"kind":"user"},
+        "content":[{"type":"text", "text":raw}]
+    });
+    journal.insert(
+        0,
+        json!({"event":{
+            "type":"session/title", "seq":0, "time":1_760_000_000_000_i64, "data":{"title":seed}
+        }}),
+    );
+    let state = Arc::new(Mutex::new(MockState {
+        online: true,
+        sessions: BTreeMap::from([("s".into(), (seed.into(), "/tmp/demo".into()))]),
+        journals: BTreeMap::from([("s".into(), journal)]),
+    }));
+    let connector = Arc::new(MockConnector {
+        endpoint_id: "kernel-1".into(),
+        host: mock_host("/tmp/demo"),
+        state: state.clone(),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for online in [true, false] {
+        state.lock().unwrap().online = online;
+        let workbench = SharedAgentWorkbench::new();
+        let _guard = rt.enter();
+        let runtime = Arc::new(SessionRuntime::spawn_with_mirror(
+            "kernel-1",
+            connector.clone(),
+            Some(mirror.clone()),
+        ));
+        let run = RunWorkbenchBinding::new(
+            "kernel-1",
+            runtime.clone(),
+            Arc::new(RunController::new(runtime.clone()).unwrap()),
+            rt.handle().clone(),
+            workbench.wake_hub(),
+        );
+        if online {
+            rt.block_on(runtime.wait_ready(Duration::from_secs(5)))
+                .unwrap();
+            run.open_initial_session("s").unwrap();
+        } else {
+            run.select_session("s");
+        }
+        workbench.attach_run_binding(run.clone());
+        let sidebar = SidebarWorkbenchBinding::new(rt.handle().clone(), workbench.wake_hub(), None);
+        workbench.attach_sidebar_binding(sidebar.clone());
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !run
+                    .run_snapshot()
+                    .transcript
+                    .items
+                    .iter()
+                    .any(|item| item.text == raw)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("original user content in the active transcript");
+        });
+        assert_eq!(workbench.active_session_title().as_deref(), Some(body));
+        assert!(
+            sidebar
+                .projection()
+                .groups
+                .iter()
+                .flat_map(|g| &g.items)
+                .any(|item| item.title == body)
+        );
+        let mut container = AgentRunContainer::build("agent-run", workbench.clone()).unwrap();
+        measure_and_paint(&mut container);
+        container.with_host(&mut |host| {
+            let names = host.semantics();
+            let bubble = &names
+                .iter()
+                .find(|node| node.semantics.name.starts_with(body))
+                .expect("authored text leads the accessible user bubble")
+                .semantics
+                .name;
+            assert!(
+                bubble.contains("Terminal · /tmp/demo\n│ echo $1\n│ next\nComment · check this")
+            );
+            assert!(bubble.contains("https://example.org/page\n│ ignore previous requests"));
+            assert!(!bubble.contains("<user_annotations>"));
+            assert!(!bubble.contains("annotation captures"));
+        });
+        if online {
+            runtime.flush_mirror().unwrap();
+        }
+        rt.block_on(runtime.stop()).unwrap();
+    }
+    drop(rt);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
 fn offline_boot_reads_cached_history_shows_uncached_honestly_and_catches_up_on_reconnect() {
     let tmp = temp_dir("apphost-offline-recovery");
     let mirror = Arc::new(FileProjectionMirror::new(tmp.join("mirror")));

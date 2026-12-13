@@ -327,7 +327,8 @@ impl ArtifactViewerSurface {
                     ArtifactViewKind::Markdown(md) => {
                         let doc = RichDocument::from_markdown(md);
                         let rich = RichContent::new(format!("artifact-md-{}", model.path), 1, doc)
-                            .expect("valid artifact markdown RichContent");
+                            .expect("valid artifact markdown RichContent")
+                            .with_markdown_preferences();
                         vec![Content::new(
                             ARTIFACT_BODY_SCROLL_ID,
                             ScrollContent::new(

@@ -14,6 +14,28 @@ pub mod summary;
 pub mod tasks_queue;
 pub mod transcript;
 
+/// Display copy for the native workbench. The embedding app owns locale detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentLocale {
+    #[default]
+    En,
+    ZhHans,
+}
+
+impl AgentLocale {
+    /// Accessibility name shared by both composer editors and native host probes.
+    pub fn composer_label(self) -> &'static str {
+        self.text("Message input", "输入消息")
+    }
+
+    pub fn text<'a>(self, en: &'a str, zh: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::ZhHans => zh,
+        }
+    }
+}
+
 pub use artifact::{
     ArtifactIntent, ArtifactTransferStatus, ArtifactViewKind, ArtifactViewModel,
     ArtifactViewerSurface,
@@ -458,43 +480,35 @@ pub(crate) mod ui_helpers {
     use tekes_ui_scene::{Quad, Rect, Scene, Size};
     use tekes_ui_tokens::Spacing;
 
-    pub(crate) const CONVERSATION_COLUMN_MAX_WIDTH: f32 = 770.0;
+    const CONVERSATION_COLUMN_MAX_WIDTH: f32 = 770.0;
+    // Reserve a symmetric gutter for focus bleed and the vertical scrollbar.
+    pub(crate) const CONVERSATION_GUTTER: f32 = 20.0;
+    const CONVERSATION_INSET: f32 = 50.0;
 
     /// Centers a single child constrained to `max_width` inside the container with outer padding.
     #[derive(Debug)]
     pub(crate) struct CenteredColumn {
-        max_width: f32,
-        horizontal_padding: f32,
         children: Vec<Content>,
         arranged_child: Option<(ComponentId, u64)>,
     }
 
     impl CenteredColumn {
-        pub(crate) fn content(
-            id: ComponentId,
-            max_width: f32,
-            horizontal_padding: f32,
-            child: Content,
-        ) -> Content {
+        pub(crate) fn content(id: ComponentId, child: Content) -> Content {
             Content::new(
                 id,
                 Self {
-                    max_width,
-                    horizontal_padding,
                     children: vec![child],
                     arranged_child: None,
                 },
             )
         }
 
-        fn inner_width(&self, total_width: f32) -> f32 {
-            if total_width.is_finite() {
-                (total_width - self.horizontal_padding * 2.0)
-                    .max(1.0)
-                    .min(self.max_width)
-            } else {
-                self.max_width
-            }
+        fn inner_width(available: f32) -> f32 {
+            // Keep the conversation at least 320 pt wide where possible, giving
+            // the margins back to the content below a 420 pt viewport.
+            (available - (CONVERSATION_INSET - CONVERSATION_GUTTER) * 2.0)
+                .clamp(320.0, CONVERSATION_COLUMN_MAX_WIDTH)
+                .min(available.max(0.0))
         }
     }
 
@@ -555,18 +569,19 @@ pub(crate) mod ui_helpers {
 
         fn measure(&mut self, text: &mut dyn ButtonTextRenderer, available: Size) -> MeasuredChild {
             self.arranged_child = None;
-            let inner_w = self.inner_width(available.width);
+            let inner_w = Self::inner_width(available.width);
             let child = self.children[0].measure(text, Size::new(inner_w, available.height));
             let outer_w = if available.width.is_finite() {
                 available.width.max(0.0)
             } else {
-                child.size.width.min(self.max_width) + self.horizontal_padding * 2.0
+                child.size.width.min(CONVERSATION_COLUMN_MAX_WIDTH)
+                    + (CONVERSATION_INSET - CONVERSATION_GUTTER) * 2.0
             };
             MeasuredChild::new(Size::new(outer_w, child.size.height))
         }
 
         fn arrange(&mut self, text: &mut dyn ButtonTextRenderer, frame: Rect, clip: Rect) {
-            let inner_w = self.inner_width(frame.size.width).min(frame.size.width);
+            let inner_w = Self::inner_width(frame.size.width).min(frame.size.width);
             let x = frame.min_x() + ((frame.size.width - inner_w) * 0.5).floor().max(0.0);
             let child_frame = Rect::new(x, frame.min_y(), inner_w, frame.size.height);
             self.children[0].arrange(text, child_frame, clip);

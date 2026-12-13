@@ -471,6 +471,7 @@ pub struct WorkspaceChangesContainer;
 
 impl WorkspaceChangesContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
+        let title = workbench.locale().text("Review", "审阅");
         let container = ManagedAgentContainer::build_local(
             id,
             CHANGES_SHELL_ID,
@@ -479,7 +480,7 @@ impl WorkspaceChangesContainer {
             WorkspaceChangesAdapter::new(),
             false,
         )?;
-        Ok(container.title("Review").switcher_icon("tekes-tab-diffs"))
+        Ok(container.title(title).switcher_icon("tekes-tab-diffs"))
     }
 }
 

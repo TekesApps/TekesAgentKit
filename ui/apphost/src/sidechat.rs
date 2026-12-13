@@ -17,7 +17,7 @@ struct SideChatAdapter {
     bound_key: Option<String>,
     skip_first_sync: bool,
     surface: SideChatSurface,
-    initialized: bool,
+    panel: crate::container::ProjectPanel,
 }
 
 impl SideChatAdapter {
@@ -27,7 +27,7 @@ impl SideChatAdapter {
             bound_key: None,
             skip_first_sync,
             surface: SideChatSurface::new(),
-            initialized: false,
+            panel: Default::default(),
         }
     }
 
@@ -35,18 +35,39 @@ impl SideChatAdapter {
         self.bound_key.as_deref().unwrap_or(&self.instance_id)
     }
 
-    fn ensure_binding(&mut self, workbench: &SharedAgentWorkbench) -> Option<Arc<SideChatBinding>> {
-        let key = self.binding_key().to_owned();
-        if let Some(existing) = workbench.sidechat_binding(&key) {
-            return Some(existing);
+    fn current_binding(workbench: &SharedAgentWorkbench, binding: &SideChatBinding) -> bool {
+        if !workbench.navigation_confirmed() {
+            return false;
         }
-        if self.initialized {
+        let Some(project) = workbench.active_project() else {
+            return true;
+        };
+        workbench
+            .run_binding_for(&project.endpoint_id)
+            .is_some_and(|run| {
+                Arc::ptr_eq(binding.runtime(), run.runtime())
+                    && binding
+                        .parent_scope()
+                        .or_else(|| run.current_scope())
+                        .is_some_and(|parent| workbench.panel_parent_is_current(&parent))
+            })
+    }
+
+    fn ensure_binding(&mut self, workbench: &SharedAgentWorkbench) -> Option<Arc<SideChatBinding>> {
+        if !workbench.navigation_confirmed() {
             return None;
         }
-        self.initialized = true;
+        let key = self.binding_key().to_owned();
+        if let Some(existing) = workbench.sidechat_binding(&key) {
+            return Self::current_binding(workbench, &existing).then_some(existing);
+        }
+
         let wake: Arc<dyn tekes_agent_ui_bindings::UiWakeNotifier> = workbench.wake_hub();
         if let Some(bound_key) = &self.bound_key {
             let req = workbench.sidechat_request_for_key(bound_key)?;
+            if !workbench.panel_parent_is_current(&req.parent_scope) {
+                return None;
+            }
             let run = workbench
                 .run_binding_for(&req.parent_scope.endpoint_id)
                 .or_else(|| workbench.run_binding())?;
@@ -58,11 +79,14 @@ impl SideChatAdapter {
         }
         let run = workbench.run_binding()?;
         let binding = SideChatBinding::new(Arc::clone(run.runtime()), run.handle().clone(), wake);
-        if let Some(req) = workbench.pop_pending_sidechat() {
+        if let Some(req) = workbench
+            .pop_pending_sidechat()
+            .filter(|req| workbench.panel_parent_is_current(&req.parent_scope))
+        {
             binding.create_for_parent(req.parent_scope, Some(&req.title));
         }
         workbench.attach_sidechat_binding(key, Arc::clone(&binding));
-        Some(binding)
+        Self::current_binding(workbench, &binding).then_some(binding)
     }
 }
 
@@ -77,7 +101,14 @@ impl AgentContainerAdapter for SideChatAdapter {
             self.skip_first_sync = false;
             return;
         }
-        let Some(binding) = self.ensure_binding(workbench) else {
+        let binding = self.ensure_binding(workbench);
+        self.panel.sync(
+            host,
+            tekes_agent_components_ui::SIDECHAT_ROOT_ID,
+            workbench,
+            binding.is_some(),
+        );
+        let Some(binding) = binding else {
             return;
         };
         let view = binding.view_snapshot();
@@ -112,13 +143,21 @@ impl AgentContainerAdapter for SideChatAdapter {
         let Some(binding) = workbench.sidechat_binding(self.binding_key()) else {
             return;
         };
+        if !Self::current_binding(workbench, &binding) {
+            return;
+        }
         for intent in self.surface.handle_actions(host, &records) {
             match intent {
                 SideChatIntent::CreateBranch => {
-                    if let Some(run) = workbench.run_binding() {
-                        let parent = run
-                            .current_scope()
-                            .unwrap_or_else(|| RunScope::main(run.endpoint_id(), "session-alpha"));
+                    if let Some(run) = workbench.run_binding()
+                        && let Some(parent) = run.current_scope().or_else(|| {
+                            workbench
+                                .active_project()
+                                .is_none()
+                                .then(|| RunScope::main(run.endpoint_id(), "session-alpha"))
+                        })
+                        && workbench.panel_parent_is_current(&parent)
+                    {
                         binding.create_for_parent(parent, Some("临时分支"));
                     }
                 }
@@ -138,7 +177,6 @@ impl AgentContainerAdapter for SideChatAdapter {
     fn handle_container_key(&mut self, dedup_key: &str, _workbench: &SharedAgentWorkbench) {
         self.bound_key = Some(dedup_key.to_owned());
         self.skip_first_sync = false;
-        self.initialized = false;
     }
 }
 
@@ -151,6 +189,7 @@ impl SideChatContainer {
         skip_first_sync: bool,
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
+        let title = workbench.locale().text("SideChat", "侧边对话");
         let container = ManagedAgentContainer::build_local(
             id.clone(),
             SIDECHAT_SHELL_ID,
@@ -159,7 +198,7 @@ impl SideChatContainer {
             SideChatAdapter::new(id, skip_first_sync),
             false,
         )?;
-        Ok(container.title("SideChat").switcher_icon("tekes-side-chat"))
+        Ok(container.title(title).switcher_icon("tekes-side-chat"))
     }
 
     pub fn build(

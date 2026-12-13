@@ -376,8 +376,8 @@ impl FixtureSessionEndpoint {
                         "id": "alpha-a-26",
                         "content": [
                             {
-                                "type": "thinking",
-                                "thinking": "正在核对 WindowWake 驱动的 prepare_for_render、Inactive-Tab 延期同步，以及 ReadingController 前置加载锚点..."
+                                "type": "reasoning",
+                                "text": "正在核对 WindowWake 驱动的 prepare_for_render、Inactive-Tab 延期同步，以及 ReadingController 前置加载锚点..."
                             },
                             {
                                 "type": "text",
