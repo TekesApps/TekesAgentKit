@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.3 — 2026-12-13
+
+- [#143](https://github.com/TekesApps/TekesAgentKit/issues/143) — Pin native consumers to [TekesUI 0.5.4](https://github.com/TekesApps/TekesUI/releases/tag/v0.5.4) at `f61b82721e4884c5b5eb34ea9c189b81337aebb0` for window headers and switch activation. Restore the saved Harness switch value when a retry returns the same rejection. Each click or Space activation sends one intent.
+- [#144](https://github.com/TekesApps/TekesAgentKit/issues/144) — During a host poll, use `SharedAgentWorkbench::advance_host_revision()` for a result whose publisher already woke the windows. New events still use `bump_revision()` to wake them.
+- Threads grouping and headless and Web contracts are unchanged. Framework tests do not measure signed-window draw counts, presentation timing or VoiceOver behavior.
+
 ## 0.7.2 — 2026-12-13
 
 - [#34](https://github.com/TekesApps/TekesAgentKit/issues/34) — Register `set_local_files_picker` before mounting the native composer to accept selected files, dropped files and pasted images. Attachments stay with their draft. Send resolves the active session’s policy and receipts, retains failed inputs for explicit retry or removal, and offers authorized previews in history. The legacy picker still adds path references. See the [attachment guide](docs/native-attachments.md).

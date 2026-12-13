@@ -1,6 +1,6 @@
 # AgentKit × TekesUI `AppHost` 容器架构规范
 
-状态：正式设计基线（通过精确公开提交 `baed63659e7ff18a7e96722461b89220614095e9`、`pinType: exact-commit` 消费 `TekesUI` `0.5.3` 包族）。
+状态：正式设计基线（通过精确公开提交 `f61b82721e4884c5b5eb34ea9c189b81337aebb0`、`pinType: exact-commit` 消费 `TekesUI` `0.5.4` 包族）。
 
 ## 独立窗口与阅读样式
 
@@ -55,6 +55,7 @@
 1. **零兄弟借用（Zero-Sibling-Borrow）**：严禁在 `with_host`、`on_action`、`on_command` 或 `prepare_for_render` 内持有 `AgentWorkbenchState` 的可变借用跨越另一个容器的 `ContentHost` 操作；严禁直接访问兄弟容器的 `ContentHost`。
 2. **共享协调器模式（`SharedAgentWorkbench`）**：
    - 容器事件（如 Sidebar 选中会话、Files 打开文件、Artifact 回传代码选区、Composer 发起发送）仅把紧凑动作写入 `SharedAgentWorkbench` 的命令队列 / 状态版本并释放 `RefCell` 借用，随后调用所有已注册 `WindowWake::wake()`。
+   - [宿主轮询与窗口唤醒](https://github.com/TekesApps/TekesAgentKit/issues/144)：如果后台发布者已经唤醒相关窗口，宿主在渲染前的 `set_host_poll_hook` 回调中首次观察到该结果时调用 `advance_host_revision()`。它仅递增并返回共享版本，导航与正文容器在同一帧即可读取，无需再次唤醒。新交互、连接切换、偏好变更等仍通过 `bump_revision()` 通知所有窗口。独立后台发布保留原有唤醒流程，不按时间过滤通知。
    - 每个 `ManagedAgentContainer` 在下一次 `prepare_for_render()` 时检查版本戳：仅更新自己的 `ContentHost`。
 3. **隐藏态节流（`set_active`）**：当某容器处于未选中的 `Others` Tab 或被遮盖关闭态时，仅记录最新 `source_revision`，推迟重建 UI 树直到重新激活并进入渲染前置流程。
 4. **原位槽位交换与响应式布局**：

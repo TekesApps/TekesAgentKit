@@ -23,6 +23,8 @@ use tekes_ui_platform_macos::{WakeResult, WindowWake};
 #[derive(Debug, Default)]
 pub struct AppHostWakeHub {
     wakes: Mutex<Vec<WindowWake>>,
+    #[cfg(test)]
+    notifications: std::sync::atomic::AtomicUsize,
 }
 
 impl AppHostWakeHub {
@@ -42,6 +44,9 @@ impl AppHostWakeHub {
 
 impl UiWakeNotifier for AppHostWakeHub {
     fn wake(&self) {
+        #[cfg(test)]
+        self.notifications
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut guard = self.wakes.lock().expect("wake hub lock poisoned");
         guard.retain(|proxy| !matches!(proxy.wake(), WakeResult::Closed));
     }
@@ -842,12 +847,17 @@ impl SharedAgentWorkbench {
         self.inner.borrow().revision
     }
 
+    /// Advance the revision during a host poll for a result whose publisher
+    /// already woke the windows. Containers see it in this render pass.
+    /// Use [`Self::bump_revision`] for new events that still need a wake.
+    pub fn advance_host_revision(&self) -> u64 {
+        let mut inner = self.inner.borrow_mut();
+        inner.revision = inner.revision.saturating_add(1);
+        inner.revision
+    }
+
     pub fn bump_revision(&self) -> u64 {
-        let rev = {
-            let mut inner = self.inner.borrow_mut();
-            inner.revision = inner.revision.saturating_add(1);
-            inner.revision
-        };
+        let rev = self.advance_host_revision();
         self.notify_wakes();
         rev
     }
@@ -2022,5 +2032,44 @@ impl BackgroundNotePublisher {
         self.background_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.wake_hub.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_an_already_published_result_does_not_schedule_another_wake() {
+        let workbench = SharedAgentWorkbench::new();
+        let wakes = || {
+            workbench
+                .wake_hub
+                .notifications
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = workbench.revision();
+        let pending = Cell::new(true);
+        workbench.set_host_poll_hook(move |workbench| {
+            if pending.take() {
+                assert_eq!(workbench.advance_host_revision(), before + 1);
+            }
+        });
+
+        // A service publishes once. Navigation and detail both poll in this frame.
+        workbench.notify_wakes();
+        for _ in 0..2 {
+            workbench.poll_host_updates();
+            assert_eq!(workbench.sync_background_revision(), before + 1);
+        }
+        assert_eq!(wakes(), 1);
+
+        // A subsequent user action and an independent publication must still wake.
+        assert_eq!(workbench.bump_revision(), before + 2);
+        assert_eq!(wakes(), 2);
+        workbench.publish_background_note_sender().publish("ready");
+        assert_eq!(wakes(), 3);
+        assert_eq!(workbench.sync_background_revision(), before + 3);
+        assert_eq!(workbench.background_status().as_deref(), Some("ready"));
     }
 }
