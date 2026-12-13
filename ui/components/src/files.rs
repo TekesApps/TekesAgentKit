@@ -3,10 +3,10 @@
 //! (Loading / Empty / PermissionDenied / Disconnected / Error / Truncated),
 //! direct directory descend / file open, and right-click context menu.
 
-use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::replace_stack_children;
 use crate::ui_helpers::{card_panel, icon_button, icon_row, label_text, secondary_text};
+use crate::{AgentLocale, ResponsiveWidthMode};
 use std::collections::BTreeMap;
 use tekes_ui_controls::{
     ButtonVariant, ScrollArea,
@@ -70,6 +70,7 @@ pub enum FilesIntent {
 
 #[derive(Debug)]
 pub struct WorkspaceFilesSurface {
+    locale: AgentLocale,
     next_key: u64,
     dataset_gen: u64,
     last_workspace_key: String,
@@ -90,7 +91,12 @@ impl Default for WorkspaceFilesSurface {
 
 impl WorkspaceFilesSurface {
     pub fn new() -> Self {
+        Self::localized(AgentLocale::default())
+    }
+
+    pub fn localized(locale: AgentLocale) -> Self {
         Self {
+            locale,
             next_key: 1,
             dataset_gen: 1,
             last_workspace_key: String::new(),
@@ -105,24 +111,51 @@ impl WorkspaceFilesSurface {
     }
 
     pub fn build_content() -> Content {
-        let mut search = SearchFieldContent::new("Search workspace", "");
-        search.set_placeholder(Some("Search workspace paths".to_owned()));
+        Self::new().content()
+    }
 
-        let mut parent_btn = Button::new("Up").with_accessible_name("Parent directory");
+    fn search_field(&self, query: &str) -> SearchFieldContent {
+        let locale = self.locale;
+        let mut search =
+            SearchFieldContent::new(locale.text("Search workspace", "搜索工作区"), query);
+        search.set_placeholder(Some(
+            locale
+                .text("Search workspace paths", "搜索工作区路径")
+                .to_owned(),
+        ));
+        search
+            .set_clear_label(locale.text("Clear search", "清除搜索"))
+            .expect("nonempty search action");
+        search
+    }
+
+    pub fn content(&self) -> Content {
+        let locale = self.locale;
+        let search = self.search_field("");
+        let mut parent_btn = Button::new(locale.text("Up", "上一级"))
+            .with_accessible_name(locale.text("Parent directory", "返回上一级目录"));
         parent_btn.set_variant(ButtonVariant::Quiet);
         parent_btn.set_transparent_chrome(true);
         parent_btn.set_disabled(true);
 
-        let mut hidden_btn = Button::new("Hidden").with_accessible_name("Show hidden files");
+        let mut hidden_btn = Button::new(locale.text("Hidden", "隐藏文件"))
+            .with_accessible_name(locale.text("Show hidden files", "显示隐藏文件"));
         hidden_btn.set_variant(ButtonVariant::Quiet);
         hidden_btn.set_transparent_chrome(true);
 
-        let refresh_btn = icon_button(FILES_REFRESH_ICON_ID, "tekes-refresh", "Refresh files");
+        let refresh_btn = icon_button(
+            FILES_REFRESH_ICON_ID,
+            "tekes-refresh",
+            locale.text("Refresh files", "刷新文件"),
+        );
         let header_row = StackContent::horizontal(
             Spacing::Tight.value(),
             vec![
                 Content::new(FILES_PARENT_BTN_ID, parent_btn),
-                Content::new(FILES_HEADER_ID, label_text("Workspace")),
+                Content::new(
+                    FILES_HEADER_ID,
+                    label_text(locale.text("Workspace", "工作区")),
+                ),
                 Content::new(FILES_HIDDEN_BTN_ID, hidden_btn),
                 Content::new(FILES_REFRESH_BTN_ID, refresh_btn),
             ],
@@ -130,8 +163,12 @@ impl WorkspaceFilesSurface {
         .with_flexible_child(FILES_HEADER_ID)
         .into_content_with_distribution(FILES_HEADER_ROW_ID, MainAxisDistribution::SpaceBetween);
 
-        let mut tree = TreeContent::new("Workspace tree", TreeDatasetKey(1), Vec::new())
-            .expect("empty TreeContent valid");
+        let mut tree = TreeContent::new(
+            locale.text("Workspace tree", "工作区文件树"),
+            TreeDatasetKey(1),
+            Vec::new(),
+        )
+        .expect("empty TreeContent valid");
         tree.set_activate_on_click(true);
         let tree_scroll =
             ScrollContent::new(ScrollArea::default(), Content::new(FILES_TREE_ID, tree))
@@ -149,11 +186,17 @@ impl WorkspaceFilesSurface {
         let context_menu = Content::new(
             FILES_CONTEXT_MENU_ID,
             MenuContent::context_menu(
-                "File actions",
+                locale.text("File actions", "文件操作"),
                 vec![
-                    MenuEntry::item("open", "Open in Viewer"),
-                    MenuEntry::item("attach", "Attach to Conversation"),
-                    MenuEntry::item("download", "Download Full File"),
+                    MenuEntry::item("open", locale.text("Open in Viewer", "在查看器中打开")),
+                    MenuEntry::item(
+                        "attach",
+                        locale.text("Attach to Conversation", "附加到对话"),
+                    ),
+                    MenuEntry::item(
+                        "download",
+                        locale.text("Download Full File", "下载完整文件"),
+                    ),
                 ],
             )
             .expect("valid files context menu"),
@@ -254,10 +297,50 @@ impl WorkspaceFilesSurface {
         vm: &FilesViewModel<'_>,
         width_mode: ResponsiveWidthMode,
     ) {
+        self.sync_content(host, vm, width_mode, None, None, true);
+    }
+
+    /// Keep workspace identity separate from the host's display label. A missing
+    /// binding must clear the last project's tree and search field.
+    pub fn sync_project(
+        &mut self,
+        host: &mut ContentHost,
+        project_label: Option<&str>,
+        binding: Option<(&FilesViewModel<'_>, &str)>,
+        width_mode: ResponsiveWidthMode,
+    ) {
+        if let Some((vm, query)) = binding {
+            self.sync_content(host, vm, width_mode, project_label, Some(query), true);
+        } else {
+            let vm = FilesViewModel {
+                connection_id: "",
+                workspace_id: "",
+                current_dir: "",
+                show_hidden: false,
+                is_searching: false,
+                status: &FilesStatusKind::Disconnected(String::new()),
+                items: &[],
+                selected_path: None,
+            };
+            self.sync_content(host, &vm, width_mode, None, Some(""), false);
+        }
+    }
+
+    fn sync_content(
+        &mut self,
+        host: &mut ContentHost,
+        vm: &FilesViewModel<'_>,
+        width_mode: ResponsiveWidthMode,
+        project_label: Option<&str>,
+        query: Option<&str>,
+        available: bool,
+    ) {
+        let locale = self.locale;
         self.last_mode = width_mode;
 
         let ws_key = format!("{}|{}", vm.connection_id, vm.workspace_id);
-        if self.last_workspace_key != ws_key {
+        let changed = self.last_workspace_key != ws_key;
+        if changed {
             self.last_workspace_key = ws_key;
             self.dataset_gen = self.dataset_gen.saturating_add(1);
             self.path_to_key.clear();
@@ -265,6 +348,26 @@ impl WorkspaceFilesSurface {
             self.key_is_dir.clear();
             self.last_sig.clear();
             self.last_status_sig.clear();
+        }
+
+        if let Some(query) = query
+            && let Some(field) = host
+                .get_mut(FILES_SEARCH_ID)
+                .and_then(|c| c.component_mut::<SearchFieldContent>())
+        {
+            // A new workspace owns its own editor, including undo history and IME state.
+            if changed || self.search_query != query {
+                *field = self.search_field(query);
+                self.search_query = query.to_owned();
+            }
+            field.set_disabled(!available);
+        }
+
+        if let Some(btn) = host
+            .get_mut(FILES_REFRESH_BTN_ID)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            btn.set_disabled(!available);
         }
 
         if let Some(btn) = host
@@ -278,34 +381,45 @@ impl WorkspaceFilesSurface {
             .get_mut(FILES_HIDDEN_BTN_ID)
             .and_then(|c| c.component_mut::<Button>())
         {
-            btn.set_label(if vm.show_hidden {
-                "Hidden ✓"
+            btn.set_disabled(!available);
+            let (label, action) = if vm.show_hidden {
+                (
+                    locale.text("Hidden ✓", "隐藏文件 ✓"),
+                    locale.text("Hide hidden files", "不显示隐藏文件"),
+                )
             } else {
-                "Hidden"
-            });
+                (
+                    locale.text("Hidden", "隐藏文件"),
+                    locale.text("Show hidden files", "显示隐藏文件"),
+                )
+            };
+            btn.set_label(label);
+            btn.set_accessible_name(Some(action.to_owned()));
         }
 
         if let Some(header) = host
             .get_mut(FILES_HEADER_ID)
             .and_then(|c| c.component_mut::<TextContent>())
         {
-            let next_title = if !vm.current_dir.is_empty() {
-                vm.current_dir.to_owned()
-            } else if vm.workspace_id.is_empty() {
-                "Workspace".to_owned()
+            let next_title = if vm.current_dir.is_empty() || vm.is_searching {
+                project_label
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(locale.text("Workspace", "工作区"))
             } else {
-                vm.workspace_id.to_owned()
+                vm.current_dir
             };
             if header.text() != next_title {
-                header.set_text(next_title);
+                header.set_text(next_title.to_owned());
             }
         }
 
         let status_sig = format!(
-            "{:?}|vis={}|hidden={}",
+            "{:?}|vis={}|hidden={}|search={}|available={available}",
             vm.status,
             vm.items.len(),
-            vm.show_hidden
+            vm.show_hidden,
+            vm.is_searching
         );
 
         let show_tree = matches!(vm.status, FilesStatusKind::Ready { .. }) && !vm.items.is_empty();
@@ -313,7 +427,7 @@ impl WorkspaceFilesSurface {
             self.last_status_sig = status_sig;
             if show_tree {
                 let mut tree = TreeContent::new(
-                    "Workspace tree",
+                    locale.text("Workspace tree", "工作区文件树"),
                     TreeDatasetKey(self.dataset_gen),
                     Vec::new(),
                 )
@@ -330,9 +444,15 @@ impl WorkspaceFilesSurface {
                 } = vm.status
                 {
                     let note = if *is_search {
-                        "Search limit reached; refine your query"
+                        locale.text(
+                            "Search limit reached; refine your query",
+                            "搜索结果已达上限，请缩小搜索范围",
+                        )
                     } else {
-                        "Only part of this directory is shown"
+                        locale.text(
+                            "Only part of this directory is shown",
+                            "仅显示此目录中的部分文件",
+                        )
                     };
                     children.push(Content::new(FILES_FOOTER_TEXT_ID, secondary_text(note)));
                 }
@@ -341,33 +461,65 @@ impl WorkspaceFilesSurface {
                 self.last_sig.clear();
             } else {
                 let (message, can_retry) = match vm.status {
-                    FilesStatusKind::Loading => ("Loading workspace files…".to_owned(), false),
-                    FilesStatusKind::Ready { total_entries, .. } => {
-                        if *total_entries > 0 && !vm.show_hidden {
-                            (
-                                "Only hidden files in this folder. Click Show hidden files to inspect.".to_owned(),
-                                false,
+                    FilesStatusKind::Loading => (
+                        if vm.is_searching {
+                            locale.text("Searching workspace…", "正在搜索工作区…")
+                        } else {
+                            locale.text("Loading workspace files…", "正在加载工作区文件…")
+                        }
+                        .to_owned(),
+                        false,
+                    ),
+                    FilesStatusKind::Ready {
+                        total_entries,
+                        is_search,
+                        ..
+                    } if *total_entries > 0 && !vm.show_hidden => {
+                        let message = if *is_search {
+                            locale.text(
+                                "Only hidden files match. Turn on Hidden to see them.",
+                                "仅匹配到隐藏文件，请开启“隐藏文件”查看。",
                             )
                         } else {
-                            ("No files to display".to_owned(), false)
-                        }
+                            locale.text("This folder contains only hidden files. Turn on Hidden to see them.", "此目录中只有隐藏文件，请开启“隐藏文件”查看。")
+                        };
+                        (message.to_owned(), false)
                     }
-                    FilesStatusKind::Empty { is_search: true } => {
-                        ("No matching files".to_owned(), false)
+                    FilesStatusKind::Empty { is_search }
+                    | FilesStatusKind::Ready { is_search, .. } => {
+                        let message = if *is_search {
+                            locale.text("No matching files", "没有匹配的文件")
+                        } else {
+                            locale.text("No files to display", "没有可显示的文件")
+                        };
+                        (message.to_owned(), false)
                     }
-                    FilesStatusKind::Empty { is_search: false } => {
-                        ("No files to display".to_owned(), false)
-                    }
-                    FilesStatusKind::PermissionDenied(msg) => {
-                        (format!("Permission denied: {msg}"), true)
-                    }
-                    FilesStatusKind::Disconnected(msg) => (format!("Disconnected: {msg}"), true),
-                    FilesStatusKind::Error(msg) => (format!("Unable to load files: {msg}"), true),
+                    FilesStatusKind::Disconnected(_) if !available => (
+                        locale
+                            .text("Workspace unavailable", "工作区不可用")
+                            .to_owned(),
+                        false,
+                    ),
+                    FilesStatusKind::PermissionDenied(msg) => (
+                        format!("{}{msg}", locale.text("Permission denied: ", "无权访问：")),
+                        true,
+                    ),
+                    FilesStatusKind::Disconnected(msg) => (
+                        format!("{}{msg}", locale.text("Disconnected: ", "连接已断开：")),
+                        true,
+                    ),
+                    FilesStatusKind::Error(msg) => (
+                        format!(
+                            "{}{msg}",
+                            locale.text("Unable to load files: ", "无法加载文件：")
+                        ),
+                        true,
+                    ),
                 };
                 let mut panel_children =
                     vec![Content::new(FILES_STATUS_TEXT_ID, secondary_text(message))];
                 if can_retry {
-                    let mut retry_btn = Button::new("Retry");
+                    let mut retry_btn = Button::new(locale.text("Retry", "重试"));
                     retry_btn.set_variant(ButtonVariant::Panel);
                     panel_children.push(Content::new(FILES_STATUS_RETRY_BTN_ID, retry_btn));
                 }

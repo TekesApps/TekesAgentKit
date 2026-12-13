@@ -504,6 +504,11 @@ fn inactive_project_cannot_send_from_a_restored_sidechat() {
         ("fixture", "/fixture/tekes-agentkit", true),
     ] {
         wb.activate_project(endpoint, cwd, false).unwrap();
+        assert_eq!(
+            wb.can_open_sidechat(),
+            visible,
+            "SideChat availability for {endpoint} {cwd}"
+        );
         SideChatContainer::build("side", wb.clone())
             .unwrap()
             .with_host(&mut |host| {

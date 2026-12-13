@@ -123,6 +123,10 @@ pub enum SubmissionPlan {
 }
 impl ComposerDraft {
     pub fn compile(&self, allows_commands: bool) -> Result<SubmissionPlan> {
+        self.compile_inputs(allows_commands, false)
+    }
+
+    fn compile_inputs(&self, allows_commands: bool, staged: bool) -> Result<SubmissionPlan> {
         let commands: Vec<_> = self
             .artifacts
             .iter()
@@ -142,7 +146,8 @@ impl ComposerDraft {
             .collect();
         for attachment in &attachments {
             require(
-                matches!(attachment["type"].as_str(), Some("file" | "image")),
+                matches!(attachment["type"].as_str(), Some("file" | "image"))
+                    || (staged && attachment["type"] == "staged"),
                 "invalid attachment input",
             )?;
         }
@@ -291,6 +296,8 @@ impl PreparedAttachmentFacts {
 }
 #[derive(Clone, Debug)]
 pub struct PreparedSubmission {
+    pub(crate) skill_ids: Vec<String>,
+    pub(crate) catalog_epoch: u64,
     pub(crate) id: String,
     pub(crate) destination: ComposerDestination,
     pub(crate) plan: SubmissionPlan,
@@ -419,6 +426,12 @@ impl PresentationStore {
             generation: self.generation,
         })
     }
+    pub(crate) fn has_draft_attachments(&self, destination: &ComposerDestination) -> bool {
+        self.drafts
+            .get(&self.resolve(destination))
+            .is_some_and(|d| d.artifacts.iter().any(ComposerArtifact::is_attachment))
+    }
+
     pub fn draft(&self, destination: &ComposerDestination) -> ComposerDraft {
         self.drafts
             .get(&self.resolve(destination))
@@ -582,6 +595,15 @@ impl PresentationStore {
         mode: PromptMode,
         authority: &MemoryProjectionStore,
     ) -> Result<PreparedSubmission> {
+        self.prepare_inputs(destination, mode, authority, false)
+    }
+    pub(crate) fn prepare_inputs(
+        &mut self,
+        destination: &ComposerDestination,
+        mode: PromptMode,
+        authority: &MemoryProjectionStore,
+        staged: bool,
+    ) -> Result<PreparedSubmission> {
         let destination = self.resolve(destination);
         destination.validate()?;
         require(
@@ -619,9 +641,10 @@ impl PresentationStore {
             "submission requires reconciliation",
         )?;
         let draft = self.draft(&destination);
-        let plan = draft.compile(
+        let plan = draft.compile_inputs(
             authority.endpoint_capabilities.supports("commands/run")
                 || authority.endpoint_capabilities.supports("commands.execute"),
+            staged,
         )?;
         let attachment_facts: Vec<_> = draft
             .artifacts
@@ -658,6 +681,14 @@ impl PresentationStore {
             message: None,
             reconciled: false,
         };
+        let skill_ids = draft
+            .artifacts
+            .iter()
+            .filter_map(|a| match a {
+                ComposerArtifact::Skill { skill_id, .. } => Some(skill_id.clone()),
+                _ => None,
+            })
+            .collect();
         self.submissions.insert(
             id.clone(),
             SubmissionRecord {
@@ -685,6 +716,8 @@ impl PresentationStore {
         self.advance_context(&destination);
         self.event(state);
         Ok(PreparedSubmission {
+            skill_ids,
+            catalog_epoch: authority.connection_epoch,
             id,
             destination,
             plan,

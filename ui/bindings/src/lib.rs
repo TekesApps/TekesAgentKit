@@ -2,6 +2,8 @@
 //! and contract services (`SessionRuntime`, `RunController`, `SideChatController`,
 //! `WorkspaceServiceEndpoint`, normalized settings) with desktop hosts.
 
+mod attachments;
+pub use attachments::{HistoryPreview, LocalAttachment, PreviewBitmap};
 pub mod fixture_sep;
 pub mod fixture_wse;
 pub mod run;

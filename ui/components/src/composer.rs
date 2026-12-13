@@ -11,12 +11,12 @@ use std::collections::BTreeMap;
 use tekes_agent_presentation::{ComposerArtifact, ComposerDestination, RunScope, RunSnapshot};
 use tekes_ui_controls::{
     ButtonFramePolicy, ButtonTextRenderer, ButtonVariant, DraftRevision, ExternalSelection,
-    ExternalUndo, ExternalValueResult, TextSurfacePresentation,
+    ExternalUndo, ExternalValueResult, ScrollArea, TextSurfacePresentation,
     composition::{
         Button, Component, ComponentId, Content, ContentActionKind, ContentActionPayload,
         ContentActionRecord, ContentHost, ContentRole, ContentSemantics, ContentTheme,
-        CurveSubtreeCapability, MarkdownEditorContent, MenuContent, MenuEntry, SeparatorContent,
-        StackContent, TextFieldContent, TextSubmitPolicy, TextViewport,
+        CurveSubtreeCapability, MarkdownEditorContent, MenuContent, MenuEntry, ScrollContent,
+        SeparatorContent, StackContent, TextFieldContent, TextSubmitPolicy, TextViewport,
     },
     extended::Axis,
     layout::{AlignmentOverride, Insets, MeasuredChild, layout_measured_children},
@@ -597,7 +597,15 @@ pub enum ComposerIntent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentStatus {
+    Preparing,
+    Failed { message: String, retryable: bool },
+    UploadFailed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ChipTarget {
+    RetrySend,
     Artifact(String),
     Annotation(String),
 }
@@ -619,6 +627,8 @@ pub struct ComposerSurface {
     restore_editor_focus: bool,
     committed_text: String,
     synced_rev: u64,
+    attachment_statuses: BTreeMap<String, AttachmentStatus>,
+    attachment_retries: BTreeMap<ComponentId, String>,
     chips_sig: String,
     chip_targets: BTreeMap<ComponentId, ChipTarget>,
     active_queued: Option<QueuedStripItem>,
@@ -646,6 +656,8 @@ impl ComposerSurface {
             restore_editor_focus: false,
             committed_text: String::new(),
             synced_rev: 0,
+            attachment_statuses: BTreeMap::new(),
+            attachment_retries: BTreeMap::new(),
             chips_sig: String::new(),
             chip_targets: BTreeMap::new(),
             active_queued: None,
@@ -687,10 +699,7 @@ impl ComposerSurface {
             min: 28.0,
             max: 140.0,
         };
-        let placeholder = self.locale.text(
-            "Describe what you want Tekes to do...",
-            "告诉 Tekes 你想做什么…",
-        );
+        let placeholder = self.locale.text("Ask Tekes…", "告诉 Tekes 你想做什么…");
         if formatted {
             let mut field = MarkdownEditorContent::new(key, 1, source)
                 .expect("composer storage keys are nonempty")
@@ -1091,6 +1100,74 @@ impl ComposerSurface {
         self.sync_with_draft_projects(host, snapshot, None, width_mode);
     }
 
+    /// Apply a controlled source edit to the mounted editor and its delivered-text
+    /// baseline together. Inline completion must do this before the next key,
+    /// which can arrive before the next layout pass.
+    pub fn sync_editor_source(
+        &mut self,
+        host: &mut ContentHost,
+        snapshot: &RunSnapshot,
+        selection: ExternalSelection,
+    ) {
+        if self.selected.as_ref() != snapshot.selection.as_ref().map(|s| &s.destination) {
+            return;
+        }
+        if let Some(field) = host
+            .get_mut(COMPOSER_EDITOR_ID)
+            .and_then(|c| c.component_mut::<TextFieldContent>())
+            && !field.composing()
+            && field.text() != snapshot.draft.text
+        {
+            let baseline = field.input().external_baseline();
+            self.synced_rev = self.synced_rev.saturating_add(1).max(1);
+            let result = field.apply_external_value(
+                &baseline,
+                &DraftRevision {
+                    identity: self
+                        .selected
+                        .as_ref()
+                        .map(ComposerDestination::storage_key)
+                        .unwrap_or_else(|| "none".to_owned()),
+                    version: self.synced_rev,
+                    payload: snapshot.draft.text.clone(),
+                },
+                selection,
+                ExternalUndo::Transaction,
+            );
+            if matches!(result, ExternalValueResult::Applied { .. }) {
+                self.committed_text = field.text().to_owned();
+            }
+        } else if let Some(field) = host
+            .get_mut(COMPOSER_EDITOR_ID)
+            .and_then(|node| node.component_mut::<MarkdownEditorContent>())
+            && !field.is_composing()
+            && field.source() != snapshot.draft.text
+            && field.source() == self.committed_text
+        {
+            // A send can clear the draft in the same event batch as its last edit.
+            // Acknowledge only the previously delivered source before applying that clear.
+            let v = field.version();
+            if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
+                &v,
+                &self.committed_text,
+                v.revision() + 1,
+                ExternalSelection::Preserve,
+                ExternalUndo::Preserve,
+            ) {
+                let v = field.version();
+                if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
+                    &v,
+                    &snapshot.draft.text,
+                    v.revision() + 1,
+                    selection,
+                    ExternalUndo::Transaction,
+                ) {
+                    self.committed_text = field.source().to_owned();
+                }
+            }
+        }
+    }
+
     pub fn sync_with_draft_projects(
         &mut self,
         host: &mut ContentHost,
@@ -1174,57 +1251,7 @@ impl ComposerSurface {
             self.committed_text = Self::editor_source(host).unwrap_or_default().to_owned();
         }
 
-        if let Some(field) = host
-            .get_mut(COMPOSER_EDITOR_ID)
-            .and_then(|c| c.component_mut::<TextFieldContent>())
-            && !field.composing()
-            && field.text() != snapshot.draft.text
-        {
-            let baseline = field.input().external_baseline();
-            self.synced_rev = self.synced_rev.saturating_add(1).max(1);
-            let _ = field.apply_external_value(
-                &baseline,
-                &DraftRevision {
-                    identity: destination
-                        .as_ref()
-                        .map(ComposerDestination::storage_key)
-                        .unwrap_or_else(|| "none".to_owned()),
-                    version: self.synced_rev,
-                    payload: snapshot.draft.text.clone(),
-                },
-                ExternalSelection::Preserve,
-                ExternalUndo::Transaction,
-            );
-            self.committed_text = snapshot.draft.text.clone();
-        } else if let Some(field) = host
-            .get_mut(COMPOSER_EDITOR_ID)
-            .and_then(|node| node.component_mut::<MarkdownEditorContent>())
-            && !field.is_composing()
-            && field.source() != snapshot.draft.text
-            && field.source() == self.committed_text
-        {
-            // A send can clear the draft in the same event batch as its last edit.
-            // Acknowledge only the previously delivered source before applying that clear.
-            let v = field.version();
-            if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
-                &v,
-                &self.committed_text,
-                v.revision() + 1,
-                ExternalSelection::Preserve,
-                ExternalUndo::Preserve,
-            ) {
-                let v = field.version();
-                if let Ok(ExternalValueResult::Applied { .. }) = field.apply_external_source(
-                    &v,
-                    &snapshot.draft.text,
-                    v.revision() + 1,
-                    ExternalSelection::Preserve,
-                    ExternalUndo::Transaction,
-                ) {
-                    self.committed_text = field.source().to_owned();
-                }
-            }
-        }
+        self.sync_editor_source(host, snapshot, ExternalSelection::Preserve);
 
         self.sync_chips(host, snapshot);
 
@@ -1245,9 +1272,58 @@ impl ComposerSurface {
                     send.set_contents("↑");
                     send.set_accessible_name(Some(self.locale.text("Send", "发送").to_owned()));
                 }
-                send.set_disabled(!snapshot.can_submit || composing_now);
+                send.set_disabled(
+                    !snapshot.can_submit
+                        || composing_now
+                        || self
+                            .attachment_statuses
+                            .values()
+                            .any(|s| !matches!(s, AttachmentStatus::UploadFailed(_))),
+                );
             }
         }
+    }
+
+    pub fn set_attachment_statuses(
+        &mut self,
+        host: &mut ContentHost,
+        files: bool,
+        statuses: BTreeMap<String, AttachmentStatus>,
+    ) {
+        if self.attachment_statuses != statuses {
+            self.attachment_statuses = statuses;
+            self.chips_sig.push('!');
+        }
+        if files
+            && let Some(button) = host
+                .get_mut(COMPOSER_ATTACH_BTN_ID)
+                .and_then(|c| c.component_mut::<Button>())
+        {
+            button.set_accessible_name(Some(
+                self.locale.text("Attach files", "添加附件").to_owned(),
+            ));
+        }
+    }
+
+    pub fn attachment_retries(
+        &self,
+        host: &ContentHost,
+        records: &[ContentActionRecord],
+    ) -> Vec<&str> {
+        records
+            .iter()
+            .filter(|r| {
+                matches!(r.action.kind, ContentActionKind::Activate)
+                    && host
+                        .get(r.action.target)
+                        .is_some_and(|c| c.mount_identity() == r.mount)
+            })
+            .filter_map(|r| {
+                self.attachment_retries
+                    .get(&r.action.target)
+                    .map(String::as_str)
+            })
+            .collect()
     }
 
     fn sync_chips(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot) {
@@ -1267,15 +1343,38 @@ impl ComposerSurface {
         }
         self.chips_sig = sig;
         self.chip_targets.clear();
+        self.attachment_retries.clear();
 
         let mut next_id = COMPOSER_CHIP_BASE;
         let mut children = Vec::new();
+        let has_attachments = snapshot
+            .draft
+            .artifacts
+            .iter()
+            .any(|a| matches!(a, ComposerArtifact::Attachment { .. }));
+        let mut retry_send = false;
         for art in &snapshot.draft.artifacts {
+            let mut row = Vec::new();
+            let status = self.attachment_statuses.get(art.id());
             let label = match art {
                 ComposerArtifact::Reference { path: Some(p), .. } => {
                     format!("{} ×", p.rsplit('/').next().unwrap_or(p))
                 }
-                ComposerArtifact::Attachment { name, .. } => format!("{name} ×"),
+                ComposerArtifact::Attachment { name, .. } => {
+                    let visible = if name.chars().count() > 27 {
+                        format!("{}…", name.chars().take(25).collect::<String>())
+                    } else {
+                        name.clone()
+                    };
+                    match status {
+                        Some(AttachmentStatus::Preparing) => format!(
+                            "{visible} · {} ×",
+                            self.locale.text("Preparing…", "准备中…")
+                        ),
+                        Some(_) => format!("{visible} · {} ×", self.locale.text("Failed", "失败")),
+                        None => format!("{visible} ×"),
+                    }
+                }
                 ComposerArtifact::Command { name, .. } => format!("/{name} ×"),
                 ComposerArtifact::Skill { name, .. } => format!("{name} ×"),
                 ComposerArtifact::Reference { id, .. } => format!("{id} ×"),
@@ -1286,7 +1385,59 @@ impl ComposerSurface {
                 .insert(id, ChipTarget::Artifact(art.id().to_owned()));
             let mut btn = Button::new(label);
             btn.set_variant(ButtonVariant::Panel);
-            children.push(Content::new(id, btn));
+            if let ComposerArtifact::Attachment { name, .. } = art {
+                btn.set_accessible_name(Some(format!(
+                    "{} {name}",
+                    self.locale.text("Remove", "移除")
+                )));
+            }
+            if !has_attachments {
+                children.push(Content::new(id, btn));
+                continue;
+            }
+            row.push(Content::new(id, btn));
+            let mut message = None;
+            match status {
+                Some(AttachmentStatus::Failed {
+                    message: err,
+                    retryable,
+                }) => {
+                    message = Some(err);
+                    if *retryable {
+                        let retry = ComponentId(next_id);
+                        next_id += 1;
+                        self.attachment_retries.insert(retry, art.id().to_owned());
+                        row.push(Content::new(
+                            retry,
+                            Button::new(self.locale.text("Retry", "重试")),
+                        ));
+                    }
+                }
+                Some(AttachmentStatus::UploadFailed(err)) if !retry_send => {
+                    retry_send = true;
+                    message = Some(err);
+                    let retry = ComponentId(next_id);
+                    next_id += 1;
+                    self.chip_targets.insert(retry, ChipTarget::RetrySend);
+                    row.push(Content::new(
+                        retry,
+                        Button::new(self.locale.text("Retry send", "重新发送")),
+                    ));
+                }
+                _ => {}
+            }
+            children.push(Content::new(
+                ComponentId(next_id),
+                StackContent::horizontal(Spacing::Tight.value(), row).with_flexible_child(id),
+            ));
+            next_id += 1;
+            if let Some(err) = message {
+                children.push(Content::new(
+                    ComponentId(next_id),
+                    secondary_text(err.clone()),
+                ));
+                next_id += 1;
+            }
         }
 
         for ann in &snapshot.draft.annotations {
@@ -1309,6 +1460,29 @@ impl ComposerSurface {
             children.push(Content::new(id, btn));
         }
 
+        // Long multi-file batches must not push the editor and send controls off screen.
+        if has_attachments && children.len() > 3 {
+            let body = Content::new(
+                ComponentId(next_id),
+                StackContent::vertical(Spacing::Tight.value(), children),
+            );
+            children = vec![Content::new(
+                ComponentId(next_id + 1),
+                ScrollContent::new(ScrollArea::default(), body)
+                    .with_viewport_height(Some(112.0))
+                    .scrollbar(true),
+            )];
+        }
+        if let Some(chips) = host
+            .get_mut(COMPOSER_CHIPS_ROW_ID)
+            .and_then(|c| c.component_mut::<StackContent>())
+        {
+            chips.set_axis(if has_attachments {
+                Axis::Vertical
+            } else {
+                Axis::Horizontal
+            });
+        }
         let has_chips = !children.is_empty();
         replace_stack_children(host, COMPOSER_CHIPS_ROW_ID, children);
         if let Some(card_stack) = host
@@ -1394,10 +1568,20 @@ impl ComposerSurface {
                 continue;
             }
             if let Some(chip) = self.chip_targets.get(&record.action.target)
+                && host
+                    .get(record.action.target)
+                    .is_some_and(|node| node.mount_identity() == record.mount)
                 && matches!(record.action.kind, ContentActionKind::Activate)
                 && let Some(dest) = &self.selected
             {
                 match chip {
+                    ChipTarget::RetrySend => {
+                        if !composing && snapshot.can_submit && !can_cancel {
+                            out.push(ComposerIntent::Send {
+                                destination: dest.clone(),
+                            });
+                        }
+                    }
                     ChipTarget::Artifact(id) => out.push(ComposerIntent::RemoveArtifact {
                         destination: dest.clone(),
                         artifact_id: id.clone(),

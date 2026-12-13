@@ -1,6 +1,6 @@
 # AgentKit × TekesUI `AppHost` 容器架构规范
 
-状态：正式设计基线（通过精确公开提交 `eb96da1c93d84f12385f69dbb7b7508b1f516ce2`、`pinType: exact-commit` 消费 `TekesUI` `0.5.2` 包族）。
+状态：正式设计基线（通过精确公开提交 `baed63659e7ff18a7e96722461b89220614095e9`、`pinType: exact-commit` 消费 `TekesUI` `0.5.3` 包族）。
 
 ## 独立窗口与阅读样式
 

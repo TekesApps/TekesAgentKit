@@ -86,7 +86,7 @@ impl SideChatSurface {
             RichContent::new(
                 "sidechat-doc",
                 1,
-                RichDocument::from_markdown(
+                RichDocument::from_styled_markdown(
                     "Start a **SideChat** branch to discuss an aside without touching the main run.",
                 ),
             )
@@ -263,7 +263,7 @@ impl SideChatSurface {
             {
                 let expected = rich.version();
                 if rich
-                    .update(&expected, next_rev, RichDocument::from_markdown(&md))
+                    .update(&expected, next_rev, RichDocument::from_styled_markdown(&md))
                     .is_ok()
                 {
                     self.rich_rev = next_rev;

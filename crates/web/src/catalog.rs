@@ -1,4 +1,7 @@
 use crate::*;
+use tekes_agent_presentation::shortcut_catalog::{
+    normalize_command_receipt, normalize_commands, normalize_skills, optional_text, resource_name,
+};
 use tekes_agent_presentation::{ComposerArtifact, ComposerDraft, SubmissionPlan};
 
 impl SharedAgent {
@@ -425,19 +428,6 @@ fn normalize_resource_content(raw: &Value) -> Result<Value> {
     }
 }
 
-fn normalize_command_receipt(raw: Value) -> Result<Value> {
-    if raw["result"]["kind"] == "error" || raw["accepted"] == false {
-        return Err(Error::Protocol(
-            raw["result"]["text"]
-                .as_str()
-                .unwrap_or("command was not accepted")
-                .into(),
-        ));
-    }
-    let command_id = string(&raw, "commandId")?;
-    let text = optional_text(&raw["result"], "text")?;
-    Ok(json!({"commandId":command_id,"accepted":true,"text":text}))
-}
 fn catalog_epoch(payload: &Value) -> Result<u64> {
     payload["connectionEpoch"]
         .as_u64()
@@ -482,56 +472,6 @@ fn validate_catalog_session(
         )?;
     }
     Ok(())
-}
-fn catalog_rows<'a>(raw: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
-    raw.as_array()
-        .or_else(|| raw.get(key).and_then(Value::as_array))
-        .ok_or_else(|| Error::Protocol(format!("{key} catalog must be an array")))
-}
-fn optional_text<'a>(row: &'a Value, key: &str) -> Result<Option<&'a str>> {
-    match row.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) => Ok(Some(v)),
-        Some(_) => Err(Error::Protocol(format!("catalog {key} must be text"))),
-    }
-}
-fn optional_bool(row: &Value, key: &str) -> Result<Option<bool>> {
-    match row.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(Error::Protocol(format!("catalog {key} must be boolean"))),
-    }
-}
-fn resource_name(row: &Value) -> Result<&str> {
-    let name = string(row, "name")?;
-    require(
-        !name.is_empty() && !name.starts_with('/') && !name.contains(char::is_whitespace),
-        "invalid catalog resource name",
-    )?;
-    Ok(name)
-}
-fn normalize_commands(raw: &Value) -> Result<Vec<Value>> {
-    let mut names = BTreeSet::new();
-    catalog_rows(raw,"commands")?.iter().map(|r| {
-        let name = resource_name(r)?;
-        require(names.insert(name), "duplicate command catalog name")?;
-        let title = optional_text(r,"title")?.unwrap_or(name);
-        let description = optional_text(r,"description")?.unwrap_or("");
-        let hint = optional_text(r,"argumentHint")?.or(optional_text(&r["input"],"hint")?);
-        let attachments = optional_bool(r, "supportsAttachments")?.or(optional_bool(&r["input"], "attachments")?).unwrap_or(false);
-        Ok(json!({"name":name,"title":title,"description":description,"argumentHint":hint,"supportsAttachments":attachments}))
-    }).collect()
-}
-fn normalize_skills(raw: &Value) -> Result<Vec<Value>> {
-    let mut names = BTreeSet::new();
-    catalog_rows(raw,"skills")?.iter().map(|r| {
-        let name = resource_name(r)?;
-        require(names.insert(name), "duplicate skill catalog name")?;
-        let user = optional_bool(&r["invocation"], "userInvocable")?.unwrap_or(true);
-        let model = optional_bool(&r["invocation"], "modelInvocable")?.or(optional_bool(r, "modelInvocable")?).unwrap_or(true);
-        Ok(json!({"id":name,"name":name,"title":optional_text(r,"title")?.unwrap_or(name),"description":optional_text(r,"description")?.unwrap_or(""),
-            "selectable":user && model,"unavailableReason":if user && model {None} else {Some("This skill requires a Harness-specific invocation path")}}))
-    }).collect()
 }
 fn attachment_artifacts(items: &[Value]) -> Result<Vec<ComposerArtifact>> {
     items

@@ -2,11 +2,14 @@
 
 use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
+use std::sync::{Arc, Weak};
 use tekes_agent_components_ui::{
     FILES_SHELL_ID, FileTreeRowModel, FilesIntent, FilesStatusKind, FilesViewModel,
     ResponsiveWidthMode, WorkspaceFilesSurface,
 };
-use tekes_agent_ui_bindings::{ArtifactOpenRequest, WorkbenchCommand, WorkspaceFilesStatus};
+use tekes_agent_ui_bindings::{
+    ArtifactOpenRequest, WorkbenchCommand, WorkspaceBinding, WorkspaceFilesStatus,
+};
 use tekes_ui_app_host::LocalContainer;
 use tekes_ui_controls::composition::{ContentActionRecord, ContentHost};
 
@@ -14,14 +17,16 @@ const DEFAULT_MAX_FILE_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 
 struct WorkspaceFilesAdapter {
     surface: WorkspaceFilesSurface,
+    displayed: Weak<WorkspaceBinding>,
 }
 
-impl WorkspaceFilesAdapter {
-    fn new() -> Self {
-        Self {
-            surface: WorkspaceFilesSurface::new(),
-        }
-    }
+// A failed project resolution can leave the previous binding installed. Use
+// the active binding ID, which can differ from a project's synthesized ID.
+fn current_workspace(workbench: &SharedAgentWorkbench) -> Option<Arc<WorkspaceBinding>> {
+    let active_id = workbench.active_workspace_id()?;
+    workbench
+        .workspace_binding()
+        .filter(|ws| ws.workspace_id() == active_id)
 }
 
 fn to_surface_status(status: &WorkspaceFilesStatus) -> FilesStatusKind {
@@ -52,9 +57,12 @@ impl AgentContainerAdapter for WorkspaceFilesAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
-        let Some(ws) = workbench.workspace_binding() else {
+        let Some(ws) = current_workspace(workbench) else {
+            self.displayed = Weak::new();
+            self.surface.sync_project(host, None, None, width_mode);
             return;
         };
+        self.displayed = Arc::downgrade(&ws);
         let items: Vec<FileTreeRowModel> = ws
             .visible_tree_items()
             .into_iter()
@@ -81,7 +89,13 @@ impl AgentContainerAdapter for WorkspaceFilesAdapter {
             items: &items,
             selected_path: selected.as_deref(),
         };
-        self.surface.sync_view(host, &vm, width_mode);
+        let project = workbench.active_project();
+        self.surface.sync_project(
+            host,
+            project.as_ref().map(|p| p.label.as_str()),
+            Some((&vm, &search_q)),
+            width_mode,
+        );
     }
 
     fn handle_actions(
@@ -90,7 +104,9 @@ impl AgentContainerAdapter for WorkspaceFilesAdapter {
         workbench: &SharedAgentWorkbench,
         records: Vec<ContentActionRecord>,
     ) {
-        let Some(ws) = workbench.workspace_binding() else {
+        let Some(ws) =
+            current_workspace(workbench).filter(|ws| self.displayed.ptr_eq(&Arc::downgrade(ws)))
+        else {
             return;
         };
         let selected = ws.selected_file();
@@ -157,13 +173,18 @@ pub struct WorkspaceFilesContainer;
 
 impl WorkspaceFilesContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
-        let title = workbench.locale().text("Files", "文件");
+        let locale = workbench.locale();
+        let title = locale.text("Files", "文件");
+        let surface = WorkspaceFilesSurface::localized(locale);
         let mut container = ManagedAgentContainer::build_local(
             id,
             FILES_SHELL_ID,
-            WorkspaceFilesSurface::build_content(),
+            surface.content(),
             workbench,
-            WorkspaceFilesAdapter::new(),
+            WorkspaceFilesAdapter {
+                surface,
+                displayed: Weak::new(),
+            },
             false,
         )?;
         container.with_host(&mut WorkspaceFilesSurface::bind_context_menu);
