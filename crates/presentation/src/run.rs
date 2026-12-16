@@ -4,12 +4,41 @@ use serde_json::Value;
 use tekes_agent_session::{ConnectionState, MemoryProjectionStore};
 
 const HISTORY_ACCESS_KEY: &str = "historyAccess";
-const READ_ONLY_HISTORY_MESSAGE: &str = "历史只读：旧会话未保存工具目录，不能继续运行或修改。";
 
-/// Returns true when a session carries an explicit historical-access marker.
-/// Any malformed or unknown marker fails closed as read-only. The server still
-/// owns authorization; this only keeps shared controls from offering writes.
-fn historical_read_only(session: &tekes_agent_session::SessionProjection) -> Option<String> {
+/// Language-neutral reason why a historical session is projected as read-only.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum ReadOnlyHistoryReason {
+    LegacyToolCatalogUnavailable,
+    InvalidAccessMarker,
+}
+
+impl ReadOnlyHistoryReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::LegacyToolCatalogUnavailable => "legacy-tool-catalog-unavailable",
+            Self::InvalidAccessMarker => "invalid-access-marker",
+        }
+    }
+
+    pub const fn default_message(self) -> &'static str {
+        match self {
+            Self::LegacyToolCatalogUnavailable => {
+                "Read-only history: legacy session has no saved tool catalog and cannot be resumed or modified."
+            }
+            Self::InvalidAccessMarker => {
+                "Invalid history access marker; write operations are disabled to protect this session."
+            }
+        }
+    }
+}
+
+/// Returns the language-neutral read-only reason when a session carries an explicit
+/// historical-access marker. Any malformed or unknown marker fails closed as read-only.
+/// The server still owns authorization; this only keeps shared controls from offering writes.
+pub fn historical_read_only_reason(
+    session: &tekes_agent_session::SessionProjection,
+) -> Option<ReadOnlyHistoryReason> {
     let projection = session.projections.get(HISTORY_ACCESS_KEY)?;
     let value = &projection.value;
     let digest = value.get("sourceDigest").and_then(Value::as_str);
@@ -27,9 +56,9 @@ fn historical_read_only(session: &tekes_agent_session::SessionProjection) -> Opt
             && digest_valid
     });
     Some(if expected {
-        READ_ONLY_HISTORY_MESSAGE.to_owned()
+        ReadOnlyHistoryReason::LegacyToolCatalogUnavailable
     } else {
-        "历史访问标记无效；为保护会话，已禁用写操作。".to_owned()
+        ReadOnlyHistoryReason::InvalidAccessMarker
     })
 }
 
@@ -50,13 +79,27 @@ pub struct ConnectionPresentation {
     pub can_submit: bool,
     pub history_is_stale: bool,
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_reason: Option<ReadOnlyHistoryReason>,
 }
 impl ConnectionPresentation {
     pub fn read(store: &MemoryProjectionStore, session: Option<&str>, was_connected: bool) -> Self {
+        Self::read_with_formatter(store, session, was_connected, |reason| {
+            reason.default_message().to_owned()
+        })
+    }
+
+    pub fn read_with_formatter(
+        store: &MemoryProjectionStore,
+        session: Option<&str>,
+        was_connected: bool,
+        format_read_only: impl FnOnce(ReadOnlyHistoryReason) -> String,
+    ) -> Self {
         let requires_session = session.is_some();
         let session = session.and_then(|id| store.sessions.get(id));
         let session_error = session.and_then(|s| s.journal_error.clone());
-        let read_only_message = session.and_then(historical_read_only);
+        let read_only_reason = session.and_then(historical_read_only_reason);
+        let read_only_message = read_only_reason.map(format_read_only);
         let phase = match &store.connection {
             ConnectionState::Connecting if was_connected => ConnectionPhase::Reconnecting,
             ConnectionState::Connecting => ConnectionPhase::Connecting,
@@ -67,14 +110,15 @@ impl ConnectionPresentation {
         };
         let message = match &store.connection {
             ConnectionState::Failed(error) => Some(error.clone()),
-            _ => session_error.or(read_only_message.clone()),
+            _ => session_error.or(read_only_message),
         };
         let fresh = phase == ConnectionPhase::Connected
             && (!requires_session || session.is_some_and(|s| s.journal_ready));
         Self {
-            can_submit: fresh && read_only_message.is_none(),
+            can_submit: fresh && read_only_reason.is_none(),
             history_is_stale: !fresh,
             message,
+            read_only_reason,
             phase,
         }
     }
@@ -106,6 +150,8 @@ pub struct RunPresentation {
     pub queue: Vec<Value>,
     pub jobs: Vec<Value>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_reason: Option<ReadOnlyHistoryReason>,
 }
 impl RunPresentation {
     /// Availability is projected from current authority; reply dispatch still
@@ -119,15 +165,31 @@ impl RunPresentation {
     }
 
     pub fn read(store: &MemoryProjectionStore, scope: &RunScope, was_connected: bool) -> Self {
-        let connection =
-            ConnectionPresentation::read(store, Some(&scope.session_id), was_connected);
+        Self::read_with_formatter(store, scope, was_connected, |reason| {
+            reason.default_message().to_owned()
+        })
+    }
+
+    pub fn read_with_formatter(
+        store: &MemoryProjectionStore,
+        scope: &RunScope,
+        was_connected: bool,
+        format_read_only: impl Fn(ReadOnlyHistoryReason) -> String,
+    ) -> Self {
+        let connection = ConnectionPresentation::read_with_formatter(
+            store,
+            Some(&scope.session_id),
+            was_connected,
+            &format_read_only,
+        );
         let session = store.sessions.get(&scope.session_id);
         let status = session
             .and_then(|s| s.summary.as_ref())
             .and_then(|s| s["status"].as_str());
         let archived =
             store.archived_session_ids.contains(&scope.session_id) || status == Some("archived");
-        let historical_read_only = session.and_then(historical_read_only);
+        let read_only_reason = session.and_then(historical_read_only_reason);
+        let historical_read_only = read_only_reason.map(&format_read_only);
         let control_available = scope.endpoint_id == store.endpoint_id
             && session.is_some()
             && store.connection == ConnectionState::Ready
@@ -231,6 +293,7 @@ impl RunPresentation {
                 .and_then(|s| s.agent_error.clone())
                 .or(historical_read_only)
                 .or_else(|| session.and_then(|s| s.journal_error.clone())),
+            read_only_reason,
         }
     }
 }

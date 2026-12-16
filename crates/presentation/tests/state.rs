@@ -597,12 +597,17 @@ fn legacy_history_is_readable_but_shared_presentation_blocks_writes() {
     let run = RunPresentation::read(&authority, &scope("a"), true);
     assert_eq!(run.connection.phase, ConnectionPhase::Connected);
     assert!(!run.connection.history_is_stale);
-    assert!(
-        run.connection
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("历史只读")
+    assert_eq!(
+        run.connection.read_only_reason,
+        Some(ReadOnlyHistoryReason::LegacyToolCatalogUnavailable)
+    );
+    assert_eq!(
+        run.read_only_reason,
+        Some(ReadOnlyHistoryReason::LegacyToolCatalogUnavailable)
+    );
+    assert_eq!(
+        run.connection.message.as_deref(),
+        Some(ReadOnlyHistoryReason::LegacyToolCatalogUnavailable.default_message())
     );
     assert_eq!(run.phase, RunPhase::Unavailable);
     assert!(!run.can_submit);
@@ -610,7 +615,10 @@ fn legacy_history_is_readable_but_shared_presentation_blocks_writes() {
     assert!(run.actionables.is_empty());
     assert!(run.queue.is_empty());
     assert!(run.jobs.is_empty());
-    assert!(run.error.as_deref().unwrap().contains("历史只读"));
+    assert_eq!(
+        run.error.as_deref(),
+        Some(ReadOnlyHistoryReason::LegacyToolCatalogUnavailable.default_message())
+    );
 
     let transcript =
         TranscriptSnapshot::read(&scope("a"), authority.sessions.get("a").unwrap()).unwrap();
@@ -634,12 +642,17 @@ fn malformed_historical_access_marker_fails_closed_without_marking_history_stale
     assert_eq!(run.connection.phase, ConnectionPhase::Connected);
     assert!(!run.connection.history_is_stale);
     assert!(!run.can_submit);
-    assert!(
-        run.connection
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("标记无效")
+    assert_eq!(
+        run.connection.read_only_reason,
+        Some(ReadOnlyHistoryReason::InvalidAccessMarker)
+    );
+    assert_eq!(
+        run.read_only_reason,
+        Some(ReadOnlyHistoryReason::InvalidAccessMarker)
+    );
+    assert_eq!(
+        run.connection.message.as_deref(),
+        Some(ReadOnlyHistoryReason::InvalidAccessMarker.default_message())
     );
 }
 
