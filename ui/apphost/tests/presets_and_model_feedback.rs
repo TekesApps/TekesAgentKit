@@ -817,19 +817,19 @@ fn existing_session_displays_locked_preset_and_ignores_toolbar_edits() {
 
     let extract_preset_item = |wb: &SharedAgentWorkbench| {
         let items = AgentRunContainer::build_toolbar_items(wb);
-        match &items[0] {
+        assert_eq!(items.len(), 4);
+        match &items[2] {
             LocalToolbarItem::Group(group) => {
                 assert_eq!(group.id, RUN_TOOLBAR_SETUP_GROUP_ID);
-                assert_eq!(group.items.len(), 5);
-                match &group.items[4] {
-                    LocalToolbarItem::Menu(m) => {
-                        assert_eq!(m.id, RUN_TOOLBAR_SESSION_PRESET_CMD);
-                        m.clone()
-                    }
-                    other => panic!("expected preset menu, got {other:?}"),
-                }
             }
-            other => panic!("expected group, got {other:?}"),
+            other => panic!("expected model/effort group, got {other:?}"),
+        }
+        match &items[3] {
+            LocalToolbarItem::Menu(m) => {
+                assert_eq!(m.id, RUN_TOOLBAR_SESSION_PRESET_CMD);
+                m.clone()
+            }
+            other => panic!("expected standalone preset menu, got {other:?}"),
         }
     };
 
@@ -993,8 +993,9 @@ fn switching_to_a_model_without_reasoning_removes_effort_but_keeps_the_preset_me
     for (model, supports_effort) in [("gpt-5", true), ("plain", false), ("gpt-5-mini", true)] {
         assert!(run.select_provider_and_model(Some("p1"), model));
         let items = AgentRunContainer::build_toolbar_items(&wb);
-        let LocalToolbarItem::Group(group) = &items[0] else {
-            panic!("expected setup group")
+        assert_eq!(items.len(), 4);
+        let LocalToolbarItem::Group(group) = &items[2] else {
+            panic!("expected model/effort group")
         };
         assert_eq!(
             group
@@ -1003,10 +1004,7 @@ fn switching_to_a_model_without_reasoning_removes_effort_but_keeps_the_preset_me
                 .any(|item| item.id() == RUN_TOOLBAR_EFFORT_CMD),
             supports_effort
         );
-        assert_eq!(
-            group.items.last().unwrap().id(),
-            RUN_TOOLBAR_SESSION_PRESET_CMD
-        );
+        assert_eq!(items.last().unwrap().id(), RUN_TOOLBAR_SESSION_PRESET_CMD);
     }
 }
 
@@ -1021,20 +1019,22 @@ fn disabled_session_preset_control_keeps_legacy_four_item_toolbar() {
     );
     assert!(!wb.shows_session_preset_control());
     let items = AgentRunContainer::build_toolbar_items(&wb);
-    match &items[0] {
+    assert_eq!(items.len(), 3);
+    match &items[2] {
         LocalToolbarItem::Group(group) => {
-            assert_eq!(group.items.len(), 4);
+            assert_eq!(group.items.len(), 2);
             // This endpoint supplies neither models nor an effort catalog.
-            for item in &group.items[2..] {
+            for item in &group.items {
                 let LocalToolbarItem::Menu(menu) = item else {
                     panic!("expected setup menu")
                 };
                 assert!(!menu.enabled);
+                assert!(!menu.dropdown_indicator);
                 assert!(menu.entries.is_empty());
                 assert!(matches!(menu.title.as_str(), "Model" | "Effort"));
             }
         }
-        other => panic!("expected group, got {other:?}"),
+        other => panic!("expected model/effort group, got {other:?}"),
     }
 }
 
@@ -1325,10 +1325,8 @@ fn draft_harness_routes_only_the_captured_input_and_local_bytes_to_the_chosen_en
     assert_eq!(source.selected_harness(), "Tekes");
     assert_eq!(source.draft_snapshot(), original);
     let items = AgentRunContainer::build_toolbar_items(&wb);
-    let LocalToolbarItem::Group(group) = &items[0] else {
-        panic!("setup group")
-    };
-    let LocalToolbarItem::Menu(menu) = &group.items[0] else {
+    assert_eq!(items.len(), 1);
+    let LocalToolbarItem::Menu(menu) = &items[0] else {
         panic!("harness menu")
     };
     assert!(
@@ -1337,7 +1335,6 @@ fn draft_harness_routes_only_the_captured_input_and_local_bytes_to_the_chosen_en
         )
     );
 
-    assert_eq!(group.items.len(), 1);
     assert!(menu.title.contains("Pi · "));
     let approval = source.selected_approval_value();
     let model = source.selected_model();
