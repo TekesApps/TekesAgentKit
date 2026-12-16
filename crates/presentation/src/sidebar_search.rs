@@ -31,6 +31,33 @@ pub enum SidebarSearchPhase {
         retryable: bool,
     },
 }
+/// Language-neutral reason why sidebar body search fell back or failed.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum SidebarSearchFallbackReason {
+    EndpointUnavailable,
+    SearchUnsupported,
+    RemoteFailed,
+}
+
+impl SidebarSearchFallbackReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::EndpointUnavailable => "endpoint-unavailable",
+            Self::SearchUnsupported => "search-unsupported",
+            Self::RemoteFailed => "remote-failed",
+        }
+    }
+
+    pub const fn default_message(self) -> &'static str {
+        match self {
+            Self::EndpointUnavailable => "Search connection is not ready",
+            Self::SearchUnsupported => "This connection does not support session content search",
+            Self::RemoteFailed => "Session content search failed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarSearchInput {
@@ -39,6 +66,8 @@ pub struct SidebarSearchInput {
     /// None means search was cleared. No result or callback survives clearing.
     pub key: Option<SidebarSearchKey>,
     pub phase: SidebarSearchPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<SidebarSearchFallbackReason>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -72,18 +101,28 @@ pub struct SidebarSearchPublication {
     pub unresolved: Vec<SessionAddress>,
     pub result: Option<SessionSearchResults>,
 }
+impl SidebarSearchPublication {
+    pub fn fallback_reason(&self) -> Option<SidebarSearchFallbackReason> {
+        self.input.fallback_reason
+    }
+}
 /// Product copy is supplied by the host without moving query policy there.
 #[derive(Clone, Debug)]
 pub struct SidebarSearchMessages {
     pub unavailable: String,
     pub unsupported: String,
 }
+impl SidebarSearchMessages {
+    pub fn with_formatter(format: impl Fn(SidebarSearchFallbackReason) -> String) -> Self {
+        Self {
+            unavailable: format(SidebarSearchFallbackReason::EndpointUnavailable),
+            unsupported: format(SidebarSearchFallbackReason::SearchUnsupported),
+        }
+    }
+}
 impl Default for SidebarSearchMessages {
     fn default() -> Self {
-        Self {
-            unavailable: "搜索连接尚未就绪".into(),
-            unsupported: "此连接不支持会话内容搜索".into(),
-        }
+        Self::with_formatter(|reason| reason.default_message().to_owned())
     }
 }
 struct State {
@@ -137,6 +176,7 @@ impl SidebarSearchController {
                 revision: 1,
                 key: None,
                 phase: SidebarSearchPhase::Idle,
+                fallback_reason: None,
             },
             query: String::new(),
             hits: vec![],
@@ -218,6 +258,7 @@ impl Drop for SidebarSearchController {
                     revision,
                     key: None,
                     phase: SidebarSearchPhase::Idle,
+                    fallback_reason: None,
                 },
                 query: String::new(),
                 hits: vec![],
@@ -284,22 +325,28 @@ impl Inner {
             generation,
             query: query.clone(),
         });
-        let phase = if key.is_none() {
-            SidebarSearchPhase::Idle
+        let (phase, fallback_reason) = if key.is_none() {
+            (SidebarSearchPhase::Idle, None)
         } else if !source.ready {
-            SidebarSearchPhase::Failed {
-                message: this.messages.unavailable.clone(),
-                has_more: false,
-                retryable: false,
-            }
+            (
+                SidebarSearchPhase::Failed {
+                    message: this.messages.unavailable.clone(),
+                    has_more: false,
+                    retryable: false,
+                },
+                Some(SidebarSearchFallbackReason::EndpointUnavailable),
+            )
         } else if !source.supported {
-            SidebarSearchPhase::Failed {
-                message: this.messages.unsupported.clone(),
-                has_more: false,
-                retryable: false,
-            }
+            (
+                SidebarSearchPhase::Failed {
+                    message: this.messages.unsupported.clone(),
+                    has_more: false,
+                    retryable: false,
+                },
+                Some(SidebarSearchFallbackReason::SearchUnsupported),
+            )
         } else {
-            SidebarSearchPhase::Searching
+            (SidebarSearchPhase::Searching, None)
         };
         if let Some(worker) = state.worker.take() {
             worker.abort();
@@ -312,6 +359,7 @@ impl Inner {
                 revision,
                 key: key.clone(),
                 phase,
+                fallback_reason,
             },
             query,
             hits: vec![],
@@ -426,6 +474,7 @@ impl Inner {
                 publication.input.phase = SidebarSearchPhase::Complete {
                     has_more: result.has_more,
                 };
+                publication.input.fallback_reason = None;
                 publication.result = Some(result);
             }
             Err(error) => {
@@ -433,7 +482,8 @@ impl Inner {
                     message: error.to_string(),
                     has_more: false,
                     retryable: true,
-                }
+                };
+                publication.input.fallback_reason = Some(SidebarSearchFallbackReason::RemoteFailed);
             }
         }
         let publication = Arc::new(publication);
