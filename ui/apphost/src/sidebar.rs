@@ -11,8 +11,8 @@ use tekes_agent_components_ui::{
 };
 use tekes_agent_contract::SessionAddress;
 use tekes_agent_presentation::{
-    SidebarEndpointSource, SidebarPreferences, SidebarProjection, SidebarWorkspaceEntry,
-    project_sidebar_with_workspaces,
+    SidebarEndpointSource, SidebarPreferences, SidebarProjection, SidebarSearchFallbackReason,
+    SidebarWorkspaceEntry, project_sidebar_with_workspaces,
 };
 use tekes_agent_session::ConnectionState;
 use tekes_ui_app_host::LocalContainer;
@@ -111,6 +111,28 @@ impl SidebarAdapter {
     }
 }
 
+fn format_search_retry_message(
+    locale: crate::AgentLocale,
+    reason: Option<SidebarSearchFallbackReason>,
+    raw_message: &str,
+) -> String {
+    match reason {
+        Some(SidebarSearchFallbackReason::EndpointUnavailable) => locale
+            .text(
+                "Endpoint offline — filtering titles & folders locally",
+                "端点已离线 — 仅在本地筛选标题和目录",
+            )
+            .to_owned(),
+        Some(SidebarSearchFallbackReason::SearchUnsupported) => locale
+            .text(
+                "Body search unavailable on this endpoint — filtering titles & folders locally",
+                "此端点不支持正文搜索 — 仅在本地筛选标题和目录",
+            )
+            .to_owned(),
+        Some(SidebarSearchFallbackReason::RemoteFailed) | None => raw_message.to_owned(),
+    }
+}
+
 impl AgentContainerAdapter for SidebarAdapter {
     fn sync_from_workbench(
         &mut self,
@@ -118,11 +140,15 @@ impl AgentContainerAdapter for SidebarAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
+        self.surface.set_brand_name(workbench.brand_name());
+        self.surface
+            .set_show_brand_header(workbench.show_brand_header());
         let selected_session = workbench.active_session().or_else(|| {
             workbench
                 .run_binding()
                 .and_then(|r| r.active_session_address())
         });
+        let locale = workbench.locale();
         let (view_model, search_status) = if let Some(sidebar_binding) = workbench.sidebar_binding()
         {
             let status = sidebar_binding
@@ -137,7 +163,11 @@ impl AgentContainerAdapter for SidebarAdapter {
                         .map(|t| SidebarSearchRetryTargetModel {
                             endpoint_id: t.endpoint_id,
                             endpoint_label: t.endpoint_label,
-                            message: t.message,
+                            message: format_search_retry_message(
+                                locale,
+                                t.fallback_reason,
+                                &t.message,
+                            ),
                             key: t.key,
                         })
                         .collect(),
@@ -393,5 +423,73 @@ impl SessionSidebarContainer {
         Ok(container
             .switcher_icon("tekes-side-bar")
             .content_padding(0.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tekes_agent_components_ui::SIDEBAR_BRAND_LABEL_ID;
+    use tekes_ui_controls::composition::TextContent;
+
+    #[test]
+    fn sidebar_adapter_syncs_brand_header_and_localized_search_fallback_messages() {
+        let wb = SharedAgentWorkbench::new();
+        wb.set_locale(crate::AgentLocale::ZhHans);
+        assert_eq!(wb.brand_name(), None);
+        assert!(wb.show_brand_header());
+
+        let msg = format_search_retry_message(
+            wb.locale(),
+            Some(SidebarSearchFallbackReason::EndpointUnavailable),
+            "raw",
+        );
+        assert!(msg.contains("端点已离线"));
+        let msg_raw = format_search_retry_message(
+            wb.locale(),
+            Some(SidebarSearchFallbackReason::RemoteFailed),
+            "custom error",
+        );
+        assert_eq!(msg_raw, "custom error");
+
+        let mut surface = SidebarSurface::localized(wb.locale());
+        let mut host = ContentHost::new(surface.content()).unwrap();
+        assert_eq!(
+            host.get(SIDEBAR_BRAND_LABEL_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "对话"
+        );
+        wb.set_brand_name(Some("Acme".to_owned()));
+        surface.set_brand_name(wb.brand_name());
+        surface.set_show_brand_header(wb.show_brand_header());
+        let empty = project_sidebar_with_workspaces(
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &SidebarPreferences::default(),
+            "",
+            0,
+        );
+        let vm = SidebarViewModel {
+            projection: empty,
+            selected_session: None,
+            show_endpoint_badges: false,
+        };
+        surface.sync(&mut host, &vm, ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            host.get(SIDEBAR_BRAND_LABEL_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "Acme"
+        );
+        wb.set_show_brand_header(false);
+        surface.set_show_brand_header(wb.show_brand_header());
+        surface.sync(&mut host, &vm, ResponsiveWidthMode::Expanded);
+        assert!(host.get(SIDEBAR_BRAND_LABEL_ID).is_none());
     }
 }

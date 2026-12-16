@@ -11,7 +11,7 @@ use tekes_agent_components_ui::{
     RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID, ResponsiveWidthMode, TRANSCRIPT_ROOT_ID,
     TranscriptIntent, TranscriptSurface,
 };
-use tekes_agent_presentation::{ActionablePrompt, ComposerDestination};
+use tekes_agent_presentation::{ActionableApprovalLabels, ActionablePrompt, ComposerDestination};
 use tekes_agent_ui_bindings::{
     AVAILABLE_HARNESSES, ArtifactOpenRequest, ChildRunOpenRequest, RunWorkbenchBinding,
     SessionPresetCatalogStatus,
@@ -130,6 +130,13 @@ impl AgentRunAdapter {
         } else {
             workbench.notify_wakes();
         }
+    }
+}
+
+fn approval_labels(locale: crate::AgentLocale) -> ActionableApprovalLabels {
+    ActionableApprovalLabels {
+        deny: locale.text("Deny", "拒绝").to_owned(),
+        allow_once: locale.text("Allow once", "仅允许一次").to_owned(),
     }
 }
 
@@ -294,7 +301,8 @@ impl AgentContainerAdapter for AgentRunAdapter {
             );
             self.transcript
                 .set_default_expand_thinking(workbench.expand_thinking_default());
-            let actionables: Vec<ActionablePrompt> = run.actionables_for(&snapshot);
+            let actionables: Vec<ActionablePrompt> =
+                run.actionables_for_with_labels(&snapshot, &approval_labels(workbench.locale()));
             self.transcript
                 .sync(host, &snapshot, &actionables, width_mode);
             self.try_apply_pending_turn_reveal(host, workbench);
@@ -381,6 +389,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
                 workbench.accepts_attachments(),
                 run.attachment_statuses(&snapshot.draft),
             );
+            self.composer.set_brand_name(workbench.brand_name());
             self.composer
                 .set_format_composer_text(workbench.format_composer_text());
             self.composer
@@ -488,7 +497,10 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         revision,
                         choice_index,
                     } => {
-                        let actionables = run.actionables_for(&snapshot);
+                        let actionables = run.actionables_for_with_labels(
+                            &snapshot,
+                            &approval_labels(workbench.locale()),
+                        );
                         if let Some(prompt) = actionables.iter().find(|p| {
                             p.scope() == &scope
                                 && p.id() == actionable_id

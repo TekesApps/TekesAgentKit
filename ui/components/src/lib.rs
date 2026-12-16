@@ -1206,6 +1206,7 @@ pub(crate) mod test_support {
                 can_submit: true,
                 history_is_stale: false,
                 message: None,
+                read_only_reason: None,
             },
             run: None,
             transcript: TranscriptSnapshot::default(),

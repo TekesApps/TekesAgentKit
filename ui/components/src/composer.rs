@@ -1797,6 +1797,7 @@ mod tests {
                 can_submit: true,
                 history_is_stale: false,
                 message: None,
+                read_only_reason: None,
             },
             can_submit: true,
             can_cancel: true,
@@ -1805,6 +1806,7 @@ mod tests {
             queue: Vec::new(),
             jobs: Vec::new(),
             error: None,
+            read_only_reason: None,
         });
         surface.sync(&mut host, &running_snapshot, ResponsiveWidthMode::Expanded);
         let (_, running_text) = render_host(&mut host, 920.0, 320.0);

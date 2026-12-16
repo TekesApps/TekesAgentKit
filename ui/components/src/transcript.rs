@@ -1199,12 +1199,23 @@ impl TranscriptSurface {
                             "请先在设置中配置智能体，再开始对话。",
                         )
                         .to_owned(),
-                    action: Some(self.locale.text("Open Settings", "打开设置").to_owned()),
+                    action: None,
                 },
-                TRANSCRIPT_SETTINGS_BTN_ID,
+                TRANSCRIPT_EMPTY_STATE_PROXY_ID,
             )
             .expect("valid unconfigured EmptyStateContent");
-            children.push(Content::new(TRANSCRIPT_EMPTY_STATE_ID, empty));
+            let mut settings_btn = Button::new(self.locale.text("Open Settings", "打开设置"));
+            settings_btn.set_variant(ButtonVariant::Primary);
+            children.push(Content::new(
+                TRANSCRIPT_NOTICE_SLOT_ID,
+                StackContent::vertical(
+                    Spacing::Regular.value(),
+                    vec![
+                        Content::new(TRANSCRIPT_EMPTY_STATE_ID, empty),
+                        Content::new(TRANSCRIPT_SETTINGS_BTN_ID, settings_btn),
+                    ],
+                ),
+            ));
         } else if let Some(msg) = notice_text {
             let mut row_children =
                 vec![Content::new(TRANSCRIPT_NOTICE_TEXT_ID, secondary_text(msg))];
@@ -2851,11 +2862,12 @@ mod tests {
             .get(TRANSCRIPT_EMPTY_STATE_ID)
             .and_then(|c| c.component::<EmptyStateContent>())
             .expect("unconfigured transcript uses EmptyStateContent");
-        assert!(empty.model().action.is_some());
-        assert!(
-            host.get(TRANSCRIPT_SETTINGS_BTN_ID).is_some(),
-            "ActionProxy keeps TRANSCRIPT_SETTINGS_BTN_ID"
-        );
+        assert!(empty.model().action.is_none());
+        let settings_btn = host
+            .get(TRANSCRIPT_SETTINGS_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("unconfigured setup mounts Primary Button for Open Settings");
+        assert_eq!(settings_btn.variant(), ButtonVariant::Primary);
     }
 
     #[test]

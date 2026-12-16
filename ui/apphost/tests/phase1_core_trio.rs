@@ -1601,8 +1601,8 @@ fn conversation_and_composer_share_swift_widths_even_when_compact() {
             let send = host.get(COMPOSER_SEND_BTN_ID).unwrap().frame();
             let add = host.get(COMPOSER_ATTACH_BTN_ID).unwrap().frame();
             let card = host.get(COMPOSER_CARD_ID).unwrap().frame();
-            assert!(editor.size.width > 0.0 && editor.max_x() <= send.min_x());
-            assert!(send.max_x() <= add.min_x() && add.max_x() <= card.max_x());
+            assert!(editor.size.width > 0.0 && editor.max_x() <= add.min_x());
+            assert!(add.max_x() <= send.min_x() && send.max_x() <= card.max_x());
             for action in [send, add] {
                 assert!(
                     action.size.width >= 28.0 && action.size.height >= 28.0,
@@ -1741,7 +1741,7 @@ async fn chinese_clean_start_localizes_mounted_actions_and_preserves_project_nam
         let mut run = AgentRunContainer::build("run", wb.clone()).unwrap();
         run.with_host(&mut |host| {
             let labels = render(host, 720.0);
-            assert!(labels.contains("告诉 Tekes 你想做什么…"), "{labels:?}");
+            assert!(labels.contains("输入你想做什么…"), "{labels:?}");
             for expected in ["输入消息", "打开设置", "发送"] {
                 assert!(
                     host.semantics()
@@ -1760,6 +1760,12 @@ async fn chinese_clean_start_localizes_mounted_actions_and_preserves_project_nam
             );
         });
     }
+    wb.set_brand_name(Some("Tekes".to_owned()));
+    let mut branded_run = AgentRunContainer::build("run-branded", wb.clone()).unwrap();
+    branded_run.with_host(&mut |host| {
+        let labels = render(host, 720.0);
+        assert!(labels.contains("告诉 Tekes 你想做什么…"), "{labels:?}");
+    });
 }
 
 #[test]

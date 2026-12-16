@@ -15,11 +15,11 @@ use tekes_agent_contract::{
     SessionPresetDescription, SessionPresetLayer, SessionPresetResolution,
 };
 use tekes_agent_presentation::{
-    ActionablePrompt, ComposerArtifact, ComposerDestination, ComposerDraft, HarnessArchivedHint,
-    PreparedSubmission, RunController, RunScope, RunSnapshot, SidebarEndpointSource,
-    SidebarPreferences, SidebarProjection, SubmissionPreparation, SummaryFacts, ThreadPreferences,
-    TranscriptDocument, canonical_session_title, normalize_timestamp_ms, project_sidebar,
-    thread_activity,
+    ActionableApprovalLabels, ActionablePrompt, ComposerArtifact, ComposerDestination,
+    ComposerDraft, HarnessArchivedHint, PreparedSubmission, RunController, RunScope, RunSnapshot,
+    SidebarEndpointSource, SidebarPreferences, SidebarProjection, SubmissionPreparation,
+    SummaryFacts, ThreadPreferences, TranscriptDocument, canonical_session_title,
+    normalize_timestamp_ms, project_sidebar, thread_activity,
 };
 use tekes_agent_session::{
     ConnectionState, MemoryProjectionStore, SessionHistoryLease, SessionProjection, SessionRuntime,
@@ -4116,12 +4116,22 @@ impl RunWorkbenchBinding {
     }
 
     pub fn actionables_for(&self, snapshot: &RunSnapshot) -> Vec<ActionablePrompt> {
+        self.actionables_for_with_labels(snapshot, &ActionableApprovalLabels::default())
+    }
+
+    pub fn actionables_for_with_labels(
+        &self,
+        snapshot: &RunSnapshot,
+        labels: &ActionableApprovalLabels,
+    ) -> Vec<ActionablePrompt> {
         let Some(run) = snapshot.run.as_ref() else {
             return Vec::new();
         };
         run.actionables
             .iter()
-            .filter_map(|raw| ActionablePrompt::read(run.scope.clone(), raw.clone()).ok())
+            .filter_map(|raw| {
+                ActionablePrompt::read_with_labels(run.scope.clone(), raw.clone(), labels).ok()
+            })
             .collect()
     }
 

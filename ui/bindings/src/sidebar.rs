@@ -11,8 +11,9 @@ use tekes_agent_contract::{SessionAddress, ThreadActionHost, ThreadActionRequest
 use tekes_agent_presentation::{
     SidebarEndpointSource, SidebarGroupBy, SidebarGroupKey, SidebarPreferenceChange,
     SidebarPreferences, SidebarProjection, SidebarSearchAugmentation, SidebarSearchController,
-    SidebarSearchIntent, SidebarSearchKey, SidebarSearchMessages, SidebarSearchPhase, SidebarSort,
-    SidebarWorkspaceEntry, ThreadPreferences, project_sidebar_with_search,
+    SidebarSearchFallbackReason, SidebarSearchIntent, SidebarSearchKey, SidebarSearchMessages,
+    SidebarSearchPhase, SidebarSort, SidebarWorkspaceEntry, ThreadPreferences,
+    project_sidebar_with_search,
 };
 use tekes_agent_session::{ConnectionState, ProjectionSubscription, SessionRuntime};
 use tokio::runtime::Handle;
@@ -25,6 +26,7 @@ pub struct SidebarSearchRetryTarget {
     pub endpoint_id: String,
     pub endpoint_label: String,
     pub message: String,
+    pub fallback_reason: Option<SidebarSearchFallbackReason>,
     pub key: SidebarSearchKey,
 }
 
@@ -576,6 +578,7 @@ impl SidebarWorkbenchBinding {
                                 endpoint_id: ep.endpoint_id,
                                 endpoint_label: ep.endpoint_label,
                                 message: message.clone(),
+                                fallback_reason: snapshot.fallback_reason(),
                                 key,
                             });
                         }
