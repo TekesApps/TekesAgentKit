@@ -103,6 +103,8 @@ pub const COMPOSER_DRAFT_PRESET_LABEL_ID: ComponentId = ComponentId(431);
 pub const COMPOSER_DRAFT_PRESET_MENU_ID: ComponentId = ComponentId(432);
 pub const COMPOSER_DRAFT_PRESET_STATUS_ID: ComponentId = ComponentId(433);
 pub const COMPOSER_DRAFT_PRESET_REFRESH_BTN_ID: ComponentId = ComponentId(434);
+pub const COMPOSER_ATTACH_ICON_ID: ComponentId = ComponentId(490);
+pub const COMPOSER_SEND_ICON_ID: ComponentId = ComponentId(491);
 pub const COMPOSER_CHIP_BASE: u64 = 450;
 
 // Sidebar surface: 600..=699 (+ passive rows 10_000+, row decor 50_000+)
@@ -208,6 +210,8 @@ pub const FILES_STATUS_RETRY_BTN_ID: ComponentId = ComponentId(1119);
 pub const FILES_FOOTER_TEXT_ID: ComponentId = ComponentId(1120);
 pub const FILES_BODY_SLOT_ID: ComponentId = ComponentId(1121);
 pub const FILES_STATUS_STACK_ID: ComponentId = ComponentId(1122);
+pub const FILES_EMPTY_STATE_ID: ComponentId = ComponentId(1123);
+pub const FILES_EMPTY_ACTION_ID: ComponentId = ComponentId(1124);
 pub const FILES_ROW_BASE: u64 = 30_000;
 pub const FILES_ROW_DECOR_BASE: u64 = 70_000;
 
