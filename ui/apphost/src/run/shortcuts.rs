@@ -18,6 +18,7 @@ pub(super) struct Palette {
     rows: Vec<Row>,
     selected: Option<usize>,
     focus_search: bool,
+    pending_key: Option<PaletteKey>,
     recent: Vec<String>,
 }
 
@@ -38,6 +39,7 @@ impl Palette {
         self.lookup = None;
         self.workspace = None;
         self.focus_search = false;
+        self.pending_key = None;
         self.rows.clear();
         self.selected = None;
         ShortcutLayer::close(host, focus);
@@ -215,6 +217,42 @@ impl Palette {
         };
         ShortcutLayer::show(host, &self.rows, self.selected, load.pending > 0, status);
     }
+    pub(super) fn has_pending_work(&mut self, host: &ContentHost) -> bool {
+        if host.get(SHORTCUT_LAYER).is_none()
+            || ComposerSurface::composing(host)
+            || ShortcutLayer::search(host).is_some_and(Component::composing)
+        {
+            return false;
+        }
+        if let Some(key) = ShortcutLayer::take_key(host) {
+            self.pending_key = Some(key);
+            return true;
+        }
+        if self.pending_key.is_some() || self.focus_search {
+            return true;
+        }
+        let plus = ShortcutLayer::search(host).is_some();
+        let inline_query = if !plus && host.focused() == Some(COMPOSER_EDITOR_ID) {
+            ShortcutLayer::inline(host)
+        } else {
+            None
+        };
+        if let Some(load) = &self.lookup {
+            if load.pending > 0 {
+                return true;
+            }
+            if ShortcutLayer::search(host)
+                .is_some_and(|field| field.text() != load.request.query.text)
+            {
+                return true;
+            }
+            if !plus && self.observed.as_ref().map(|r| &r.query) != inline_query.as_ref() {
+                return true;
+            }
+            return false;
+        }
+        self.observed.is_some() || inline_query.is_some()
+    }
     pub(super) fn observe(
         &mut self,
         host: &mut ContentHost,
@@ -229,6 +267,26 @@ impl Palette {
         {
             return;
         }
+        let key = self
+            .pending_key
+            .take()
+            .or_else(|| ShortcutLayer::take_key(host));
+        let clicked = records.iter().find_map(|r| ShortcutLayer::row(host, r));
+        let plus = ShortcutLayer::search(host).is_some();
+        let inline_query = if !plus && host.focused() == Some(COMPOSER_EDITOR_ID) {
+            ShortcutLayer::inline(host)
+        } else {
+            None
+        };
+        if self.lookup.is_none()
+            && !self.focus_search
+            && key.is_none()
+            && clicked.is_none()
+            && inline_query.is_none()
+        {
+            self.observed = None;
+            return;
+        }
         let snapshot = run.run_snapshot();
         if self.focus_search
             && host
@@ -238,17 +296,9 @@ impl Palette {
             host.focus(Some(SHORTCUT_SEARCH), true);
             self.focus_search = false;
         }
-        let key = ShortcutLayer::take_key(host);
-        let clicked = records.iter().find_map(|r| ShortcutLayer::row(host, r));
-        let plus = ShortcutLayer::search(host).is_some();
-        let inline = if !plus
-            && host.focused() == Some(COMPOSER_EDITOR_ID)
-            && ComposerSurface::editor_source(host) == Some(snapshot.draft.text.as_str())
-        {
-            ShortcutLayer::inline(host).and_then(|q| ShortcutRequest::capture(&snapshot, q))
-        } else {
-            None
-        };
+        let inline = inline_query
+            .filter(|_| ComposerSurface::editor_source(host) == Some(snapshot.draft.text.as_str()))
+            .and_then(|q| ShortcutRequest::capture(&snapshot, q));
         let changed = !plus && self.observed != inline;
         if !plus {
             self.observed = inline.clone()

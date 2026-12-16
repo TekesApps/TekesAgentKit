@@ -467,10 +467,7 @@ fn full_access_requires_confirmation_for_the_original_session_or_draft() {
     run.open_initial_session("sess-a").unwrap();
     run.refresh_controls_blocking();
     let menus = AgentRunContainer::build_toolbar_items(&wb);
-    let LocalToolbarItem::Group(group) = &menus[0] else {
-        panic!("missing toolbar")
-    };
-    let LocalToolbarItem::Menu(menu) = &group.items[1] else {
+    let LocalToolbarItem::Menu(menu) = &menus[1] else {
         panic!("missing approval menu")
     };
     assert!(
