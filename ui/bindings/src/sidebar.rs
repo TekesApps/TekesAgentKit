@@ -74,6 +74,10 @@ struct SidebarBindingState {
     fallback_preferences: SidebarPreferences,
     fallback_pins: BTreeSet<SessionAddress>,
     fallback_archived: BTreeMap<String, BTreeSet<String>>,
+    pending_preferences: Option<(u64, SidebarPreferences)>,
+    pending_pins: BTreeMap<SessionAddress, (u64, bool)>,
+    pending_app_archives: BTreeMap<SessionAddress, (u64, bool)>,
+    next_pref_op_gen: u64,
     revision: u64,
 }
 
@@ -82,6 +86,7 @@ pub struct SidebarWorkbenchBinding {
     handle: Handle,
     wake: Arc<dyn UiWakeNotifier>,
     preferences_store: Option<Arc<ThreadPreferences>>,
+    pref_write_mutex: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<SidebarBindingState>>,
     _prefs_watcher: Option<JoinHandle<()>>,
 }
@@ -133,6 +138,10 @@ impl SidebarWorkbenchBinding {
             fallback_preferences: SidebarPreferences::default(),
             fallback_pins: BTreeSet::new(),
             fallback_archived: BTreeMap::new(),
+            pending_preferences: None,
+            pending_pins: BTreeMap::new(),
+            pending_app_archives: BTreeMap::new(),
+            next_pref_op_gen: 0,
             revision: 1,
         }));
 
@@ -155,6 +164,7 @@ impl SidebarWorkbenchBinding {
             handle,
             wake,
             preferences_store,
+            pref_write_mutex: Arc::new(tokio::sync::Mutex::new(())),
             state,
             _prefs_watcher: prefs_watcher,
         })
@@ -201,16 +211,21 @@ impl SidebarWorkbenchBinding {
                         let became_ready_epoch = ready && (!last_ready || epoch != last_epoch);
                         last_ready = ready;
                         last_epoch = epoch;
-                        let (query, fallback_show_archived) = {
+                        let (query, pending_show_archived, fallback_show_archived) = {
                             let mut g = state_w.lock().expect("sidebar state lock");
                             g.revision = g.revision.saturating_add(1);
-                            (g.search_query.clone(), g.fallback_preferences.show_archived)
+                            (
+                                g.search_query.clone(),
+                                g.pending_preferences.as_ref().map(|(_, p)| p.show_archived),
+                                g.fallback_preferences.show_archived,
+                            )
                         };
                         if became_ready_epoch {
-                            let show_archived =
+                            let show_archived = pending_show_archived.unwrap_or_else(|| {
                                 prefs_w.as_ref().map_or(fallback_show_archived, |p| {
                                     p.sidebar_preferences().preferences.show_archived
-                                });
+                                })
+                            });
                             if show_archived && !query.trim().is_empty() {
                                 run_w.search_archived_threads(query.trim());
                             } else {
@@ -394,14 +409,15 @@ impl SidebarWorkbenchBinding {
     }
 
     pub fn preferences(&self) -> SidebarPreferences {
+        let guard = self.state.lock().expect("sidebar state lock");
+        if let Some((_, pending)) = &guard.pending_preferences {
+            return pending.clone();
+        }
         if let Some(store) = &self.preferences_store {
+            drop(guard);
             store.sidebar_preferences().preferences
         } else {
-            self.state
-                .lock()
-                .expect("sidebar state lock")
-                .fallback_preferences
-                .clone()
+            guard.fallback_preferences.clone()
         }
     }
 
@@ -586,20 +602,84 @@ impl SidebarWorkbenchBinding {
 
     fn update_preferences(&self, update: impl FnOnce(&mut SidebarPreferences)) {
         if let Some(store) = &self.preferences_store {
-            let expected = store.sidebar_preferences();
-            let mut next = expected.preferences.clone();
-            update(&mut next);
-            if next != expected.preferences {
-                let _ = store.set_sidebar_preferences(&SidebarPreferenceChange {
-                    expected,
-                    value: next,
+            let spawn_info = {
+                let mut guard = self.state.lock().expect("sidebar state lock");
+                let current = guard
+                    .pending_preferences
+                    .as_ref()
+                    .map(|(_, prefs)| prefs.clone())
+                    .unwrap_or_else(|| store.sidebar_preferences().preferences);
+                let mut next = current.clone();
+                update(&mut next);
+                if next != current {
+                    guard.next_pref_op_gen = guard.next_pref_op_gen.saturating_add(1);
+                    let op_gen = guard.next_pref_op_gen;
+                    guard.pending_preferences = Some((op_gen, next.clone()));
+                    guard.revision = guard.revision.saturating_add(1);
+                    Some((op_gen, next))
+                } else {
+                    guard.revision = guard.revision.saturating_add(1);
+                    None
+                }
+            };
+            self.wake.wake();
+            if let Some((op_gen, next)) = spawn_info {
+                let store = Arc::clone(store);
+                let state = Arc::clone(&self.state);
+                let wake = Arc::clone(&self.wake);
+                let write_mutex = Arc::clone(&self.pref_write_mutex);
+                self.handle.spawn(async move {
+                    let _write_guard = write_mutex.lock().await;
+                    let still_current = state
+                        .lock()
+                        .expect("sidebar state lock")
+                        .pending_preferences
+                        .as_ref()
+                        .is_some_and(|(g, _)| *g == op_gen);
+                    if !still_current {
+                        return;
+                    }
+                    let store_for_blocking = Arc::clone(&store);
+                    let next_for_blocking = next.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let expected = store_for_blocking.sidebar_preferences();
+                        if expected.preferences != next_for_blocking {
+                            let _ = store_for_blocking.set_sidebar_preferences(
+                                &SidebarPreferenceChange {
+                                    expected,
+                                    value: next_for_blocking,
+                                },
+                            );
+                        }
+                    })
+                    .await;
+                    let updated = {
+                        let mut guard = state.lock().expect("sidebar state lock");
+                        if guard
+                            .pending_preferences
+                            .as_ref()
+                            .is_some_and(|(g, _)| *g == op_gen)
+                        {
+                            guard.pending_preferences = None;
+                            guard.revision = guard.revision.saturating_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        wake.wake();
+                    }
                 });
             }
         } else {
-            let mut guard = self.state.lock().expect("sidebar state lock");
-            update(&mut guard.fallback_preferences);
+            {
+                let mut guard = self.state.lock().expect("sidebar state lock");
+                update(&mut guard.fallback_preferences);
+                guard.revision = guard.revision.saturating_add(1);
+            }
+            self.wake.wake();
         }
-        self.bump();
     }
 
     pub fn set_group_by(&self, group_by: SidebarGroupBy) {
@@ -634,57 +714,117 @@ impl SidebarWorkbenchBinding {
     }
 
     pub fn is_pinned(&self, address: &SessionAddress) -> bool {
+        let guard = self.state.lock().expect("sidebar state lock");
+        if let Some((_, pinned)) = guard.pending_pins.get(address) {
+            return *pinned;
+        }
         if let Some(store) = &self.preferences_store {
+            drop(guard);
             store
                 .pin_state(&address.endpoint_id, &address.session_id)
                 .is_some_and(|p| p.pinned)
         } else {
-            self.state
-                .lock()
-                .expect("sidebar state lock")
-                .fallback_pins
-                .contains(address)
+            guard.fallback_pins.contains(address)
         }
     }
 
-    fn run_thread_action(&self, endpoint_id: String, request: ThreadActionRequest) {
+    fn run_thread_action(
+        &self,
+        address: SessionAddress,
+        request: ThreadActionRequest,
+        op_gen: u64,
+        is_pin: bool,
+    ) {
         let Some(store) = self.preferences_store.as_ref().map(Arc::clone) else {
             return;
         };
         let rpc_id = format!("sidebar-pref-{}", uuid::Uuid::new_v4());
-        if Handle::try_current().is_err() {
-            let _ = self
-                .handle
-                .block_on(store.perform(&endpoint_id, &request, &rpc_id));
-            self.bump();
-        } else {
-            let state = Arc::clone(&self.state);
-            let wake = Arc::clone(&self.wake);
-            self.handle.spawn(async move {
-                let _ = store.perform(&endpoint_id, &request, &rpc_id).await;
-                {
-                    let mut guard = state.lock().expect("sidebar state lock");
-                    guard.revision = guard.revision.saturating_add(1);
+        let state = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake);
+        let write_mutex = Arc::clone(&self.pref_write_mutex);
+        self.handle.spawn(async move {
+            let _write_guard = write_mutex.lock().await;
+            let still_current = {
+                let guard = state.lock().expect("sidebar state lock");
+                if is_pin {
+                    guard
+                        .pending_pins
+                        .get(&address)
+                        .is_some_and(|(g, _)| *g == op_gen)
+                } else {
+                    guard
+                        .pending_app_archives
+                        .get(&address)
+                        .is_some_and(|(g, _)| *g == op_gen)
                 }
+            };
+            if !still_current {
+                return;
+            }
+            let _ = store.perform(&address.endpoint_id, &request, &rpc_id).await;
+            let updated = {
+                let mut guard = state.lock().expect("sidebar state lock");
+                let is_latest = if is_pin {
+                    guard
+                        .pending_pins
+                        .get(&address)
+                        .is_some_and(|(g, _)| *g == op_gen)
+                } else {
+                    guard
+                        .pending_app_archives
+                        .get(&address)
+                        .is_some_and(|(g, _)| *g == op_gen)
+                };
+                if is_latest {
+                    if is_pin {
+                        guard.pending_pins.remove(&address);
+                    } else {
+                        guard.pending_app_archives.remove(&address);
+                    }
+                    guard.revision = guard.revision.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
                 wake.wake();
-            });
-        }
+            }
+        });
     }
 
     pub fn toggle_pin(&self, address: &SessionAddress) {
-        if self.preferences_store.is_some() {
-            let action = if self.is_pinned(address) {
-                "unpin"
-            } else {
-                "pin"
+        if let Some(store) = &self.preferences_store {
+            let (action_id, op_gen) = {
+                let mut guard = self.state.lock().expect("sidebar state lock");
+                let currently_pinned = guard
+                    .pending_pins
+                    .get(address)
+                    .map(|(_, pinned)| *pinned)
+                    .unwrap_or_else(|| {
+                        store
+                            .pin_state(&address.endpoint_id, &address.session_id)
+                            .is_some_and(|p| p.pinned)
+                    });
+                let next_pinned = !currently_pinned;
+                guard.next_pref_op_gen = guard.next_pref_op_gen.saturating_add(1);
+                let op_gen = guard.next_pref_op_gen;
+                guard
+                    .pending_pins
+                    .insert(address.clone(), (op_gen, next_pinned));
+                guard.revision = guard.revision.saturating_add(1);
+                (if next_pinned { "pin" } else { "unpin" }, op_gen)
             };
+            self.wake.wake();
             self.run_thread_action(
-                address.endpoint_id.clone(),
+                address.clone(),
                 ThreadActionRequest {
                     session_id: address.session_id.clone(),
-                    action_id: action.to_owned(),
+                    action_id: action_id.to_owned(),
                     title: None,
                 },
+                op_gen,
+                true,
             );
         } else {
             {
@@ -700,13 +840,26 @@ impl SidebarWorkbenchBinding {
 
     fn set_application_archived(&self, address: &SessionAddress, archived: bool) {
         if self.preferences_store.is_some() {
+            let op_gen = {
+                let mut guard = self.state.lock().expect("sidebar state lock");
+                guard.next_pref_op_gen = guard.next_pref_op_gen.saturating_add(1);
+                let op_gen = guard.next_pref_op_gen;
+                guard
+                    .pending_app_archives
+                    .insert(address.clone(), (op_gen, archived));
+                guard.revision = guard.revision.saturating_add(1);
+                op_gen
+            };
+            self.wake.wake();
             self.run_thread_action(
-                address.endpoint_id.clone(),
+                address.clone(),
                 ThreadActionRequest {
                     session_id: address.session_id.clone(),
                     action_id: if archived { "archive" } else { "unarchive" }.to_owned(),
                     title: None,
                 },
+                op_gen,
+                false,
             );
         } else {
             {
@@ -742,17 +895,21 @@ impl SidebarWorkbenchBinding {
         let Some(run) = self.run_binding_for(&address.endpoint_id) else {
             return;
         };
-        let app_archived = if let Some(store) = &self.preferences_store {
-            store
-                .application_archive_state(&address.endpoint_id, &address.session_id)
-                .is_some_and(|s| s.archived)
-        } else {
-            self.state
-                .lock()
-                .expect("sidebar state lock")
-                .fallback_archived
-                .get(&address.endpoint_id)
-                .is_some_and(|set| set.contains(&address.session_id))
+        let app_archived = {
+            let guard = self.state.lock().expect("sidebar state lock");
+            if let Some((_, archived)) = guard.pending_app_archives.get(address) {
+                *archived
+            } else if let Some(store) = &self.preferences_store {
+                drop(guard);
+                store
+                    .application_archive_state(&address.endpoint_id, &address.session_id)
+                    .is_some_and(|s| s.archived)
+            } else {
+                guard
+                    .fallback_archived
+                    .get(&address.endpoint_id)
+                    .is_some_and(|set| set.contains(&address.session_id))
+            }
         };
         if app_archived {
             self.set_application_archived(address, false);
@@ -851,6 +1008,9 @@ impl SidebarWorkbenchBinding {
             fallback_prefs,
             fallback_pins,
             fallback_archived,
+            pending_prefs,
+            pending_pins,
+            pending_app_archives,
         ) = {
             let guard = self.state.lock().expect("sidebar state lock");
             (
@@ -861,6 +1021,9 @@ impl SidebarWorkbenchBinding {
                 guard.fallback_preferences.clone(),
                 guard.fallback_pins.clone(),
                 guard.fallback_archived.clone(),
+                guard.pending_preferences.clone(),
+                guard.pending_pins.clone(),
+                guard.pending_app_archives.clone(),
             )
         };
 
@@ -878,7 +1041,7 @@ impl SidebarWorkbenchBinding {
             }
         }
 
-        let (preferences, mut pinned_addresses, per_endpoint_archived) =
+        let (mut preferences, mut pinned_addresses, mut per_endpoint_archived) =
             if let Some(store) = &self.preferences_store {
                 let prefs = store.sidebar_preferences().preferences;
                 let pins: BTreeSet<SessionAddress> = store
@@ -902,6 +1065,25 @@ impl SidebarWorkbenchBinding {
             } else {
                 (fallback_prefs, fallback_pins, fallback_archived)
             };
+
+        if let Some((_, pending)) = pending_prefs {
+            preferences = pending;
+        }
+        for (addr, (_, pinned)) in pending_pins {
+            if pinned {
+                pinned_addresses.insert(addr);
+            } else {
+                pinned_addresses.remove(&addr);
+            }
+        }
+        for (addr, (_, archived)) in pending_app_archives {
+            let set = per_endpoint_archived.entry(addr.endpoint_id).or_default();
+            if archived {
+                set.insert(addr.session_id);
+            } else {
+                set.remove(&addr.session_id);
+            }
+        }
 
         for ep in &endpoints {
             for sid in ep.run_binding.local_pins() {
@@ -952,5 +1134,255 @@ impl SidebarWorkbenchBinding {
             })
             .collect();
         project(&sources)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use futures_util::{StreamExt, stream};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tekes_agent_contract::{
+        EndpointCapabilities, EndpointConnector, FrameStream, HistoryPage, HistoryRequest,
+        HostDescription, SessionEndpoint, StreamTarget, unsupported,
+    };
+    use tekes_agent_presentation::RunController;
+
+    struct AppArchiveTestEndpoint {
+        host: HostDescription,
+    }
+
+    #[async_trait]
+    impl SessionEndpoint for AppArchiveTestEndpoint {
+        fn identity(&self) -> &str {
+            "ep-local"
+        }
+        fn host(&self) -> &HostDescription {
+            &self.host
+        }
+        fn capabilities(&self) -> EndpointCapabilities {
+            EndpointCapabilities::default()
+        }
+        async fn follow(&self, target: StreamTarget) -> tekes_agent_contract::Result<FrameStream> {
+            match target {
+                StreamTarget::SessionInventory => Ok(Box::pin(
+                    stream::once(async {
+                        Ok(json!({
+                            "type": "baseline",
+                            "generation": "g",
+                            "snapshot": {
+                                "items": [
+                                    {"sessionId": "sess-app", "running": false, "blank": false, "updatedAt": 10}
+                                ]
+                            }
+                        }))
+                    })
+                    .chain(stream::pending()),
+                )),
+                StreamTarget::SessionControl => Ok(Box::pin(
+                    stream::once(async {
+                        Ok(json!({
+                            "type": "baseline",
+                            "generation": "g",
+                            "snapshot": {"queues": [], "jobs": [], "projections": []}
+                        }))
+                    })
+                    .chain(stream::pending()),
+                )),
+                StreamTarget::Actionables => Ok(Box::pin(
+                    stream::once(async { Ok(json!({"type": "reset", "generation": "g"})) })
+                        .chain(stream::pending()),
+                )),
+                _ => Err(unsupported("unsupported stream")),
+            }
+        }
+        async fn history_page(
+            &self,
+            _: HistoryRequest,
+        ) -> tekes_agent_contract::Result<HistoryPage> {
+            Err(unsupported("unsupported"))
+        }
+        async fn respond(&self, _: &str, _: i64, _: Value) -> tekes_agent_contract::Result<()> {
+            Ok(())
+        }
+        async fn call(&self, _: &str, _: Value, _: &str) -> tekes_agent_contract::Result<Value> {
+            Ok(json!({}))
+        }
+        async fn close(&self) {}
+    }
+
+    struct AppArchiveTestConnector;
+
+    #[async_trait]
+    impl EndpointConnector for AppArchiveTestConnector {
+        async fn connect(&self) -> tekes_agent_contract::Result<Arc<dyn SessionEndpoint>> {
+            Ok(Arc::new(AppArchiveTestEndpoint {
+                host: serde_json::from_value(json!({
+                    "protocolVersion": 4,
+                    "product": {"name": "Kernel", "version": "0.9.24"},
+                    "capabilities": ["session-journal", "actionable-sync", "session-control-sync", "session-inventory-sync"],
+                    "cwd": "/fixture",
+                    "home": "/fixture",
+                    "attachedSessions": 0,
+                    "canOpenPath": false
+                }))
+                .unwrap(),
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingWake {
+        count: AtomicUsize,
+    }
+
+    impl UiWakeNotifier for CountingWake {
+        fn wake(&self) {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for: {label}");
+    }
+
+    #[test]
+    fn non_tokio_thread_pin_and_preferences_are_nonblocking_and_fenced() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("ak-sidebar-async-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let prefs_path = temp_dir.join("prefs.json");
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "scope-async").unwrap());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let wake = Arc::new(CountingWake::default());
+        let wake_dyn: Arc<dyn UiWakeNotifier> = Arc::clone(&wake) as _;
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(rt.handle().clone(), wake_dyn, Some(Arc::clone(&prefs)))
+        };
+
+        let addr = SessionAddress {
+            endpoint_id: "ep-1".to_owned(),
+            session_id: "sess-1".to_owned(),
+        };
+
+        // Execute rapid clicks on a plain non-tokio thread (simulating AppKit main thread).
+        let sb_thread = Arc::clone(&sidebar);
+        let addr_thread = addr.clone();
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            let start = Instant::now();
+            sb_thread.toggle_pin(&addr_thread); // pin
+            sb_thread.toggle_pin(&addr_thread); // unpin
+            sb_thread.toggle_pin(&addr_thread); // pin
+            sb_thread.set_group_by(SidebarGroupBy::None);
+            sb_thread.set_group_by(SidebarGroupBy::Endpoint);
+            sb_thread.set_show_archived(true);
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "click dispatch must not block main thread"
+            );
+            assert!(sb_thread.is_pinned(&addr_thread));
+            let current_prefs = sb_thread.preferences();
+            assert_eq!(current_prefs.group_by, SidebarGroupBy::Endpoint);
+            assert!(current_prefs.show_archived);
+        })
+        .join()
+        .unwrap();
+
+        wait_until("durable preferences settled to latest rapid values", || {
+            let pinned = prefs
+                .pin_state("ep-1", "sess-1")
+                .is_some_and(|state| state.pinned);
+            let persisted = prefs.sidebar_preferences().preferences;
+            pinned && persisted.group_by == SidebarGroupBy::Endpoint && persisted.show_archived
+        });
+        assert!(wake.count.load(Ordering::Relaxed) >= 4);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn non_tokio_thread_application_archive_unarchive_is_nonblocking_and_fenced() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("ak-sidebar-arch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let prefs_path = temp_dir.join("prefs.json");
+        let prefs = Arc::new(ThreadPreferences::open(&prefs_path, "scope-arch").unwrap());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runtime = rt.block_on(async {
+            let r = Arc::new(SessionRuntime::spawn(
+                "ep-local",
+                Arc::new(AppArchiveTestConnector),
+            ));
+            r.wait_ready(Duration::from_secs(2)).await.unwrap();
+            r
+        });
+        let controller =
+            rt.block_on(async { Arc::new(RunController::new(Arc::clone(&runtime)).unwrap()) });
+        let wake = Arc::new(CountingWake::default());
+        let wake_dyn: Arc<dyn UiWakeNotifier> = Arc::clone(&wake) as _;
+        let run_binding = {
+            let _guard = rt.enter();
+            RunWorkbenchBinding::new(
+                "ep-local",
+                Arc::clone(&runtime),
+                controller,
+                rt.handle().clone(),
+                Arc::clone(&wake_dyn),
+            )
+        };
+        let sidebar = {
+            let _guard = rt.enter();
+            SidebarWorkbenchBinding::new(
+                rt.handle().clone(),
+                Arc::clone(&wake_dyn),
+                Some(Arc::clone(&prefs)),
+            )
+        };
+        sidebar.register_run_binding(Arc::clone(&run_binding));
+
+        let addr = SessionAddress {
+            endpoint_id: "ep-local".to_owned(),
+            session_id: "sess-app".to_owned(),
+        };
+        let sb_thread = Arc::clone(&sidebar);
+        let addr_thread = addr.clone();
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            sb_thread.set_show_archived(true);
+            sb_thread.archive_session(&addr_thread);
+            sb_thread.unarchive_session(&addr_thread);
+            sb_thread.archive_session(&addr_thread);
+            let proj = sb_thread.projection();
+            assert!(
+                proj.archived
+                    .as_ref()
+                    .is_some_and(|g| g.items.iter().any(|i| i.address == addr_thread))
+            );
+        })
+        .join()
+        .unwrap();
+
+        wait_until("application archive persisted as archived=true", || {
+            prefs
+                .application_archive_state("ep-local", "sess-app")
+                .is_some_and(|s| s.archived)
+        });
+
+        rt.block_on(runtime.stop()).unwrap();
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

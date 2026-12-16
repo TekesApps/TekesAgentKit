@@ -452,6 +452,12 @@ struct WorkspaceUiState {
     scope_notice: Option<String>,
     mutation_notice: Option<String>,
     mutation_error: Option<String>,
+    diff_load_gen: u64,
+    commit_load_gen: u64,
+    commits_loading: bool,
+    git_mutation_gen: u64,
+    git_mutation_in_flight: bool,
+    artifact_generations: BTreeMap<String, u64>,
     loaded_artifacts: BTreeMap<String, LoadedArtifact>,
     transfer_provider: Option<Arc<dyn WorkspaceFileTransferProvider>>,
     transfers: BTreeMap<String, WorkspaceFileTransferState>,
@@ -461,7 +467,8 @@ pub struct WorkspaceBinding {
     endpoint: Arc<dyn WorkspaceServiceEndpoint>,
     handle: Handle,
     wake: Arc<dyn UiWakeNotifier>,
-    state: Mutex<WorkspaceUiState>,
+    state: Arc<Mutex<WorkspaceUiState>>,
+    git_mutation_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for WorkspaceBinding {
@@ -519,7 +526,7 @@ impl WorkspaceBinding {
             endpoint,
             handle,
             wake,
-            state: Mutex::new(WorkspaceUiState {
+            state: Arc::new(Mutex::new(WorkspaceUiState {
                 connection_id: conn_id,
                 workspace_id: workspace_id.into(),
                 revision_seq: 1,
@@ -573,10 +580,17 @@ impl WorkspaceBinding {
                 scope_notice: None,
                 mutation_notice: None,
                 mutation_error: None,
+                diff_load_gen: 1,
+                commit_load_gen: 1,
+                commits_loading: false,
+                git_mutation_gen: 1,
+                git_mutation_in_flight: false,
+                artifact_generations: BTreeMap::new(),
                 loaded_artifacts: BTreeMap::new(),
                 transfer_provider: None,
                 transfers: BTreeMap::new(),
-            }),
+            })),
+            git_mutation_mutex: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -666,29 +680,66 @@ impl WorkspaceBinding {
     }
 
     pub fn navigate_to_dir(&self, path: &str) -> tekes_agent_contract::Result<()> {
-        let clean = path.trim_matches('/').to_owned();
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.file_search_query.clear();
-            g.search_results.clear();
-            g.current_dir = clean;
-            g.files_status = WorkspaceFilesStatus::Loading;
-            g.browse_generation = g.browse_generation.saturating_add(1);
-            g.revision_seq = g.revision_seq.saturating_add(1);
-        }
+        let (conn_id, ws_id, dir_path, browse_gen) = self.prepare_navigate_to_dir(path);
         self.wake.wake();
-        self.browse_current_dir_blocking()
+        self.handle.block_on(browse_current_dir_task(
+            Arc::clone(&self.state),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.wake),
+            conn_id,
+            ws_id,
+            dir_path,
+            browse_gen,
+        ))
+    }
+
+    pub fn navigate_to_dir_async(&self, path: &str) {
+        let (conn_id, ws_id, dir_path, browse_gen) = self.prepare_navigate_to_dir(path);
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            let _ = browse_current_dir_task(
+                state, endpoint, wake, conn_id, ws_id, dir_path, browse_gen,
+            )
+            .await;
+        });
+    }
+
+    fn prepare_navigate_to_dir(&self, path: &str) -> (String, String, String, u64) {
+        let clean = path.trim_matches('/').to_owned();
+        let mut g = self.state.lock().expect("ws lock");
+        g.file_search_query.clear();
+        g.search_results.clear();
+        g.current_dir = clean;
+        g.files_status = WorkspaceFilesStatus::Loading;
+        g.browse_generation = g.browse_generation.saturating_add(1);
+        g.revision_seq = g.revision_seq.saturating_add(1);
+        (
+            g.connection_id.clone(),
+            g.workspace_id.clone(),
+            g.current_dir.clone(),
+            g.browse_generation,
+        )
     }
 
     pub fn go_to_parent_dir(&self) -> tekes_agent_contract::Result<()> {
-        let parent = {
-            let cur = self.current_dir();
-            match cur.rsplit_once('/') {
-                Some((head, _)) => head.to_owned(),
-                None => String::new(),
-            }
-        };
+        let parent = self.parent_dir_path();
         self.navigate_to_dir(&parent)
+    }
+
+    pub fn go_to_parent_dir_async(&self) {
+        let parent = self.parent_dir_path();
+        self.navigate_to_dir_async(&parent);
+    }
+
+    fn parent_dir_path(&self) -> String {
+        let cur = self.current_dir();
+        match cur.rsplit_once('/') {
+            Some((head, _)) => head.to_owned(),
+            None => String::new(),
+        }
     }
 
     /// Independent lookup against the mounted project. No changes to the Files panel.
@@ -744,94 +795,46 @@ impl WorkspaceBinding {
             .collect())
     }
 
-    pub fn browse_current_dir_blocking(&self) -> tekes_agent_contract::Result<()> {
-        let (conn_id, ws_id, dir_path, browse_gen) = {
-            let mut g = self.state.lock().expect("ws lock");
-            g.browse_generation = g.browse_generation.saturating_add(1);
-            (
-                g.connection_id.clone(),
-                g.workspace_id.clone(),
-                g.current_dir.clone(),
-                g.browse_generation,
-            )
-        };
-        let endpoint = Arc::clone(&self.endpoint);
-        let listing_res = self.handle.block_on(endpoint.call(
-            WorkspaceMethod::FilesList,
-            json!({ "workspaceId": ws_id, "path": dir_path, "limit": 2000 }),
-            &format!("wse-list-{browse_gen}"),
-        ));
-
-        match listing_res {
-            Err(err) => {
-                let status = classify_workspace_error(&err);
-                {
-                    let mut g = self.state.lock().expect("ws lock");
-                    if g.connection_id != conn_id
-                        || g.workspace_id != ws_id
-                        || g.browse_generation != browse_gen
-                    {
-                        return Ok(());
-                    }
-                    g.tree_items.clear();
-                    g.files_status = status;
-                    g.revision_seq = g.revision_seq.saturating_add(1);
-                }
-                self.wake.wake();
-                Err(err)
-            }
-            Ok(val) => {
-                let listing: WorkspaceFileListing = serde_json::from_value(val)?;
-                let mut items: Vec<WorkspaceTreeItem> = Vec::with_capacity(listing.entries.len());
-                for entry in listing.entries {
-                    if entry.name == ".git" {
-                        continue;
-                    }
-                    let is_dir = entry.kind == "directory";
-                    items.push(WorkspaceTreeItem {
-                        path: entry.path,
-                        parent_path: (!dir_path.is_empty()).then(|| dir_path.clone()),
-                        name: entry.name,
-                        is_dir,
-                        hidden: entry.hidden,
-                    });
-                }
-                items.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-                let total_entries = items.len();
-                let status = if total_entries == 0 {
-                    WorkspaceFilesStatus::Empty { is_search: false }
-                } else {
-                    WorkspaceFilesStatus::Ready {
-                        truncated: listing.truncated,
-                        is_search: false,
-                        total_entries,
-                    }
-                };
-                {
-                    let mut g = self.state.lock().expect("ws lock");
-                    if g.connection_id != conn_id
-                        || g.workspace_id != ws_id
-                        || g.browse_generation != browse_gen
-                    {
-                        return Ok(());
-                    }
-                    g.tree_items = items;
-                    g.files_status = status;
-                    if g.selected_file_path.is_none() {
-                        g.selected_file_path = g
-                            .tree_items
-                            .iter()
-                            .filter(|i| g.show_hidden || !i.hidden)
-                            .find(|i| !i.is_dir)
-                            .or_else(|| g.tree_items.iter().find(|i| g.show_hidden || !i.hidden))
-                            .map(|i| i.path.clone());
-                    }
-                    g.revision_seq = g.revision_seq.saturating_add(1);
-                }
-                self.wake.wake();
-                Ok(())
-            }
+    fn prepare_browse_current_dir(&self, set_loading: bool) -> (String, String, String, u64) {
+        let mut g = self.state.lock().expect("ws lock");
+        g.browse_generation = g.browse_generation.saturating_add(1);
+        if set_loading {
+            g.files_status = WorkspaceFilesStatus::Loading;
+            g.revision_seq = g.revision_seq.saturating_add(1);
         }
+        (
+            g.connection_id.clone(),
+            g.workspace_id.clone(),
+            g.current_dir.clone(),
+            g.browse_generation,
+        )
+    }
+
+    pub fn browse_current_dir_async(&self) {
+        let (conn_id, ws_id, dir_path, browse_gen) = self.prepare_browse_current_dir(true);
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            let _ = browse_current_dir_task(
+                state, endpoint, wake, conn_id, ws_id, dir_path, browse_gen,
+            )
+            .await;
+        });
+    }
+
+    pub fn browse_current_dir_blocking(&self) -> tekes_agent_contract::Result<()> {
+        let (conn_id, ws_id, dir_path, browse_gen) = self.prepare_browse_current_dir(false);
+        self.handle.block_on(browse_current_dir_task(
+            Arc::clone(&self.state),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.wake),
+            conn_id,
+            ws_id,
+            dir_path,
+            browse_gen,
+        ))
     }
 
     pub fn refresh_all_blocking(&self) -> tekes_agent_contract::Result<()> {
@@ -886,7 +889,122 @@ impl WorkspaceBinding {
 
     pub fn refresh_async(&self, session_id_for_turn_changes: Option<String>) {
         let _ = session_id_for_turn_changes;
-        let _ = self.refresh_all_blocking();
+        let (conn_id, ws_id, search_q, dir_path, browse_gen, git_gen, existing_selected_repo) = {
+            let mut g = self.state.lock().expect("ws lock");
+            g.browse_generation = g.browse_generation.saturating_add(1);
+            g.git_load_gen = g.git_load_gen.saturating_add(1);
+            g.diff_load_gen = g.diff_load_gen.saturating_add(1);
+            g.commits_loading = false;
+            g.files_status = WorkspaceFilesStatus::Loading;
+            g.git_status_state = WorkspaceGitStatusState::Loading;
+            g.revision_seq = g.revision_seq.saturating_add(1);
+            (
+                g.connection_id.clone(),
+                g.workspace_id.clone(),
+                g.file_search_query.clone(),
+                g.current_dir.clone(),
+                g.browse_generation,
+                g.git_load_gen,
+                g.selected_repository_path.clone(),
+            )
+        };
+        self.wake.wake();
+
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            let caps_res = endpoint
+                .call(WorkspaceMethod::Capabilities, json!({}), "wse-caps")
+                .await;
+            let caps: WorkspaceServiceCapabilities = match caps_res {
+                Ok(val) => match serde_json::from_value(val) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let mut g = state.lock().expect("ws lock");
+                        if g.connection_id == conn_id && g.workspace_id == ws_id {
+                            if g.browse_generation == browse_gen {
+                                g.tree_items.clear();
+                                g.search_results.clear();
+                                g.files_status = WorkspaceFilesStatus::Error(err.to_string());
+                            }
+                            if g.git_load_gen == git_gen {
+                                g.git_status_state =
+                                    WorkspaceGitStatusState::Error(err.to_string());
+                            }
+                            g.revision_seq = g.revision_seq.saturating_add(1);
+                        }
+                        drop(g);
+                        wake.wake();
+                        return;
+                    }
+                },
+                Err(err) => {
+                    let files_err = classify_workspace_error(&err);
+                    let git_err = classify_git_error(&err);
+                    {
+                        let mut g = state.lock().expect("ws lock");
+                        if g.connection_id == conn_id && g.workspace_id == ws_id {
+                            if g.browse_generation == browse_gen {
+                                g.tree_items.clear();
+                                g.search_results.clear();
+                                g.files_status = files_err;
+                            }
+                            if g.git_load_gen == git_gen {
+                                g.git_status_state = git_err;
+                            }
+                            g.revision_seq = g.revision_seq.saturating_add(1);
+                        }
+                    }
+                    wake.wake();
+                    return;
+                }
+            };
+
+            {
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id == conn_id && g.workspace_id == ws_id {
+                    g.capabilities = Some(caps.clone());
+                }
+            }
+
+            let files_fut = async {
+                if search_q.trim().is_empty() {
+                    let _ = browse_current_dir_task(
+                        Arc::clone(&state),
+                        Arc::clone(&endpoint),
+                        Arc::clone(&wake),
+                        conn_id.clone(),
+                        ws_id.clone(),
+                        dir_path,
+                        browse_gen,
+                    )
+                    .await;
+                } else {
+                    search_files_task(
+                        Arc::clone(&state),
+                        Arc::clone(&endpoint),
+                        Arc::clone(&wake),
+                        conn_id.clone(),
+                        ws_id.clone(),
+                        search_q,
+                        browse_gen,
+                    )
+                    .await;
+                }
+            };
+            let git_fut = refresh_git_review_task(
+                Arc::clone(&state),
+                Arc::clone(&endpoint),
+                Arc::clone(&wake),
+                conn_id.clone(),
+                ws_id.clone(),
+                git_gen,
+                existing_selected_repo,
+                Some(caps),
+            );
+            let (_, _) = tokio::join!(files_fut, git_fut);
+        });
     }
 
     pub fn load_turn_changes_blocking(
@@ -913,6 +1031,40 @@ impl WorkspaceBinding {
         }
         self.wake.wake();
         Ok(())
+    }
+
+    pub fn set_file_search_query_async(&self, query: String) {
+        let (conn_id, ws_id, dir_path, browse_gen) = {
+            let mut g = self.state.lock().expect("ws lock");
+            g.browse_generation = g.browse_generation.saturating_add(1);
+            let browse_gen = g.browse_generation;
+            g.file_search_query = query.clone();
+            g.search_results.clear();
+            g.files_status = WorkspaceFilesStatus::Loading;
+            g.revision_seq = g.revision_seq.saturating_add(1);
+            (
+                g.connection_id.clone(),
+                g.workspace_id.clone(),
+                g.current_dir.clone(),
+                browse_gen,
+            )
+        };
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        if query.trim().is_empty() {
+            self.handle.spawn(async move {
+                let _ = browse_current_dir_task(
+                    state, endpoint, wake, conn_id, ws_id, dir_path, browse_gen,
+                )
+                .await;
+            });
+        } else {
+            self.handle.spawn(async move {
+                search_files_task(state, endpoint, wake, conn_id, ws_id, query, browse_gen).await;
+            });
+        }
     }
 
     pub fn set_file_search_query(&self, query: String) {
@@ -942,78 +1094,15 @@ impl WorkspaceBinding {
             return;
         }
 
-        let res = self.handle.block_on(self.endpoint.call(
-            WorkspaceMethod::FilesSearch,
-            json!({ "workspaceId": ws_id, "query": query.trim() }),
-            &format!("wse-search-{browse_gen}"),
+        self.handle.block_on(search_files_task(
+            Arc::clone(&self.state),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.wake),
+            conn_id,
+            ws_id,
+            query,
+            browse_gen,
         ));
-
-        match res {
-            Err(err) => {
-                let status = classify_workspace_error(&err);
-                {
-                    let mut g = self.state.lock().expect("ws lock");
-                    if g.connection_id != conn_id
-                        || g.workspace_id != ws_id
-                        || g.browse_generation != browse_gen
-                    {
-                        return;
-                    }
-                    g.file_search_query = query;
-                    g.search_results.clear();
-                    g.files_status = status;
-                    g.revision_seq = g.revision_seq.saturating_add(1);
-                }
-                self.wake.wake();
-            }
-            Ok(val) => {
-                let Ok(listing) = serde_json::from_value::<WorkspaceFileListing>(val) else {
-                    let mut g = self.state.lock().expect("ws lock");
-                    g.file_search_query = query;
-                    g.search_results.clear();
-                    g.files_status = WorkspaceFilesStatus::Error("Invalid search response".into());
-                    g.revision_seq = g.revision_seq.saturating_add(1);
-                    drop(g);
-                    self.wake.wake();
-                    return;
-                };
-                let results: Vec<WorkspaceTreeItem> = listing
-                    .entries
-                    .into_iter()
-                    .map(|e| WorkspaceTreeItem {
-                        path: e.path,
-                        parent_path: None,
-                        name: e.name,
-                        is_dir: e.kind == "directory",
-                        hidden: e.hidden,
-                    })
-                    .collect();
-                let total_entries = results.len();
-                let status = if total_entries == 0 {
-                    WorkspaceFilesStatus::Empty { is_search: true }
-                } else {
-                    WorkspaceFilesStatus::Ready {
-                        truncated: listing.truncated,
-                        is_search: true,
-                        total_entries,
-                    }
-                };
-                {
-                    let mut g = self.state.lock().expect("ws lock");
-                    if g.connection_id != conn_id
-                        || g.workspace_id != ws_id
-                        || g.browse_generation != browse_gen
-                    {
-                        return;
-                    }
-                    g.file_search_query = query;
-                    g.search_results = results;
-                    g.files_status = status;
-                    g.revision_seq = g.revision_seq.saturating_add(1);
-                }
-                self.wake.wake();
-            }
-        }
     }
 
     pub fn select_file(&self, path: Option<String>) {
@@ -1219,80 +1308,107 @@ impl WorkspaceBinding {
     }
 
     pub fn select_change_and_load_diff(&self, path: String) {
-        let cached = {
-            let mut g = self.state.lock().expect("ws lock");
-            g.selected_change_path = Some(path.clone());
-            if let Some(parsed) = g.parsed_scope_diffs.get(&path).cloned() {
-                g.selected_diff_text = parsed.unified_diff;
-                g.selected_file_is_binary = parsed.is_binary;
-                g.selected_diff_digest = sha256_prefixed(g.selected_diff_text.as_bytes());
-                g.revision_seq = g.revision_seq.saturating_add(1);
-                true
-            } else {
-                g.revision_seq = g.revision_seq.saturating_add(1);
-                false
-            }
-        };
-        if cached {
+        if self.apply_cached_change_diff(&path, false) {
             self.wake.wake();
             return;
         }
         let _ = self.load_diff_blocking(&path);
     }
 
+    pub fn select_change_and_load_diff_async(&self, path: String) {
+        if self.apply_cached_change_diff(&path, true) {
+            self.wake.wake();
+            return;
+        }
+        self.load_diff_async(&path);
+    }
+
+    fn apply_cached_change_diff(&self, path: &str, clear_on_miss: bool) -> bool {
+        let mut g = self.state.lock().expect("ws lock");
+        g.selected_change_path = Some(path.to_owned());
+        if let Some(parsed) = g.parsed_scope_diffs.get(path).cloned() {
+            g.diff_load_gen = g.diff_load_gen.saturating_add(1);
+            g.selected_diff_text = parsed.unified_diff;
+            g.selected_file_is_binary = parsed.is_binary;
+            g.selected_diff_digest = sha256_prefixed(g.selected_diff_text.as_bytes());
+            if g.scope_notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Loading diff for "))
+            {
+                g.scope_notice = None;
+            }
+            g.revision_seq = g.revision_seq.saturating_add(1);
+            true
+        } else {
+            if clear_on_miss {
+                g.selected_diff_text.clear();
+                g.selected_file_is_binary = false;
+            }
+            g.revision_seq = g.revision_seq.saturating_add(1);
+            false
+        }
+    }
+
+    fn prepare_load_diff(
+        &self,
+        set_loading: bool,
+    ) -> (String, String, String, u64, Option<String>) {
+        let mut g = self.state.lock().expect("ws lock");
+        g.diff_load_gen = g.diff_load_gen.saturating_add(1);
+        if set_loading {
+            g.scope_notice = g
+                .selected_change_path
+                .as_deref()
+                .map(|p| format!("Loading diff for {p}…"));
+            g.revision_seq = g.revision_seq.saturating_add(1);
+        }
+        (
+            g.connection_id.clone(),
+            g.workspace_id.clone(),
+            g.git_revision.clone(),
+            g.diff_load_gen,
+            selected_repo_relative_path(&g),
+        )
+    }
+
+    pub fn load_diff_async(&self, path: &str) {
+        let (conn_id, ws_id, expected_rev, diff_gen, repo_rel) = self.prepare_load_diff(true);
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        let path = path.to_owned();
+        self.handle.spawn(async move {
+            let _ = load_diff_task(
+                state,
+                endpoint,
+                wake,
+                conn_id,
+                ws_id,
+                expected_rev,
+                diff_gen,
+                path,
+                repo_rel,
+            )
+            .await;
+        });
+    }
+
     /// Loads diff while enforcing `(workspace_id, revision)` fencing so stale responses
     /// from an older workspace/revision never overwrite a newer selection.
     pub fn load_diff_blocking(&self, path: &str) -> tekes_agent_contract::Result<()> {
-        let (ws_id, expected_rev, repo_rel) = {
-            let g = self.state.lock().expect("ws lock");
-            let rel = selected_repo_relative_path(&g);
-            (g.workspace_id.clone(), g.git_revision.clone(), rel)
-        };
-        let mut req = json!({
-            "workspaceId": ws_id,
-            "paths": [path],
-            "scope": "all",
-        });
-        if let Some(rel) = repo_rel {
-            req["repositoryPath"] = Value::String(rel);
-        }
-        let val = self.handle.block_on(self.endpoint.call(
-            WorkspaceMethod::GitDiff,
-            req,
-            "wse-diff",
-        ))?;
-        let resp_ws = val["workspaceId"].as_str().unwrap_or("");
-        let resp_rev = val["revision"].as_str().unwrap_or("");
-        let mut g = self.state.lock().expect("ws lock");
-        if g.workspace_id != ws_id
-            || (!resp_ws.is_empty() && resp_ws != ws_id)
-            || g.selected_change_path.as_deref() != Some(path)
-            || (!resp_rev.is_empty() && resp_rev != expected_rev && g.git_revision != resp_rev)
-        {
-            return Ok(());
-        }
-        let raw_diff = val["unifiedDiff"]
-            .as_str()
-            .or_else(|| val["diff"].as_str())
-            .unwrap_or("")
-            .to_owned();
-        let effective_rev = if resp_rev.is_empty() {
-            g.git_revision.clone()
-        } else {
-            resp_rev.to_owned()
-        };
-        let digest = val["digest"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| sha256_prefixed(raw_diff.as_bytes()));
-        g.selected_diff_revision = effective_rev;
-        g.selected_diff_digest = digest;
-        g.selected_diff_text = raw_diff;
-        g.selected_file_is_binary = val["isBinary"].as_bool().unwrap_or(false);
-        g.revision_seq = g.revision_seq.saturating_add(1);
-        drop(g);
-        self.wake.wake();
-        Ok(())
+        let (conn_id, ws_id, expected_rev, diff_gen, repo_rel) = self.prepare_load_diff(false);
+        self.handle.block_on(load_diff_task(
+            Arc::clone(&self.state),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.wake),
+            conn_id,
+            ws_id,
+            expected_rev,
+            diff_gen,
+            path.to_owned(),
+            repo_rel,
+        ))
     }
 
     pub fn apply_diff_if_current(
@@ -1322,7 +1438,9 @@ impl WorkspaceBinding {
 
     pub fn can_commit(&self) -> bool {
         let g = self.state.lock().expect("ws lock");
-        caps_allow_commit(g.capabilities.as_ref()) && !g.working_files.is_empty()
+        !g.git_mutation_in_flight
+            && caps_allow_commit(g.capabilities.as_ref())
+            && !g.working_files.is_empty()
     }
 
     pub fn commit_selected(&self, message: &str) -> tekes_agent_contract::Result<()> {
@@ -1370,7 +1488,11 @@ impl WorkspaceBinding {
         Ok(())
     }
 
-    pub fn commit_checked_paths_blocking(&self, message: &str) -> tekes_agent_contract::Result<()> {
+    fn prepare_commit_checked_paths(
+        &self,
+        message: &str,
+        set_busy: bool,
+    ) -> tekes_agent_contract::Result<CommitCheckedPathsParams> {
         let msg = message.trim();
         if msg.is_empty() {
             let err = Error::Protocol("Commit message cannot be empty.".into());
@@ -1382,18 +1504,25 @@ impl WorkspaceBinding {
             self.wake.wake();
             return Err(err);
         }
-        let (ws_id, paths, repo_rel, can_commit, has_conflicts) = {
+        let (conn_id, ws_id, paths, repo_rel, can_commit, has_conflicts, in_flight) = {
             let g = self.state.lock().expect("ws lock");
             let selected: Vec<String> = g.checked_commit_paths.iter().cloned().collect();
             let has_conflicts = g.uncommitted_files.iter().any(|f| f.is_conflict);
             (
+                g.connection_id.clone(),
                 g.workspace_id.clone(),
                 selected,
                 selected_repo_relative_path(&g),
                 caps_allow_commit(g.capabilities.as_ref()),
                 has_conflicts,
+                g.git_mutation_in_flight,
             )
         };
+        if in_flight {
+            return Err(Error::Protocol(
+                "A Git operation is already in progress.".into(),
+            ));
+        }
         if !can_commit {
             let err = Error::Protocol(
                 "Git commits are disabled or unsupported for this workspace.".into(),
@@ -1427,49 +1556,79 @@ impl WorkspaceBinding {
             return Err(err);
         }
 
-        let mut payload = json!({
-            "workspaceId": ws_id,
-            "message": msg,
-            "paths": paths,
-        });
-        if let Some(rel) = repo_rel {
-            payload["repositoryPath"] = Value::String(rel);
-        }
-        let res = match self.handle.block_on(self.endpoint.call(
-            WorkspaceMethod::GitCommit,
-            payload,
-            "wse-commit-checked",
-        )) {
-            Ok(v) => v,
-            Err(err) => {
-                let mut g = self.state.lock().expect("ws lock");
-                g.mutation_notice = None;
-                g.mutation_error = Some(format_workspace_error(&err));
-                g.revision_seq = g.revision_seq.saturating_add(1);
-                drop(g);
-                self.wake.wake();
-                return Err(err);
-            }
-        };
-        let short = res["shortCommit"]
-            .as_str()
-            .or_else(|| res["revision"].as_str())
-            .or_else(|| res["commit"].as_str())
-            .unwrap_or("head");
-        let subject = res["subject"].as_str().unwrap_or(msg);
-        {
+        let mut_gen = {
             let mut g = self.state.lock().expect("ws lock");
-            for committed in &paths {
-                g.checked_commit_paths.remove(committed);
+            g.git_mutation_gen = g.git_mutation_gen.saturating_add(1);
+            if set_busy {
+                g.git_mutation_in_flight = true;
+                g.mutation_error = None;
+                g.mutation_notice = Some("Committing changes…".to_owned());
+                g.revision_seq = g.revision_seq.saturating_add(1);
             }
-            g.commit_selection_initialized = true;
-            g.last_commit_status = Some(format!("已提交到 {short}"));
-            g.mutation_notice = Some(format!("Committed {short}: {subject}"));
-            g.mutation_error = None;
-            g.revision_seq = g.revision_seq.saturating_add(1);
-        }
-        let _ = self.refresh_git_review_blocking();
-        Ok(())
+            g.git_mutation_gen
+        };
+        Ok(CommitCheckedPathsParams {
+            conn_id,
+            ws_id,
+            paths,
+            repo_rel,
+            msg: msg.to_owned(),
+            mut_gen,
+        })
+    }
+
+    pub fn commit_checked_paths_async(&self, message: &str) {
+        let Ok(params) = self.prepare_commit_checked_paths(message, true) else {
+            return;
+        };
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        let write_mutex = Arc::clone(&self.git_mutation_mutex);
+        self.handle.spawn(async move {
+            let _guard = write_mutex.lock().await;
+            let _ = commit_checked_paths_task(
+                state,
+                endpoint,
+                wake,
+                params.conn_id,
+                params.ws_id,
+                params.paths,
+                params.repo_rel,
+                params.msg,
+                params.mut_gen,
+            )
+            .await;
+        });
+    }
+
+    pub fn commit_checked_paths_blocking(&self, message: &str) -> tekes_agent_contract::Result<()> {
+        let params = self.prepare_commit_checked_paths(message, false)?;
+        let write_mutex = Arc::clone(&self.git_mutation_mutex);
+        self.handle.block_on(async move {
+            let _guard = write_mutex.lock().await;
+            commit_checked_paths_task(
+                Arc::clone(&self.state),
+                Arc::clone(&self.endpoint),
+                Arc::clone(&self.wake),
+                params.conn_id,
+                params.ws_id,
+                params.paths,
+                params.repo_rel,
+                params.msg,
+                params.mut_gen,
+            )
+            .await
+        })
+    }
+
+    pub fn create_branch_async(&self, name: &str) {
+        self.mutate_branch_async("create", name);
+    }
+
+    pub fn switch_branch_async(&self, name: &str) {
+        self.mutate_branch_async("switch", name);
     }
 
     pub fn create_branch_blocking(&self, name: &str) -> tekes_agent_contract::Result<()> {
@@ -1480,11 +1639,12 @@ impl WorkspaceBinding {
         self.mutate_branch_blocking("switch", name)
     }
 
-    fn mutate_branch_blocking(
+    fn prepare_mutate_branch(
         &self,
         operation: &str,
         name: &str,
-    ) -> tekes_agent_contract::Result<()> {
+        set_busy: bool,
+    ) -> tekes_agent_contract::Result<(String, String, Option<String>, String, u64)> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             let err = Error::Protocol("Branch name cannot be empty.".into());
@@ -1501,14 +1661,21 @@ impl WorkspaceBinding {
         } else {
             "branch.switch"
         };
-        let (ws_id, repo_rel, allowed) = {
+        let (conn_id, ws_id, repo_rel, allowed, in_flight) = {
             let g = self.state.lock().expect("ws lock");
             (
+                g.connection_id.clone(),
                 g.workspace_id.clone(),
                 selected_repo_relative_path(&g),
                 caps_allow_branch_op(g.capabilities.as_ref(), required_op),
+                g.git_mutation_in_flight,
             )
         };
+        if in_flight {
+            return Err(Error::Protocol(
+                "A Git operation is already in progress.".into(),
+            ));
+        }
         if !allowed {
             let err = Error::Protocol(format!(
                 "Git branch operation `{required_op}` is disabled or unsupported."
@@ -1521,39 +1688,69 @@ impl WorkspaceBinding {
             self.wake.wake();
             return Err(err);
         }
-        let mut payload = json!({
-            "workspaceId": ws_id,
-            "operation": operation,
-            "name": trimmed,
+        let mut_gen = {
+            let mut g = self.state.lock().expect("ws lock");
+            g.git_mutation_gen = g.git_mutation_gen.saturating_add(1);
+            if set_busy {
+                g.git_mutation_in_flight = true;
+                g.mutation_error = None;
+                g.mutation_notice = Some(if operation == "create" {
+                    format!("Creating branch `{trimmed}`…")
+                } else {
+                    format!("Switching to branch `{trimmed}`…")
+                });
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            g.git_mutation_gen
+        };
+        Ok((conn_id, ws_id, repo_rel, trimmed.to_owned(), mut_gen))
+    }
+
+    fn mutate_branch_async(&self, operation: &str, name: &str) {
+        let Ok((conn_id, ws_id, repo_rel, trimmed, mut_gen)) =
+            self.prepare_mutate_branch(operation, name, true)
+        else {
+            return;
+        };
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        let write_mutex = Arc::clone(&self.git_mutation_mutex);
+        let op = operation.to_owned();
+        self.handle.spawn(async move {
+            let _guard = write_mutex.lock().await;
+            let _ = mutate_branch_task(
+                state, endpoint, wake, conn_id, ws_id, repo_rel, op, trimmed, mut_gen,
+            )
+            .await;
         });
-        if let Some(rel) = repo_rel {
-            payload["repositoryPath"] = Value::String(rel);
-        }
-        if let Err(err) = self.handle.block_on(self.endpoint.call(
-            WorkspaceMethod::GitChangeBranch,
-            payload,
-            "wse-branch",
-        )) {
-            let mut g = self.state.lock().expect("ws lock");
-            g.mutation_notice = None;
-            g.mutation_error = Some(format_workspace_error(&err));
-            g.revision_seq = g.revision_seq.saturating_add(1);
-            drop(g);
-            self.wake.wake();
-            return Err(err);
-        }
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.mutation_error = None;
-            g.mutation_notice = Some(if operation == "create" {
-                format!("Created branch `{trimmed}`")
-            } else {
-                format!("Switched to branch `{trimmed}`")
-            });
-            g.revision_seq = g.revision_seq.saturating_add(1);
-        }
-        let _ = self.refresh_git_review_blocking();
-        Ok(())
+    }
+
+    fn mutate_branch_blocking(
+        &self,
+        operation: &str,
+        name: &str,
+    ) -> tekes_agent_contract::Result<()> {
+        let (conn_id, ws_id, repo_rel, trimmed, mut_gen) =
+            self.prepare_mutate_branch(operation, name, false)?;
+        let write_mutex = Arc::clone(&self.git_mutation_mutex);
+        let op = operation.to_owned();
+        self.handle.block_on(async move {
+            let _guard = write_mutex.lock().await;
+            mutate_branch_task(
+                Arc::clone(&self.state),
+                Arc::clone(&self.endpoint),
+                Arc::clone(&self.wake),
+                conn_id,
+                ws_id,
+                repo_rel,
+                op,
+                trimmed,
+                mut_gen,
+            )
+            .await
+        })
     }
 
     pub fn set_diff_layout(&self, mode: DiffLayoutMode) {
@@ -1603,26 +1800,34 @@ impl WorkspaceBinding {
         self.wake.wake();
     }
 
+    fn update_session_turns_state(
+        &self,
+        session_id: Option<String>,
+        turns: Vec<SessionTurnOption>,
+    ) -> Option<bool> {
+        let mut g = self.state.lock().expect("ws lock");
+        let changed = g.active_session_id != session_id || g.session_turns != turns;
+        if !changed {
+            return None;
+        }
+        let session_changed = g.active_session_id != session_id;
+        g.active_session_id = session_id;
+        g.session_turns = turns;
+        if session_changed
+            || !g
+                .selected_turn_id
+                .as_ref()
+                .is_some_and(|tid| g.session_turns.iter().any(|t| &t.turn_id == tid))
+        {
+            g.selected_turn_id = g.session_turns.last().map(|t| t.turn_id.clone());
+        }
+        g.revision_seq = g.revision_seq.saturating_add(1);
+        Some(matches!(g.review_scope, ChangesScope::LastTurn))
+    }
+
     pub fn set_session_turns(&self, session_id: Option<String>, turns: Vec<SessionTurnOption>) {
-        let should_reload = {
-            let mut g = self.state.lock().expect("ws lock");
-            let changed = g.active_session_id != session_id || g.session_turns != turns;
-            if !changed {
-                return;
-            }
-            let session_changed = g.active_session_id != session_id;
-            g.active_session_id = session_id;
-            g.session_turns = turns;
-            if session_changed
-                || !g
-                    .selected_turn_id
-                    .as_ref()
-                    .is_some_and(|tid| g.session_turns.iter().any(|t| &t.turn_id == tid))
-            {
-                g.selected_turn_id = g.session_turns.last().map(|t| t.turn_id.clone());
-            }
-            g.revision_seq = g.revision_seq.saturating_add(1);
-            matches!(g.review_scope, ChangesScope::LastTurn)
+        let Some(should_reload) = self.update_session_turns_state(session_id, turns) else {
+            return;
         };
         if should_reload {
             let _ = self.reload_scope_diff_blocking();
@@ -1631,1011 +1836,308 @@ impl WorkspaceBinding {
         }
     }
 
-    pub fn select_turn_blocking(&self, turn_id: &str) -> tekes_agent_contract::Result<()> {
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.selected_turn_id = Some(turn_id.to_owned());
-            g.review_scope = ChangesScope::LastTurn;
-            g.changes_mode = ChangesViewMode::TurnChanges;
-            g.mutation_error = None;
-            g.revision_seq = g.revision_seq.saturating_add(1);
+    pub fn set_session_turns_async(
+        &self,
+        session_id: Option<String>,
+        turns: Vec<SessionTurnOption>,
+    ) {
+        let Some(should_reload) = self.update_session_turns_state(session_id, turns) else {
+            return;
+        };
+        if should_reload {
+            self.reload_scope_diff_async();
+        } else {
+            self.wake.wake();
         }
+    }
+
+    fn apply_select_turn(&self, turn_id: &str) {
+        let mut g = self.state.lock().expect("ws lock");
+        g.selected_turn_id = Some(turn_id.to_owned());
+        g.review_scope = ChangesScope::LastTurn;
+        g.changes_mode = ChangesViewMode::TurnChanges;
+        g.mutation_error = None;
+        g.revision_seq = g.revision_seq.saturating_add(1);
+    }
+
+    pub fn select_turn_async(&self, turn_id: &str) {
+        self.apply_select_turn(turn_id);
+        self.reload_scope_diff_async();
+    }
+
+    pub fn select_turn_blocking(&self, turn_id: &str) -> tekes_agent_contract::Result<()> {
+        self.apply_select_turn(turn_id);
         self.reload_scope_diff_blocking()
     }
 
+    fn apply_select_repository(&self, repo_root: &str) {
+        let mut g = self.state.lock().expect("ws lock");
+        g.selected_repository_path = Some(repo_root.to_owned());
+        g.selected_commit_id = None;
+        g.base_branch = None;
+        g.commits.clear();
+        g.next_commit_offset = None;
+        g.commit_log_head = None;
+        g.checked_commit_paths.clear();
+        g.commit_selection_initialized = false;
+        g.selected_change_path = None;
+        g.mutation_notice = None;
+        g.mutation_error = None;
+        g.revision_seq = g.revision_seq.saturating_add(1);
+    }
+
+    pub fn select_repository_async(&self, repo_root: &str) {
+        self.apply_select_repository(repo_root);
+        self.refresh_git_review_async();
+    }
+
     pub fn select_repository_blocking(&self, repo_root: &str) -> tekes_agent_contract::Result<()> {
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.selected_repository_path = Some(repo_root.to_owned());
-            g.selected_commit_id = None;
-            g.base_branch = None;
-            g.commits.clear();
-            g.next_commit_offset = None;
-            g.commit_log_head = None;
-            g.checked_commit_paths.clear();
-            g.commit_selection_initialized = false;
-            g.selected_change_path = None;
-            g.mutation_notice = None;
-            g.mutation_error = None;
-            g.revision_seq = g.revision_seq.saturating_add(1);
-        }
+        self.apply_select_repository(repo_root);
         self.refresh_git_review_blocking()
+    }
+
+    fn apply_set_review_scope(&self, scope: ChangesScope) {
+        let mut g = self.state.lock().expect("ws lock");
+        g.review_scope = scope;
+        g.changes_mode = if matches!(scope, ChangesScope::LastTurn) {
+            ChangesViewMode::TurnChanges
+        } else {
+            ChangesViewMode::WorkingTree
+        };
+        if matches!(scope, ChangesScope::Committed) && g.selected_commit_id.is_none() {
+            g.selected_commit_id = g
+                .commits
+                .first()
+                .map(|c| c.id.clone())
+                .or_else(|| g.git_head.clone());
+        }
+        if matches!(scope, ChangesScope::Branch) && g.base_branch.is_none() {
+            g.base_branch = g
+                .default_branch
+                .clone()
+                .or_else(|| g.git_upstream.clone())
+                .or_else(|| {
+                    g.branches
+                        .iter()
+                        .find(|b| !b.is_current)
+                        .map(|b| b.name.clone())
+                });
+        }
+        g.mutation_error = None;
+        g.revision_seq = g.revision_seq.saturating_add(1);
+    }
+
+    pub fn set_review_scope_async(&self, scope: ChangesScope) {
+        self.apply_set_review_scope(scope);
+        self.reload_scope_diff_async();
     }
 
     pub fn set_review_scope_blocking(
         &self,
         scope: ChangesScope,
     ) -> tekes_agent_contract::Result<()> {
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.review_scope = scope;
-            g.changes_mode = if matches!(scope, ChangesScope::LastTurn) {
-                ChangesViewMode::TurnChanges
-            } else {
-                ChangesViewMode::WorkingTree
-            };
-            if matches!(scope, ChangesScope::Committed) && g.selected_commit_id.is_none() {
-                g.selected_commit_id = g
-                    .commits
-                    .first()
-                    .map(|c| c.id.clone())
-                    .or_else(|| g.git_head.clone());
-            }
-            if matches!(scope, ChangesScope::Branch) && g.base_branch.is_none() {
-                g.base_branch = g
-                    .default_branch
-                    .clone()
-                    .or_else(|| g.git_upstream.clone())
-                    .or_else(|| {
-                        g.branches
-                            .iter()
-                            .find(|b| !b.is_current)
-                            .map(|b| b.name.clone())
-                    });
-            }
-            g.mutation_error = None;
-            g.revision_seq = g.revision_seq.saturating_add(1);
-        }
+        self.apply_set_review_scope(scope);
         self.reload_scope_diff_blocking()
+    }
+
+    fn apply_select_commit(&self, commit_id: &str) {
+        let mut g = self.state.lock().expect("ws lock");
+        g.selected_commit_id = Some(commit_id.to_owned());
+        g.review_scope = ChangesScope::Committed;
+        g.changes_mode = ChangesViewMode::WorkingTree;
+        g.mutation_error = None;
+        g.revision_seq = g.revision_seq.saturating_add(1);
+    }
+
+    pub fn select_commit_async(&self, commit_id: &str) {
+        self.apply_select_commit(commit_id);
+        self.reload_scope_diff_async();
     }
 
     pub fn select_commit_blocking(&self, commit_id: &str) -> tekes_agent_contract::Result<()> {
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.selected_commit_id = Some(commit_id.to_owned());
-            g.review_scope = ChangesScope::Committed;
-            g.changes_mode = ChangesViewMode::WorkingTree;
-            g.mutation_error = None;
+        self.apply_select_commit(commit_id);
+        self.reload_scope_diff_blocking()
+    }
+
+    fn prepare_load_more_commits(&self, set_loading: bool) -> Option<LoadMoreCommitsParams> {
+        let mut g = self.state.lock().expect("ws lock");
+        let offset = g.next_commit_offset?;
+        if set_loading && g.commits_loading {
+            return None;
+        }
+        g.commit_load_gen = g.commit_load_gen.saturating_add(1);
+        if set_loading {
+            g.commits_loading = true;
+            g.scope_notice = Some("Loading more commits…".to_owned());
             g.revision_seq = g.revision_seq.saturating_add(1);
         }
-        self.reload_scope_diff_blocking()
+        Some(LoadMoreCommitsParams {
+            conn_id: g.connection_id.clone(),
+            ws_id: g.workspace_id.clone(),
+            repo_rel: selected_repo_relative_path(&g),
+            head_opt: g.commit_log_head.clone(),
+            offset,
+            git_gen: g.git_load_gen,
+            commit_gen: g.commit_load_gen,
+        })
+    }
+
+    pub fn load_more_commits_async(&self) {
+        let Some(params) = self.prepare_load_more_commits(true) else {
+            return;
+        };
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            let _ = load_more_commits_task(
+                state,
+                endpoint,
+                wake,
+                params.conn_id,
+                params.ws_id,
+                params.repo_rel,
+                params.head_opt,
+                params.offset,
+                params.git_gen,
+                params.commit_gen,
+            )
+            .await;
+        });
     }
 
     pub fn load_more_commits_blocking(&self) -> tekes_agent_contract::Result<()> {
-        let (ws_id, repo_rel, head_opt, offset_opt) = {
-            let g = self.state.lock().expect("ws lock");
-            (
-                g.workspace_id.clone(),
-                selected_repo_relative_path(&g),
-                g.commit_log_head.clone(),
-                g.next_commit_offset,
-            )
-        };
-        let Some(offset) = offset_opt else {
+        let Some(params) = self.prepare_load_more_commits(false) else {
             return Ok(());
         };
-        let mut payload = json!({
-            "workspaceId": ws_id,
-            "limit": 50,
-            "offset": offset,
-        });
-        if let Some(rel) = repo_rel {
-            payload["repositoryPath"] = Value::String(rel);
-        }
-        if let Some(head) = head_opt {
-            payload["head"] = Value::String(head);
-        }
-        let val = self.handle.block_on(self.endpoint.call(
-            WorkspaceMethod::GitLog,
-            payload,
-            "wse-git-log-more",
-        ))?;
-        let new_commits = parse_git_commits(&val);
-        let next_offset = val["nextOffset"].as_u64();
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.commits.extend(new_commits);
-            g.next_commit_offset = next_offset;
-            g.revision_seq = g.revision_seq.saturating_add(1);
-        }
-        self.wake.wake();
-        Ok(())
+        self.handle.block_on(load_more_commits_task(
+            Arc::clone(&self.state),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.wake),
+            params.conn_id,
+            params.ws_id,
+            params.repo_rel,
+            params.head_opt,
+            params.offset,
+            params.git_gen,
+            params.commit_gen,
+        ))
+    }
+
+    fn apply_select_base_branch(&self, branch: &str) {
+        let mut g = self.state.lock().expect("ws lock");
+        g.base_branch = Some(branch.to_owned());
+        g.review_scope = ChangesScope::Branch;
+        g.changes_mode = ChangesViewMode::WorkingTree;
+        g.mutation_error = None;
+        g.revision_seq = g.revision_seq.saturating_add(1);
+    }
+
+    pub fn select_base_branch_async(&self, branch: &str) {
+        self.apply_select_base_branch(branch);
+        self.reload_scope_diff_async();
     }
 
     pub fn select_base_branch_blocking(&self, branch: &str) -> tekes_agent_contract::Result<()> {
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.base_branch = Some(branch.to_owned());
-            g.review_scope = ChangesScope::Branch;
-            g.changes_mode = ChangesViewMode::WorkingTree;
-            g.mutation_error = None;
+        self.apply_select_base_branch(branch);
+        self.reload_scope_diff_blocking()
+    }
+
+    fn prepare_refresh_git_review(
+        &self,
+        set_loading: bool,
+    ) -> (
+        String,
+        String,
+        u64,
+        Option<String>,
+        Option<WorkspaceServiceCapabilities>,
+    ) {
+        let mut g = self.state.lock().expect("ws lock");
+        g.git_load_gen = g.git_load_gen.saturating_add(1);
+        g.diff_load_gen = g.diff_load_gen.saturating_add(1);
+        g.commits_loading = false;
+        if set_loading {
+            g.git_status_state = WorkspaceGitStatusState::Loading;
             g.revision_seq = g.revision_seq.saturating_add(1);
         }
-        self.reload_scope_diff_blocking()
+        (
+            g.connection_id.clone(),
+            g.workspace_id.clone(),
+            g.git_load_gen,
+            g.selected_repository_path.clone(),
+            g.capabilities.clone(),
+        )
+    }
+
+    pub fn refresh_git_review_async(&self) {
+        let (conn_id, ws_id, load_gen, existing_selected_repo, caps_opt) =
+            self.prepare_refresh_git_review(true);
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            let _ = refresh_git_review_task(
+                state,
+                endpoint,
+                wake,
+                conn_id,
+                ws_id,
+                load_gen,
+                existing_selected_repo,
+                caps_opt,
+            )
+            .await;
+        });
     }
 
     pub fn refresh_git_review_blocking(&self) -> tekes_agent_contract::Result<()> {
-        let (conn_id, ws_id, load_gen, existing_selected_repo, caps_opt) = {
-            let mut g = self.state.lock().expect("ws lock");
-            g.git_load_gen = g.git_load_gen.saturating_add(1);
-            (
-                g.connection_id.clone(),
-                g.workspace_id.clone(),
-                g.git_load_gen,
-                g.selected_repository_path.clone(),
-                g.capabilities.clone(),
-            )
-        };
-        let endpoint = Arc::clone(&self.endpoint);
-        let caps = match caps_opt {
-            Some(c) => c,
-            None => {
-                let val = self.handle.block_on(endpoint.call(
-                    WorkspaceMethod::Capabilities,
-                    json!({}),
-                    "wse-git-caps",
-                ))?;
-                let parsed: WorkspaceServiceCapabilities = serde_json::from_value(val)?;
-                let mut g = self.state.lock().expect("ws lock");
-                if g.connection_id == conn_id && g.workspace_id == ws_id {
-                    g.capabilities = Some(parsed.clone());
-                }
-                parsed
-            }
-        };
+        let (conn_id, ws_id, load_gen, existing_selected_repo, caps_opt) =
+            self.prepare_refresh_git_review(false);
+        self.handle.block_on(refresh_git_review_task(
+            Arc::clone(&self.state),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.wake),
+            conn_id,
+            ws_id,
+            load_gen,
+            existing_selected_repo,
+            caps_opt,
+        ))
+    }
 
-        let mut repositories = Vec::new();
-        let mut navigator_uncommitted: BTreeMap<String, (Option<u64>, Option<u64>, bool)> =
-            BTreeMap::new();
-
-        if caps.supports(WorkspaceMethod::GitChangesNavigator) {
-            let nav_res = self.handle.block_on(endpoint.call(
-                WorkspaceMethod::GitChangesNavigator,
-                json!({ "workspaceId": ws_id, "includeClean": true }),
-                &format!("wse-git-nav-{load_gen}"),
-            ));
-            match nav_res {
-                Err(err) => {
-                    let state = classify_git_error(&err);
-                    let mut g = self.state.lock().expect("ws lock");
-                    if g.connection_id == conn_id
-                        && g.workspace_id == ws_id
-                        && g.git_load_gen == load_gen
-                    {
-                        g.git_status_state = state;
-                        g.revision_seq = g.revision_seq.saturating_add(1);
-                    }
-                    drop(g);
-                    self.wake.wake();
-                    return Err(err);
-                }
-                Ok(nav_val) => {
-                    let root_repo_path = if caps.supports(WorkspaceMethod::GitRepository) {
-                        self.handle
-                            .block_on(endpoint.call(
-                                WorkspaceMethod::GitRepository,
-                                json!({ "workspaceId": ws_id, "repositoryPath": "" }),
-                                &format!("wse-git-root-{load_gen}"),
-                            ))
-                            .ok()
-                            .filter(|v| v["isRepository"] == true)
-                            .and_then(|v| v["repositoryRoot"].as_str().map(str::to_owned))
-                    } else {
-                        None
-                    };
-                    if let Some(arr) = nav_val["repositories"].as_array() {
-                        for r in arr {
-                            let Some(abs_root) = r["repositoryRoot"].as_str() else {
-                                continue;
-                            };
-                            let name = r["name"].as_str().unwrap_or("repo").to_owned();
-                            let is_ws_root = root_repo_path.as_deref() == Some(abs_root)
-                                || arr.iter().any(|other| {
-                                    other["repositoryRoot"].as_str().is_some_and(|cand| {
-                                        cand != abs_root
-                                            && cand.starts_with(&format!("{abs_root}/"))
-                                    })
-                                });
-                            let rel_path = if is_ws_root {
-                                String::new()
-                            } else {
-                                name.clone()
-                            };
-                            let uncommitted_len =
-                                r["uncommitted"].as_array().map(|u| u.len()).unwrap_or(0);
-                            if (existing_selected_repo.as_deref() == Some(abs_root)
-                                || (existing_selected_repo.is_none() && repositories.is_empty()))
-                                && let Some(uarr) = r["uncommitted"].as_array()
-                            {
-                                for item in uarr {
-                                    if let Some(p) = item["path"].as_str() {
-                                        navigator_uncommitted.insert(
-                                            p.to_owned(),
-                                            (
-                                                item["additions"].as_u64(),
-                                                item["deletions"].as_u64(),
-                                                item["isBinary"].as_bool().unwrap_or(false),
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                            repositories.push(WorkspaceGitRepository {
-                                repository_root: abs_root.to_owned(),
-                                relative_path: rel_path,
-                                name,
-                                branch: r["branch"].as_str().map(str::to_owned),
-                                head: r["head"].as_str().map(str::to_owned),
-                                detached: r["detached"].as_bool().unwrap_or(false),
-                                upstream: r["upstream"].as_str().map(str::to_owned),
-                                uncommitted_count: uncommitted_len,
-                            });
-                        }
-                    }
-                    if repositories.is_empty() {
-                        let mut g = self.state.lock().expect("ws lock");
-                        if g.connection_id == conn_id
-                            && g.workspace_id == ws_id
-                            && g.git_load_gen == load_gen
-                        {
-                            g.git_status_state = WorkspaceGitStatusState::NotRepository(
-                                "This workspace does not contain a Git repository.".into(),
-                            );
-                            g.repositories.clear();
-                            g.selected_repository_path = None;
-                            g.git_branch = "No repo".into();
-                            g.git_head = None;
-                            g.git_detached = false;
-                            g.git_upstream = None;
-                            g.branches.clear();
-                            g.default_branch = None;
-                            g.commits.clear();
-                            g.next_commit_offset = None;
-                            g.working_files.clear();
-                            g.uncommitted_files.clear();
-                            g.scope_files.clear();
-                            g.parsed_scope_diffs.clear();
-                            g.checked_commit_paths.clear();
-                            g.selected_change_path = None;
-                            g.selected_diff_text.clear();
-                            g.full_unified_diff.clear();
-                            g.selected_file_is_binary = false;
-                            g.revision_seq = g.revision_seq.saturating_add(1);
-                        }
-                        drop(g);
-                        self.wake.wake();
-                        return Ok(());
-                    }
-                }
-            }
-        } else if caps.supports(WorkspaceMethod::GitStatus) {
-            repositories.push(WorkspaceGitRepository {
-                repository_root: String::new(),
-                relative_path: String::new(),
-                name: "Workspace".to_owned(),
-                branch: None,
-                head: None,
-                detached: false,
-                upstream: None,
-                uncommitted_count: 0,
-            });
-        } else {
-            let mut g = self.state.lock().expect("ws lock");
-            if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_load_gen == load_gen {
-                g.git_status_state = WorkspaceGitStatusState::Unavailable(
-                    "Git review is unavailable for this endpoint.".into(),
-                );
-                g.revision_seq = g.revision_seq.saturating_add(1);
-            }
-            drop(g);
-            self.wake.wake();
-            return Ok(());
-        }
-
-        let selected_repo = existing_selected_repo
-            .filter(|sel| repositories.iter().any(|r| &r.repository_root == sel))
-            .unwrap_or_else(|| repositories[0].repository_root.clone());
-        let repo_rel = repositories
-            .iter()
-            .find(|r| r.repository_root == selected_repo)
-            .map(|r| r.relative_path.clone())
-            .filter(|rel| !rel.is_empty());
-
-        let with_repo_path = |mut obj: Value| -> Value {
-            if let Some(rel) = &repo_rel {
-                obj["repositoryPath"] = Value::String(rel.clone());
-            }
-            obj
-        };
-
-        let mut git_branch = "main".to_owned();
-        let mut git_head: Option<String> = None;
-        let mut git_detached = false;
-        let mut git_upstream: Option<String> = None;
-        let mut git_revision = "r1".to_owned();
-        let mut uncommitted_files = Vec::new();
-        let mut working_files = Vec::new();
-
-        if caps.supports(WorkspaceMethod::GitStatus) {
-            match self.handle.block_on(endpoint.call(
-                WorkspaceMethod::GitStatus,
-                with_repo_path(json!({ "workspaceId": ws_id })),
-                &format!("wse-git-status-{load_gen}"),
-            )) {
-                Err(err) => {
-                    let state = classify_git_error(&err);
-                    let mut g = self.state.lock().expect("ws lock");
-                    if g.connection_id == conn_id
-                        && g.workspace_id == ws_id
-                        && g.git_load_gen == load_gen
-                    {
-                        g.git_status_state = state;
-                        g.repositories = repositories;
-                        g.selected_repository_path = Some(selected_repo);
-                        g.revision_seq = g.revision_seq.saturating_add(1);
-                    }
-                    drop(g);
-                    self.wake.wake();
-                    return Err(err);
-                }
-                Ok(status_val) => {
-                    git_detached = status_val["detached"].as_bool().unwrap_or(false);
-                    git_head = status_val["head"].as_str().map(str::to_owned);
-                    git_upstream = status_val["upstream"].as_str().map(str::to_owned);
-                    git_branch = status_val["branch"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            if git_detached {
-                                "Detached HEAD".to_owned()
-                            } else if git_head.is_none() {
-                                "Unborn branch".to_owned()
-                            } else {
-                                "HEAD".to_owned()
-                            }
-                        });
-                    git_revision = status_val["revision"]
-                        .as_str()
-                        .or(git_head.as_deref())
-                        .unwrap_or("unborn")
-                        .to_owned();
-
-                    if let Some(arr) = status_val["changes"].as_array() {
-                        for c in arr {
-                            let Some(path) = c["path"].as_str() else {
-                                continue;
-                            };
-                            let original_path = c["originalPath"].as_str().map(str::to_owned);
-                            let kind = c["kind"].as_str().unwrap_or("ordinary").to_owned();
-                            let index_status = c["indexStatus"].as_str().unwrap_or(".").to_owned();
-                            let work_tree_status =
-                                c["workTreeStatus"].as_str().unwrap_or(".").to_owned();
-                            let is_conflict = c["isConflict"].as_bool().unwrap_or(false);
-                            let badge = if is_conflict {
-                                "U".to_owned()
-                            } else if kind == "untracked" {
-                                "?".to_owned()
-                            } else if kind == "renamed" {
-                                "R".to_owned()
-                            } else if kind == "copied" {
-                                "C".to_owned()
-                            } else if work_tree_status != "." {
-                                work_tree_status.clone()
-                            } else {
-                                index_status.clone()
-                            };
-                            let (add, del, is_bin) = navigator_uncommitted
-                                .get(path)
-                                .cloned()
-                                .unwrap_or((None, None, false));
-                            uncommitted_files.push(WorkspaceGitFileChange {
-                                path: path.to_owned(),
-                                original_path,
-                                kind: kind.clone(),
-                                status_badge: badge,
-                                index_status,
-                                work_tree_status,
-                                additions: add,
-                                deletions: del,
-                                is_binary: is_bin,
-                                is_conflict,
-                            });
-                            working_files.push(WorkspaceChangedItem {
-                                path: path.to_owned(),
-                                status: kind,
-                                additions: add.unwrap_or(0),
-                                deletions: del.unwrap_or(0),
-                            });
-                        }
-                    } else if let Some(arr) = status_val["files"].as_array() {
-                        for f in arr {
-                            let Some(path) = f["path"].as_str() else {
-                                continue;
-                            };
-                            let st = f["status"].as_str().unwrap_or("modified").to_owned();
-                            let add = f["additions"].as_u64().unwrap_or(0);
-                            let del = f["deletions"].as_u64().unwrap_or(0);
-                            uncommitted_files.push(WorkspaceGitFileChange {
-                                path: path.to_owned(),
-                                original_path: None,
-                                kind: st.clone(),
-                                status_badge: "M".to_owned(),
-                                index_status: ".".to_owned(),
-                                work_tree_status: "M".to_owned(),
-                                additions: Some(add),
-                                deletions: Some(del),
-                                is_binary: false,
-                                is_conflict: false,
-                            });
-                            working_files.push(WorkspaceChangedItem {
-                                path: path.to_owned(),
-                                status: st,
-                                additions: add,
-                                deletions: del,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut branches = Vec::new();
-        let mut default_branch = None;
-        if caps.supports(WorkspaceMethod::GitBranches)
-            && let Ok(b_val) = self.handle.block_on(endpoint.call(
-                WorkspaceMethod::GitBranches,
-                with_repo_path(json!({ "workspaceId": ws_id })),
-                &format!("wse-git-branches-{load_gen}"),
-            ))
-        {
-            default_branch = b_val["defaultBranch"].as_str().map(str::to_owned);
-            if let Some(arr) = b_val["branches"].as_array() {
-                for b in arr {
-                    let Some(name) = b["name"].as_str() else {
-                        continue;
-                    };
-                    branches.push(WorkspaceGitBranch {
-                        name: name.to_owned(),
-                        is_current: b["isCurrent"].as_bool().unwrap_or(false),
-                        upstream: b["upstream"].as_str().map(str::to_owned),
-                        head: b["head"].as_str().unwrap_or("").to_owned(),
-                        is_merged: b["isMerged"].as_bool(),
-                        ahead_of_upstream: b["aheadOfUpstream"].as_u64(),
-                        behind_upstream: b["behindUpstream"].as_u64(),
-                    });
-                }
-            }
-        }
-
-        let mut commits = Vec::new();
-        let mut next_commit_offset = None;
-        let mut commit_log_head = None;
-        if caps.supports(WorkspaceMethod::GitLog)
-            && let Ok(log_val) = self.handle.block_on(endpoint.call(
-                WorkspaceMethod::GitLog,
-                with_repo_path(json!({ "workspaceId": ws_id, "limit": 50, "offset": 0 })),
-                &format!("wse-git-log-{load_gen}"),
-            ))
-        {
-            commit_log_head = log_val["head"].as_str().map(str::to_owned);
-            next_commit_offset = log_val["nextOffset"].as_u64();
-            commits = parse_git_commits(&log_val);
-        }
-
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            if g.connection_id != conn_id || g.workspace_id != ws_id || g.git_load_gen != load_gen {
-                return Ok(());
-            }
-            g.git_status_state = WorkspaceGitStatusState::Ready;
-            g.repositories = repositories;
-            g.selected_repository_path = Some(selected_repo);
-            g.git_branch = git_branch;
-            g.git_head = git_head;
-            g.git_detached = git_detached;
-            g.git_upstream = git_upstream;
-            g.git_revision = git_revision;
-            g.branches = branches;
-            g.default_branch = default_branch;
-            g.commits = commits;
-            g.next_commit_offset = next_commit_offset;
-            g.commit_log_head = commit_log_head;
-            g.working_files = working_files;
-            let valid_uncommitted: BTreeSet<String> = uncommitted_files
-                .iter()
-                .filter(|f| !f.is_conflict)
-                .map(|f| f.path.clone())
-                .collect();
-            if !g.commit_selection_initialized {
-                g.checked_commit_paths = valid_uncommitted;
-                g.commit_selection_initialized = !uncommitted_files.is_empty();
-            } else {
-                g.checked_commit_paths
-                    .retain(|p| valid_uncommitted.contains(p));
-            }
-            g.uncommitted_files = uncommitted_files;
-            if g.selected_commit_id.is_none() {
-                g.selected_commit_id = g
-                    .commits
-                    .first()
-                    .map(|c| c.id.clone())
-                    .or_else(|| g.git_head.clone());
-            }
-            if g.base_branch.is_none() {
-                g.base_branch = g
-                    .default_branch
-                    .clone()
-                    .or_else(|| g.git_upstream.clone())
-                    .or_else(|| {
-                        g.branches
-                            .iter()
-                            .find(|b| !b.is_current)
-                            .map(|b| b.name.clone())
-                    });
-            }
+    fn prepare_reload_scope_diff(&self, set_loading: bool) -> ReloadScopeParams {
+        let mut g = self.state.lock().expect("ws lock");
+        g.git_load_gen = g.git_load_gen.saturating_add(1);
+        g.diff_load_gen = g.diff_load_gen.saturating_add(1);
+        if set_loading {
+            g.scope_notice = Some("Loading changes…".to_owned());
             g.revision_seq = g.revision_seq.saturating_add(1);
         }
+        extract_reload_scope_params(&g)
+    }
 
-        self.reload_scope_diff_blocking()
+    pub fn reload_scope_diff_async(&self) {
+        let params = self.prepare_reload_scope_diff(true);
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            let _ = reload_scope_diff_task(state, endpoint, wake, params).await;
+        });
     }
 
     pub fn reload_scope_diff_blocking(&self) -> tekes_agent_contract::Result<()> {
-        let (
-            conn_id,
-            ws_id,
-            repo_root_opt,
-            repo_rel,
-            scope,
-            selected_commit_id,
-            base_branch,
-            default_branch,
-            git_head,
-            git_upstream,
-            git_revision,
-            uncommitted_files,
-            active_session_id,
-            selected_turn_id,
-            prev_selected_file,
-            caps_opt,
-        ) = {
-            let mut g = self.state.lock().expect("ws lock");
-            g.git_load_gen = g.git_load_gen.saturating_add(1);
-            (
-                g.connection_id.clone(),
-                g.workspace_id.clone(),
-                g.selected_repository_path.clone(),
-                selected_repo_relative_path(&g),
-                g.review_scope,
-                g.selected_commit_id.clone(),
-                g.base_branch.clone(),
-                g.default_branch.clone(),
-                g.git_head.clone(),
-                g.git_upstream.clone(),
-                g.git_revision.clone(),
-                g.uncommitted_files.clone(),
-                g.active_session_id.clone(),
-                g.selected_turn_id.clone(),
-                g.selected_change_path.clone(),
-                g.capabilities.clone(),
-            )
-        };
-        let load_gen = { self.state.lock().expect("ws lock").git_load_gen };
-        let endpoint = Arc::clone(&self.endpoint);
-
-        if matches!(scope, ChangesScope::LastTurn) {
-            let (Some(sid), Some(tid)) = (active_session_id, selected_turn_id) else {
-                let mut g = self.state.lock().expect("ws lock");
-                if g.connection_id == conn_id
-                    && g.workspace_id == ws_id
-                    && g.git_load_gen == load_gen
-                {
-                    g.scope_files.clear();
-                    g.parsed_scope_diffs.clear();
-                    g.selected_change_path = None;
-                    g.selected_diff_text.clear();
-                    g.full_unified_diff.clear();
-                    g.selected_diff_revision = "turn-none".into();
-                    g.selected_file_is_binary = false;
-                    g.scope_notice =
-                        Some("No recorded turn is available for this conversation.".into());
-                    g.revision_seq = g.revision_seq.saturating_add(1);
-                }
-                drop(g);
-                self.wake.wake();
-                return Ok(());
-            };
-            let turn_res = self.handle.block_on(endpoint.call(
-                WorkspaceMethod::TurnChanges,
-                json!({
-                    "workspaceId": ws_id,
-                    "sessionId": sid,
-                    "turnId": tid,
-                    "includeDiff": true,
-                }),
-                &format!("wse-turn-changes-{load_gen}"),
-            ));
-            match turn_res {
-                Err(err) => {
-                    let mut g = self.state.lock().expect("ws lock");
-                    if g.connection_id == conn_id
-                        && g.workspace_id == ws_id
-                        && g.git_load_gen == load_gen
-                    {
-                        g.scope_files.clear();
-                        g.parsed_scope_diffs.clear();
-                        g.selected_change_path = None;
-                        g.selected_diff_text.clear();
-                        g.full_unified_diff.clear();
-                        g.scope_notice = Some(format_workspace_error(&err));
-                        g.revision_seq = g.revision_seq.saturating_add(1);
-                    }
-                    drop(g);
-                    self.wake.wake();
-                    return Err(err);
-                }
-                Ok(val) => {
-                    let tc: WorkspaceTurnChanges = serde_json::from_value(val)?;
-                    let rev = format!("turn-{}-r{}", tc.turn_id, tc.revision);
-                    let mut files = Vec::new();
-                    let mut parsed_map = BTreeMap::new();
-                    let mut combined = String::new();
-                    let repo_prefix = repo_root_opt
-                        .as_deref()
-                        .filter(|r| !r.is_empty())
-                        .map(|r| format!("{}/", r.trim_end_matches('/')));
-
-                    for f in &tc.files {
-                        let display_path = match &repo_prefix {
-                            Some(pref) if f.path.starts_with(pref) => {
-                                f.path.trim_start_matches(pref).to_owned()
-                            }
-                            _ => f.path.clone(),
-                        };
-                        let diff_text = f.unified_diff.clone().unwrap_or_default();
-                        if !diff_text.is_empty() {
-                            if !combined.is_empty() {
-                                combined.push('\n');
-                            }
-                            combined.push_str(&diff_text);
-                        }
-                        let add = f.additions;
-                        let del = f.deletions;
-                        let is_bin = diff_text
-                            .lines()
-                            .any(|l| l.starts_with("Binary files ") && l.ends_with(" differ"));
-                        parsed_map.insert(
-                            display_path.clone(),
-                            ParsedFileDiff {
-                                path: display_path.clone(),
-                                original_path: None,
-                                is_binary: is_bin,
-                                additions: add.unwrap_or(0),
-                                deletions: del.unwrap_or(0),
-                                unified_diff: diff_text,
-                            },
-                        );
-                        files.push(WorkspaceGitFileChange {
-                            path: display_path,
-                            original_path: None,
-                            kind: f.state.clone(),
-                            status_badge: "T".to_owned(),
-                            index_status: ".".to_owned(),
-                            work_tree_status: "M".to_owned(),
-                            additions: add,
-                            deletions: del,
-                            is_binary: is_bin,
-                            is_conflict: false,
-                        });
-                    }
-                    let next_selected = prev_selected_file
-                        .filter(|p| files.iter().any(|f| &f.path == p))
-                        .or_else(|| files.first().map(|f| f.path.clone()));
-                    let (sel_diff, sel_bin) = next_selected
-                        .as_deref()
-                        .and_then(|p| parsed_map.get(p))
-                        .map(|d| (d.unified_diff.clone(), d.is_binary))
-                        .unwrap_or_default();
-                    let notice = match tc.state.as_str() {
-                        "available" if files.is_empty() => {
-                            Some(format!("No recorded edits in Turn {}.", tc.turn_id))
-                        }
-                        "available" => None,
-                        "unobserved" => Some(format!("No recorded edits in Turn {}.", tc.turn_id)),
-                        other => Some(format!(
-                            "Recorded edits for Turn {} are {} (incomplete diff).",
-                            tc.turn_id, other
-                        )),
-                    };
-
-                    let mut g = self.state.lock().expect("ws lock");
-                    if g.connection_id == conn_id
-                        && g.workspace_id == ws_id
-                        && g.git_load_gen == load_gen
-                    {
-                        g.turn_changes = Some(tc);
-                        g.scope_files = files;
-                        g.parsed_scope_diffs = parsed_map;
-                        g.selected_change_path = next_selected;
-                        g.selected_diff_text = sel_diff.clone();
-                        g.selected_diff_revision = rev;
-                        g.selected_diff_digest = sha256_prefixed(sel_diff.as_bytes());
-                        g.selected_file_is_binary = sel_bin;
-                        g.full_unified_diff = combined;
-                        g.diff_truncated = false;
-                        g.scope_notice = notice;
-                        g.revision_seq = g.revision_seq.saturating_add(1);
-                    }
-                    drop(g);
-                    self.wake.wake();
-                    return Ok(());
-                }
-            }
-        }
-
-        let Some(git_scope) = scope.git_scope() else {
-            return Ok(());
-        };
-        let revision_arg = match scope {
-            ChangesScope::Committed => selected_commit_id.clone().or_else(|| git_head.clone()),
-            ChangesScope::Branch => base_branch
-                .clone()
-                .or(default_branch)
-                .or(git_upstream.clone()),
-            _ => None,
-        };
-        if matches!(scope, ChangesScope::Committed) && revision_arg.is_none() {
-            let mut g = self.state.lock().expect("ws lock");
-            if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_load_gen == load_gen {
-                g.scope_files.clear();
-                g.parsed_scope_diffs.clear();
-                g.selected_change_path = None;
-                g.selected_diff_text.clear();
-                g.full_unified_diff.clear();
-                g.selected_diff_revision = "unborn".into();
-                g.selected_file_is_binary = false;
-                g.scope_notice = Some("No commits yet in this repository.".into());
-                g.revision_seq = g.revision_seq.saturating_add(1);
-            }
-            drop(g);
-            self.wake.wake();
-            return Ok(());
-        }
-        if matches!(scope, ChangesScope::Branch) && revision_arg.is_none() {
-            let mut g = self.state.lock().expect("ws lock");
-            if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_load_gen == load_gen {
-                g.scope_files.clear();
-                g.parsed_scope_diffs.clear();
-                g.selected_change_path = None;
-                g.selected_diff_text.clear();
-                g.full_unified_diff.clear();
-                g.selected_diff_revision = git_revision;
-                g.selected_file_is_binary = false;
-                g.scope_notice = Some("Select a comparison branch.".into());
-                g.revision_seq = g.revision_seq.saturating_add(1);
-            }
-            drop(g);
-            self.wake.wake();
-            return Ok(());
-        }
-
-        let supports_git_diff = caps_opt
-            .as_ref()
-            .is_none_or(|c| c.supports(WorkspaceMethod::GitDiff));
-        if !supports_git_diff {
-            return Ok(());
-        }
-
-        let mut payload = json!({
-            "workspaceId": ws_id,
-            "scope": git_scope,
-        });
-        if let Some(rel) = &repo_rel {
-            payload["repositoryPath"] = Value::String(rel.clone());
-        }
-        if let Some(rev) = &revision_arg {
-            payload["revision"] = Value::String(rev.clone());
-        }
-        let diff_res = self.handle.block_on(endpoint.call(
-            WorkspaceMethod::GitDiff,
-            payload,
-            &format!("wse-git-diff-{load_gen}"),
-        ));
-        let val = match diff_res {
-            Ok(v) => v,
-            Err(err) => {
-                let mut g = self.state.lock().expect("ws lock");
-                if g.connection_id == conn_id
-                    && g.workspace_id == ws_id
-                    && g.git_load_gen == load_gen
-                {
-                    g.scope_files.clear();
-                    g.parsed_scope_diffs.clear();
-                    g.selected_change_path = None;
-                    g.selected_diff_text.clear();
-                    g.full_unified_diff.clear();
-                    g.scope_notice = Some(format_workspace_error(&err));
-                    g.revision_seq = g.revision_seq.saturating_add(1);
-                }
-                drop(g);
-                self.wake.wake();
-                return Err(err);
-            }
-        };
-
-        let mut combined_diff = val["unifiedDiff"]
-            .as_str()
-            .or_else(|| val["diff"].as_str())
-            .unwrap_or("")
-            .to_owned();
-        let mut truncated = val["truncated"].as_bool().unwrap_or(false);
-
-        if matches!(scope, ChangesScope::Uncommitted | ChangesScope::Unstaged) {
-            let untracked_paths: Vec<String> = uncommitted_files
-                .iter()
-                .filter(|f| f.kind == "untracked")
-                .map(|f| f.path.clone())
-                .collect();
-            if !untracked_paths.is_empty() {
-                let mut ut_payload = json!({
-                    "workspaceId": ws_id,
-                    "scope": git_scope,
-                    "paths": untracked_paths,
-                });
-                if let Some(rel) = &repo_rel {
-                    ut_payload["repositoryPath"] = Value::String(rel.clone());
-                }
-                if let Ok(ut_val) = self.handle.block_on(endpoint.call(
-                    WorkspaceMethod::GitDiff,
-                    ut_payload,
-                    &format!("wse-git-diff-untracked-{load_gen}"),
-                )) {
-                    let ut_diff = ut_val["unifiedDiff"].as_str().unwrap_or("");
-                    if !ut_diff.is_empty() {
-                        if !combined_diff.is_empty() && !combined_diff.ends_with('\n') {
-                            combined_diff.push('\n');
-                        }
-                        combined_diff.push_str(ut_diff);
-                    }
-                    truncated |= ut_val["truncated"].as_bool().unwrap_or(false);
-                }
-            }
-        }
-
-        let parsed_list = parse_multi_file_unified_diff(&combined_diff);
-        let mut parsed_map = BTreeMap::new();
-        for p in &parsed_list {
-            parsed_map.insert(p.path.clone(), p.clone());
-        }
-
-        let mut scope_files = Vec::new();
-        let mut seen = BTreeSet::new();
-        let status_map: BTreeMap<String, WorkspaceGitFileChange> = uncommitted_files
-            .iter()
-            .map(|f| (f.path.clone(), f.clone()))
-            .collect();
-
-        for p in &parsed_list {
-            seen.insert(p.path.clone());
-            if let Some(existing) = status_map.get(&p.path) {
-                let mut item = existing.clone();
-                if item.additions.is_none() {
-                    item.additions = Some(p.additions);
-                }
-                if item.deletions.is_none() {
-                    item.deletions = Some(p.deletions);
-                }
-                item.is_binary |= p.is_binary;
-                scope_files.push(item);
-            } else {
-                scope_files.push(WorkspaceGitFileChange {
-                    path: p.path.clone(),
-                    original_path: p.original_path.clone(),
-                    kind: "diff".to_owned(),
-                    status_badge: if p.original_path.is_some() {
-                        "R".to_owned()
-                    } else if p.deletions > 0 && p.additions == 0 {
-                        "D".to_owned()
-                    } else if p.additions > 0 && p.deletions == 0 {
-                        "A".to_owned()
-                    } else {
-                        "M".to_owned()
-                    },
-                    index_status: ".".to_owned(),
-                    work_tree_status: "M".to_owned(),
-                    additions: Some(p.additions),
-                    deletions: Some(p.deletions),
-                    is_binary: p.is_binary,
-                    is_conflict: false,
-                });
-            }
-        }
-
-        if matches!(
-            scope,
-            ChangesScope::Uncommitted | ChangesScope::Unstaged | ChangesScope::Staged
-        ) {
-            for f in &uncommitted_files {
-                let include = match scope {
-                    ChangesScope::Uncommitted => true,
-                    ChangesScope::Staged => f.index_status != "." && f.index_status != "?",
-                    ChangesScope::Unstaged => {
-                        f.kind == "untracked"
-                            || (f.work_tree_status != "." && f.work_tree_status != " ")
-                    }
-                    _ => false,
-                };
-                if include && seen.insert(f.path.clone()) {
-                    scope_files.push(f.clone());
-                }
-            }
-        }
-
-        let diff_rev = match scope {
-            ChangesScope::Committed => revision_arg.as_deref().unwrap_or(&git_revision).to_owned(),
-            ChangesScope::Branch => format!(
-                "branch:{}@{}",
-                revision_arg.as_deref().unwrap_or("base"),
-                git_head.as_deref().unwrap_or("HEAD")
-            ),
-            _ => val["revision"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| git_revision.clone()),
-        };
-
-        let next_selected = prev_selected_file
-            .filter(|p| scope_files.iter().any(|f| &f.path == p))
-            .or_else(|| scope_files.first().map(|f| f.path.clone()));
-        let (sel_diff, sel_bin) = next_selected
-            .as_deref()
-            .and_then(|p| parsed_map.get(p))
-            .map(|d| (d.unified_diff.clone(), d.is_binary))
-            .unwrap_or_default();
-        let empty_notice = if truncated {
-            Some("Diff is truncated; totals cover the displayed portion.".into())
-        } else if scope_files.is_empty() {
-            Some(match scope {
-                ChangesScope::Uncommitted => {
-                    "Working tree is clean (no uncommitted changes).".into()
-                }
-                ChangesScope::Staged => "No staged changes in index.".into(),
-                ChangesScope::Unstaged => "No unstaged changes in working tree.".into(),
-                ChangesScope::Committed => "Selected commit has no file diff.".into(),
-                ChangesScope::Branch => "No differences against comparison branch.".into(),
-                ChangesScope::LastTurn => "No recorded edits in turn.".into(),
-            })
-        } else {
-            None
-        };
-
-        let mut g = self.state.lock().expect("ws lock");
-        if g.connection_id != conn_id || g.workspace_id != ws_id || g.git_load_gen != load_gen {
-            return Ok(());
-        }
-        g.scope_files = scope_files;
-        g.parsed_scope_diffs = parsed_map;
-        g.selected_change_path = next_selected;
-        g.selected_diff_text = sel_diff.clone();
-        g.selected_diff_revision = diff_rev;
-        g.selected_diff_digest = sha256_prefixed(sel_diff.as_bytes());
-        g.selected_file_is_binary = sel_bin;
-        g.full_unified_diff = combined_diff;
-        g.diff_truncated = truncated;
-        g.scope_notice = empty_notice;
-        g.revision_seq = g.revision_seq.saturating_add(1);
-        drop(g);
-        self.wake.wake();
-        Ok(())
+        let params = self.prepare_reload_scope_diff(false);
+        self.handle.block_on(reload_scope_diff_task(
+            Arc::clone(&self.state),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.wake),
+            params,
+        ))
     }
 
     pub fn snapshot_git_review(&self) -> GitReviewSnapshot {
@@ -2682,9 +2184,11 @@ impl WorkspaceBinding {
         let has_conflicts = g.uncommitted_files.iter().any(|f| f.is_conflict);
         let ready = matches!(g.git_status_state, WorkspaceGitStatusState::Ready);
         let can_change_branch = ready
+            && !g.git_mutation_in_flight
             && (caps_allow_branch_op(g.capabilities.as_ref(), "branch.create")
                 || caps_allow_branch_op(g.capabilities.as_ref(), "branch.switch"));
         let can_commit = ready
+            && !g.git_mutation_in_flight
             && caps_allow_commit(g.capabilities.as_ref())
             && !g.checked_commit_paths.is_empty()
             && !has_conflicts;
@@ -2732,48 +2236,68 @@ impl WorkspaceBinding {
         }
     }
 
-    pub fn load_artifact_blocking(&self, path: &str) -> LoadedArtifact {
-        let ws_id = self.workspace_id();
-        let result = self.handle.block_on(self.endpoint.call(
-            WorkspaceMethod::FilesRead,
-            json!({
-                "workspaceId": ws_id,
-                "path": path,
-                "maxBytes": BOUNDED_PREVIEW_BYTES,
-            }),
-            "wse-read-artifact",
-        ));
-
-        let artifact = match result {
-            Err(err) => LoadedArtifact {
-                workspace_id: ws_id,
-                path: path.to_owned(),
-                revision: "err".into(),
-                digest: String::new(),
-                content: LoadedArtifactContent::Error(err.to_string()),
-            },
-            Ok(val) => {
-                let parsed: tekes_agent_contract::Result<WorkspaceFileContent> =
-                    serde_json::from_value(val).map_err(Into::into);
-                match parsed {
-                    Err(err) => LoadedArtifact {
-                        workspace_id: ws_id,
-                        path: path.to_owned(),
-                        revision: "err".into(),
-                        digest: String::new(),
-                        content: LoadedArtifactContent::Error(err.to_string()),
-                    },
-                    Ok(file) => decode_artifact(&file),
-                }
-            }
-        };
-        {
-            let mut g = self.state.lock().expect("ws lock");
-            g.loaded_artifacts.insert(path.to_owned(), artifact.clone());
+    fn prepare_load_artifact(&self, path: &str, force_loading: bool) -> (String, String, u64) {
+        let mut g = self.state.lock().expect("ws lock");
+        let conn_id = g.connection_id.clone();
+        let ws_id = g.workspace_id.clone();
+        let next_gen = g
+            .artifact_generations
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        g.artifact_generations.insert(path.to_owned(), next_gen);
+        if force_loading || !g.loaded_artifacts.contains_key(path) {
+            g.loaded_artifacts.insert(
+                path.to_owned(),
+                LoadedArtifact {
+                    workspace_id: ws_id.clone(),
+                    path: path.to_owned(),
+                    revision: String::new(),
+                    digest: String::new(),
+                    content: LoadedArtifactContent::Loading,
+                },
+            );
             g.revision_seq = g.revision_seq.saturating_add(1);
         }
+        (conn_id, ws_id, next_gen)
+    }
+
+    pub fn load_artifact_async(&self, path: &str) {
+        let (conn_id, ws_id, art_gen) = self.prepare_load_artifact(path, false);
         self.wake.wake();
-        artifact
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        let path = path.to_owned();
+        self.handle.spawn(async move {
+            let _ = load_artifact_task(state, endpoint, wake, conn_id, ws_id, path, art_gen).await;
+        });
+    }
+
+    pub fn reload_artifact_async(&self, path: &str) {
+        let (conn_id, ws_id, art_gen) = self.prepare_load_artifact(path, true);
+        self.wake.wake();
+        let state = Arc::clone(&self.state);
+        let endpoint = Arc::clone(&self.endpoint);
+        let wake = Arc::clone(&self.wake);
+        let path = path.to_owned();
+        self.handle.spawn(async move {
+            let _ = load_artifact_task(state, endpoint, wake, conn_id, ws_id, path, art_gen).await;
+        });
+    }
+
+    pub fn load_artifact_blocking(&self, path: &str) -> LoadedArtifact {
+        let (conn_id, ws_id, art_gen) = self.prepare_load_artifact(path, false);
+        self.handle.block_on(load_artifact_task(
+            Arc::clone(&self.state),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.wake),
+            conn_id,
+            ws_id,
+            path.to_owned(),
+            art_gen,
+        ))
     }
 
     pub fn get_artifact(&self, path: &str) -> Option<LoadedArtifact> {
@@ -3210,4 +2734,2095 @@ pub fn parse_multi_file_unified_diff(raw: &str) -> Vec<ParsedFileDiff> {
         });
     }
     parsed
+}
+
+struct CommitCheckedPathsParams {
+    conn_id: String,
+    ws_id: String,
+    paths: Vec<String>,
+    repo_rel: Option<String>,
+    msg: String,
+    mut_gen: u64,
+}
+
+struct LoadMoreCommitsParams {
+    conn_id: String,
+    ws_id: String,
+    repo_rel: Option<String>,
+    head_opt: Option<String>,
+    offset: u64,
+    git_gen: u64,
+    commit_gen: u64,
+}
+
+struct ReloadScopeParams {
+    conn_id: String,
+    ws_id: String,
+    load_gen: u64,
+    repo_root_opt: Option<String>,
+    repo_rel: Option<String>,
+    scope: ChangesScope,
+    selected_commit_id: Option<String>,
+    base_branch: Option<String>,
+    default_branch: Option<String>,
+    git_head: Option<String>,
+    git_upstream: Option<String>,
+    git_revision: String,
+    uncommitted_files: Vec<WorkspaceGitFileChange>,
+    active_session_id: Option<String>,
+    selected_turn_id: Option<String>,
+    prev_selected_file: Option<String>,
+    caps_opt: Option<WorkspaceServiceCapabilities>,
+}
+
+fn extract_reload_scope_params(g: &WorkspaceUiState) -> ReloadScopeParams {
+    ReloadScopeParams {
+        conn_id: g.connection_id.clone(),
+        ws_id: g.workspace_id.clone(),
+        load_gen: g.git_load_gen,
+        repo_root_opt: g.selected_repository_path.clone(),
+        repo_rel: selected_repo_relative_path(g),
+        scope: g.review_scope,
+        selected_commit_id: g.selected_commit_id.clone(),
+        base_branch: g.base_branch.clone(),
+        default_branch: g.default_branch.clone(),
+        git_head: g.git_head.clone(),
+        git_upstream: g.git_upstream.clone(),
+        git_revision: g.git_revision.clone(),
+        uncommitted_files: g.uncommitted_files.clone(),
+        active_session_id: g.active_session_id.clone(),
+        selected_turn_id: g.selected_turn_id.clone(),
+        prev_selected_file: g.selected_change_path.clone(),
+        caps_opt: g.capabilities.clone(),
+    }
+}
+
+async fn browse_current_dir_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    conn_id: String,
+    ws_id: String,
+    dir_path: String,
+    browse_gen: u64,
+) -> tekes_agent_contract::Result<()> {
+    let listing_res = endpoint
+        .call(
+            WorkspaceMethod::FilesList,
+            json!({ "workspaceId": ws_id, "path": dir_path, "limit": 2000 }),
+            &format!("wse-list-{browse_gen}"),
+        )
+        .await;
+
+    match listing_res {
+        Err(err) => {
+            let status = classify_workspace_error(&err);
+            let applied = {
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id != conn_id
+                    || g.workspace_id != ws_id
+                    || g.browse_generation != browse_gen
+                {
+                    return Ok(());
+                }
+                g.tree_items.clear();
+                g.files_status = status;
+                g.revision_seq = g.revision_seq.saturating_add(1);
+                true
+            };
+            if applied {
+                wake.wake();
+            }
+            Err(err)
+        }
+        Ok(val) => {
+            let listing: WorkspaceFileListing = serde_json::from_value(val)?;
+            let mut items: Vec<WorkspaceTreeItem> = Vec::with_capacity(listing.entries.len());
+            for entry in listing.entries {
+                if entry.name == ".git" {
+                    continue;
+                }
+                let is_dir = entry.kind == "directory";
+                items.push(WorkspaceTreeItem {
+                    path: entry.path,
+                    parent_path: (!dir_path.is_empty()).then(|| dir_path.clone()),
+                    name: entry.name,
+                    is_dir,
+                    hidden: entry.hidden,
+                });
+            }
+            items.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+            let total_entries = items.len();
+            let status = if total_entries == 0 {
+                WorkspaceFilesStatus::Empty { is_search: false }
+            } else {
+                WorkspaceFilesStatus::Ready {
+                    truncated: listing.truncated,
+                    is_search: false,
+                    total_entries,
+                }
+            };
+            {
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id != conn_id
+                    || g.workspace_id != ws_id
+                    || g.browse_generation != browse_gen
+                {
+                    return Ok(());
+                }
+                g.tree_items = items;
+                g.files_status = status;
+                if g.selected_file_path.is_none() {
+                    g.selected_file_path = g
+                        .tree_items
+                        .iter()
+                        .filter(|i| g.show_hidden || !i.hidden)
+                        .find(|i| !i.is_dir)
+                        .or_else(|| g.tree_items.iter().find(|i| g.show_hidden || !i.hidden))
+                        .map(|i| i.path.clone());
+                }
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            wake.wake();
+            Ok(())
+        }
+    }
+}
+
+async fn search_files_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    conn_id: String,
+    ws_id: String,
+    query: String,
+    browse_gen: u64,
+) {
+    let res = endpoint
+        .call(
+            WorkspaceMethod::FilesSearch,
+            json!({ "workspaceId": ws_id, "query": query.trim() }),
+            &format!("wse-search-{browse_gen}"),
+        )
+        .await;
+
+    match res {
+        Err(err) => {
+            let status = classify_workspace_error(&err);
+            {
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id != conn_id
+                    || g.workspace_id != ws_id
+                    || g.browse_generation != browse_gen
+                {
+                    return;
+                }
+                g.file_search_query = query;
+                g.search_results.clear();
+                g.files_status = status;
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            wake.wake();
+        }
+        Ok(val) => {
+            let Ok(listing) = serde_json::from_value::<WorkspaceFileListing>(val) else {
+                {
+                    let mut g = state.lock().expect("ws lock");
+                    if g.connection_id != conn_id
+                        || g.workspace_id != ws_id
+                        || g.browse_generation != browse_gen
+                    {
+                        return;
+                    }
+                    g.file_search_query = query;
+                    g.search_results.clear();
+                    g.files_status = WorkspaceFilesStatus::Error("Invalid search response".into());
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                wake.wake();
+                return;
+            };
+            let results: Vec<WorkspaceTreeItem> = listing
+                .entries
+                .into_iter()
+                .map(|e| WorkspaceTreeItem {
+                    path: e.path,
+                    parent_path: None,
+                    name: e.name,
+                    is_dir: e.kind == "directory",
+                    hidden: e.hidden,
+                })
+                .collect();
+            let total_entries = results.len();
+            let status = if total_entries == 0 {
+                WorkspaceFilesStatus::Empty { is_search: true }
+            } else {
+                WorkspaceFilesStatus::Ready {
+                    truncated: listing.truncated,
+                    is_search: true,
+                    total_entries,
+                }
+            };
+            {
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id != conn_id
+                    || g.workspace_id != ws_id
+                    || g.browse_generation != browse_gen
+                {
+                    return;
+                }
+                g.file_search_query = query;
+                g.search_results = results;
+                g.files_status = status;
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            wake.wake();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_diff_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    conn_id: String,
+    ws_id: String,
+    expected_rev: String,
+    diff_gen: u64,
+    path: String,
+    repo_rel: Option<String>,
+) -> tekes_agent_contract::Result<()> {
+    let mut req = json!({
+        "workspaceId": ws_id,
+        "paths": [path],
+        "scope": "all",
+    });
+    if let Some(rel) = repo_rel {
+        req["repositoryPath"] = Value::String(rel);
+    }
+    let val = match endpoint
+        .call(
+            WorkspaceMethod::GitDiff,
+            req,
+            &format!("wse-diff-{diff_gen}"),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            let applied = {
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id == conn_id
+                    && g.workspace_id == ws_id
+                    && g.diff_load_gen == diff_gen
+                    && g.selected_change_path.as_deref() == Some(path.as_str())
+                {
+                    g.scope_notice = Some(format_workspace_error(&err));
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                wake.wake();
+            }
+            return Err(err);
+        }
+    };
+    let resp_ws = val["workspaceId"].as_str().unwrap_or("");
+    let resp_rev = val["revision"].as_str().unwrap_or("");
+    let raw_diff = val["unifiedDiff"]
+        .as_str()
+        .or_else(|| val["diff"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let is_binary = val["isBinary"].as_bool().unwrap_or(false);
+    let digest = val["digest"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| sha256_prefixed(raw_diff.as_bytes()));
+    let mut g = state.lock().expect("ws lock");
+    if g.connection_id != conn_id
+        || g.workspace_id != ws_id
+        || g.diff_load_gen != diff_gen
+        || (!resp_ws.is_empty() && resp_ws != ws_id)
+        || g.selected_change_path.as_deref() != Some(path.as_str())
+        || (!resp_rev.is_empty() && resp_rev != expected_rev && g.git_revision != resp_rev)
+    {
+        return Ok(());
+    }
+    let effective_rev = if resp_rev.is_empty() {
+        g.git_revision.clone()
+    } else {
+        resp_rev.to_owned()
+    };
+    g.selected_diff_revision = effective_rev;
+    g.selected_diff_digest = digest;
+    g.selected_diff_text = raw_diff;
+    g.selected_file_is_binary = is_binary;
+    if g.scope_notice
+        .as_deref()
+        .is_some_and(|n| n.starts_with("Loading diff for "))
+    {
+        g.scope_notice = None;
+    }
+    g.revision_seq = g.revision_seq.saturating_add(1);
+    drop(g);
+    wake.wake();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_checked_paths_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    conn_id: String,
+    ws_id: String,
+    paths: Vec<String>,
+    repo_rel: Option<String>,
+    msg: String,
+    mut_gen: u64,
+) -> tekes_agent_contract::Result<()> {
+    let mut payload = json!({
+        "workspaceId": ws_id,
+        "message": msg,
+        "paths": paths,
+    });
+    if let Some(rel) = repo_rel {
+        payload["repositoryPath"] = Value::String(rel);
+    }
+    let res = match endpoint
+        .call(
+            WorkspaceMethod::GitCommit,
+            payload,
+            &format!("wse-commit-checked-{mut_gen}"),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            let mut g = state.lock().expect("ws lock");
+            if g.connection_id == conn_id
+                && g.workspace_id == ws_id
+                && g.git_mutation_gen == mut_gen
+            {
+                g.git_mutation_in_flight = false;
+                g.mutation_notice = None;
+                g.mutation_error = Some(format_workspace_error(&err));
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            drop(g);
+            wake.wake();
+            return Err(err);
+        }
+    };
+    let short = res["shortCommit"]
+        .as_str()
+        .or_else(|| res["revision"].as_str())
+        .or_else(|| res["commit"].as_str())
+        .unwrap_or("head");
+    let subject = res["subject"].as_str().unwrap_or(&msg);
+    let refresh_params = {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id != conn_id || g.workspace_id != ws_id || g.git_mutation_gen != mut_gen {
+            return Ok(());
+        }
+        g.git_mutation_in_flight = false;
+        for committed in &paths {
+            g.checked_commit_paths.remove(committed);
+        }
+        g.commit_selection_initialized = true;
+        g.last_commit_status = Some(format!("已提交到 {short}"));
+        g.mutation_notice = Some(format!("Committed {short}: {subject}"));
+        g.mutation_error = None;
+        g.git_load_gen = g.git_load_gen.saturating_add(1);
+        g.diff_load_gen = g.diff_load_gen.saturating_add(1);
+        g.commits_loading = false;
+        g.revision_seq = g.revision_seq.saturating_add(1);
+        (
+            g.git_load_gen,
+            g.selected_repository_path.clone(),
+            g.capabilities.clone(),
+        )
+    };
+    wake.wake();
+    let _ = refresh_git_review_task(
+        state,
+        endpoint,
+        wake,
+        conn_id,
+        ws_id,
+        refresh_params.0,
+        refresh_params.1,
+        refresh_params.2,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mutate_branch_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    conn_id: String,
+    ws_id: String,
+    repo_rel: Option<String>,
+    operation: String,
+    trimmed: String,
+    mut_gen: u64,
+) -> tekes_agent_contract::Result<()> {
+    let mut payload = json!({
+        "workspaceId": ws_id,
+        "operation": operation,
+        "name": trimmed,
+    });
+    if let Some(rel) = repo_rel {
+        payload["repositoryPath"] = Value::String(rel);
+    }
+    if let Err(err) = endpoint
+        .call(
+            WorkspaceMethod::GitChangeBranch,
+            payload,
+            &format!("wse-branch-{mut_gen}"),
+        )
+        .await
+    {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_mutation_gen == mut_gen {
+            g.git_mutation_in_flight = false;
+            g.mutation_notice = None;
+            g.mutation_error = Some(format_workspace_error(&err));
+            g.revision_seq = g.revision_seq.saturating_add(1);
+        }
+        drop(g);
+        wake.wake();
+        return Err(err);
+    }
+    let refresh_params = {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id != conn_id || g.workspace_id != ws_id || g.git_mutation_gen != mut_gen {
+            return Ok(());
+        }
+        g.git_mutation_in_flight = false;
+        g.mutation_error = None;
+        g.mutation_notice = Some(if operation == "create" {
+            format!("Created branch `{trimmed}`")
+        } else {
+            format!("Switched to branch `{trimmed}`")
+        });
+        g.git_load_gen = g.git_load_gen.saturating_add(1);
+        g.diff_load_gen = g.diff_load_gen.saturating_add(1);
+        g.commits_loading = false;
+        g.revision_seq = g.revision_seq.saturating_add(1);
+        (
+            g.git_load_gen,
+            g.selected_repository_path.clone(),
+            g.capabilities.clone(),
+        )
+    };
+    wake.wake();
+    let _ = refresh_git_review_task(
+        state,
+        endpoint,
+        wake,
+        conn_id,
+        ws_id,
+        refresh_params.0,
+        refresh_params.1,
+        refresh_params.2,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_more_commits_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    conn_id: String,
+    ws_id: String,
+    repo_rel: Option<String>,
+    head_opt: Option<String>,
+    offset: u64,
+    git_gen: u64,
+    commit_gen: u64,
+) -> tekes_agent_contract::Result<()> {
+    let mut payload = json!({
+        "workspaceId": ws_id,
+        "limit": 50,
+        "offset": offset,
+    });
+    if let Some(rel) = repo_rel {
+        payload["repositoryPath"] = Value::String(rel);
+    }
+    if let Some(head) = head_opt {
+        payload["head"] = Value::String(head);
+    }
+    let val = match endpoint
+        .call(
+            WorkspaceMethod::GitLog,
+            payload,
+            &format!("wse-git-log-more-{commit_gen}"),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            let applied = {
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id == conn_id
+                    && g.workspace_id == ws_id
+                    && g.git_load_gen == git_gen
+                    && g.commit_load_gen == commit_gen
+                {
+                    g.commits_loading = false;
+                    g.scope_notice = Some(format_workspace_error(&err));
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                wake.wake();
+            }
+            return Err(err);
+        }
+    };
+    let new_commits = parse_git_commits(&val);
+    let next_offset = val["nextOffset"].as_u64();
+    {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id != conn_id
+            || g.workspace_id != ws_id
+            || g.git_load_gen != git_gen
+            || g.commit_load_gen != commit_gen
+        {
+            return Ok(());
+        }
+        g.commits_loading = false;
+        g.commits.extend(new_commits);
+        g.next_commit_offset = next_offset;
+        if g.scope_notice
+            .as_deref()
+            .is_some_and(|n| n == "Loading more commits…")
+        {
+            g.scope_notice = None;
+        }
+        g.revision_seq = g.revision_seq.saturating_add(1);
+    }
+    wake.wake();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_git_review_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    conn_id: String,
+    ws_id: String,
+    load_gen: u64,
+    existing_selected_repo: Option<String>,
+    caps_opt: Option<WorkspaceServiceCapabilities>,
+) -> tekes_agent_contract::Result<()> {
+    let caps = match caps_opt {
+        Some(c) => c,
+        None => {
+            let val = match endpoint
+                .call(WorkspaceMethod::Capabilities, json!({}), "wse-git-caps")
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let st = classify_git_error(&err);
+                    let mut g = state.lock().expect("ws lock");
+                    if g.connection_id == conn_id
+                        && g.workspace_id == ws_id
+                        && g.git_load_gen == load_gen
+                    {
+                        g.git_status_state = st;
+                        g.revision_seq = g.revision_seq.saturating_add(1);
+                    }
+                    drop(g);
+                    wake.wake();
+                    return Err(err);
+                }
+            };
+            let parsed: WorkspaceServiceCapabilities = serde_json::from_value(val)?;
+            let mut g = state.lock().expect("ws lock");
+            if g.connection_id == conn_id && g.workspace_id == ws_id {
+                g.capabilities = Some(parsed.clone());
+            }
+            parsed
+        }
+    };
+
+    let mut repositories = Vec::new();
+    let mut navigator_uncommitted: BTreeMap<String, (Option<u64>, Option<u64>, bool)> =
+        BTreeMap::new();
+
+    if caps.supports(WorkspaceMethod::GitChangesNavigator) {
+        let nav_res = endpoint
+            .call(
+                WorkspaceMethod::GitChangesNavigator,
+                json!({ "workspaceId": ws_id, "includeClean": true }),
+                &format!("wse-git-nav-{load_gen}"),
+            )
+            .await;
+        match nav_res {
+            Err(err) => {
+                let git_st = classify_git_error(&err);
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id == conn_id
+                    && g.workspace_id == ws_id
+                    && g.git_load_gen == load_gen
+                {
+                    g.git_status_state = git_st;
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                drop(g);
+                wake.wake();
+                return Err(err);
+            }
+            Ok(nav_val) => {
+                let root_repo_path = if caps.supports(WorkspaceMethod::GitRepository) {
+                    endpoint
+                        .call(
+                            WorkspaceMethod::GitRepository,
+                            json!({ "workspaceId": ws_id, "repositoryPath": "" }),
+                            &format!("wse-git-root-{load_gen}"),
+                        )
+                        .await
+                        .ok()
+                        .filter(|v| v["isRepository"] == true)
+                        .and_then(|v| v["repositoryRoot"].as_str().map(str::to_owned))
+                } else {
+                    None
+                };
+                if let Some(arr) = nav_val["repositories"].as_array() {
+                    for r in arr {
+                        let Some(abs_root) = r["repositoryRoot"].as_str() else {
+                            continue;
+                        };
+                        let name = r["name"].as_str().unwrap_or("repo").to_owned();
+                        let is_ws_root = root_repo_path.as_deref() == Some(abs_root)
+                            || arr.iter().any(|other| {
+                                other["repositoryRoot"].as_str().is_some_and(|cand| {
+                                    cand != abs_root && cand.starts_with(&format!("{abs_root}/"))
+                                })
+                            });
+                        let rel_path = if is_ws_root {
+                            String::new()
+                        } else {
+                            name.clone()
+                        };
+                        let uncommitted_len =
+                            r["uncommitted"].as_array().map(|u| u.len()).unwrap_or(0);
+                        if (existing_selected_repo.as_deref() == Some(abs_root)
+                            || (existing_selected_repo.is_none() && repositories.is_empty()))
+                            && let Some(uarr) = r["uncommitted"].as_array()
+                        {
+                            for item in uarr {
+                                if let Some(p) = item["path"].as_str() {
+                                    navigator_uncommitted.insert(
+                                        p.to_owned(),
+                                        (
+                                            item["additions"].as_u64(),
+                                            item["deletions"].as_u64(),
+                                            item["isBinary"].as_bool().unwrap_or(false),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        repositories.push(WorkspaceGitRepository {
+                            repository_root: abs_root.to_owned(),
+                            relative_path: rel_path,
+                            name,
+                            branch: r["branch"].as_str().map(str::to_owned),
+                            head: r["head"].as_str().map(str::to_owned),
+                            detached: r["detached"].as_bool().unwrap_or(false),
+                            upstream: r["upstream"].as_str().map(str::to_owned),
+                            uncommitted_count: uncommitted_len,
+                        });
+                    }
+                }
+                if repositories.is_empty() {
+                    let mut g = state.lock().expect("ws lock");
+                    if g.connection_id == conn_id
+                        && g.workspace_id == ws_id
+                        && g.git_load_gen == load_gen
+                    {
+                        g.git_status_state = WorkspaceGitStatusState::NotRepository(
+                            "This workspace does not contain a Git repository.".into(),
+                        );
+                        g.repositories.clear();
+                        g.selected_repository_path = None;
+                        g.git_branch = "No repo".into();
+                        g.git_head = None;
+                        g.git_detached = false;
+                        g.git_upstream = None;
+                        g.branches.clear();
+                        g.default_branch = None;
+                        g.commits.clear();
+                        g.next_commit_offset = None;
+                        g.working_files.clear();
+                        g.uncommitted_files.clear();
+                        g.scope_files.clear();
+                        g.parsed_scope_diffs.clear();
+                        g.checked_commit_paths.clear();
+                        g.selected_change_path = None;
+                        g.selected_diff_text.clear();
+                        g.full_unified_diff.clear();
+                        g.selected_file_is_binary = false;
+                        g.revision_seq = g.revision_seq.saturating_add(1);
+                    }
+                    drop(g);
+                    wake.wake();
+                    return Ok(());
+                }
+            }
+        }
+    } else if caps.supports(WorkspaceMethod::GitStatus) {
+        repositories.push(WorkspaceGitRepository {
+            repository_root: String::new(),
+            relative_path: String::new(),
+            name: "Workspace".to_owned(),
+            branch: None,
+            head: None,
+            detached: false,
+            upstream: None,
+            uncommitted_count: 0,
+        });
+    } else {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_load_gen == load_gen {
+            g.git_status_state = WorkspaceGitStatusState::Unavailable(
+                "Git review is unavailable for this endpoint.".into(),
+            );
+            g.revision_seq = g.revision_seq.saturating_add(1);
+        }
+        drop(g);
+        wake.wake();
+        return Ok(());
+    }
+
+    let selected_repo = existing_selected_repo
+        .filter(|sel| repositories.iter().any(|r| &r.repository_root == sel))
+        .unwrap_or_else(|| repositories[0].repository_root.clone());
+    let repo_rel = repositories
+        .iter()
+        .find(|r| r.repository_root == selected_repo)
+        .map(|r| r.relative_path.clone())
+        .filter(|rel| !rel.is_empty());
+
+    let with_repo_path = |mut obj: Value| -> Value {
+        if let Some(rel) = &repo_rel {
+            obj["repositoryPath"] = Value::String(rel.clone());
+        }
+        obj
+    };
+
+    let mut git_branch = "main".to_owned();
+    let mut git_head: Option<String> = None;
+    let mut git_detached = false;
+    let mut git_upstream: Option<String> = None;
+    let mut git_revision = "r1".to_owned();
+    let mut uncommitted_files = Vec::new();
+    let mut working_files = Vec::new();
+
+    if caps.supports(WorkspaceMethod::GitStatus) {
+        match endpoint
+            .call(
+                WorkspaceMethod::GitStatus,
+                with_repo_path(json!({ "workspaceId": ws_id })),
+                &format!("wse-git-status-{load_gen}"),
+            )
+            .await
+        {
+            Err(err) => {
+                let git_st = classify_git_error(&err);
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id == conn_id
+                    && g.workspace_id == ws_id
+                    && g.git_load_gen == load_gen
+                {
+                    g.git_status_state = git_st;
+                    g.repositories = repositories;
+                    g.selected_repository_path = Some(selected_repo);
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                drop(g);
+                wake.wake();
+                return Err(err);
+            }
+            Ok(status_val) => {
+                git_detached = status_val["detached"].as_bool().unwrap_or(false);
+                git_head = status_val["head"].as_str().map(str::to_owned);
+                git_upstream = status_val["upstream"].as_str().map(str::to_owned);
+                git_branch = status_val["branch"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if git_detached {
+                            "Detached HEAD".to_owned()
+                        } else if git_head.is_none() {
+                            "Unborn branch".to_owned()
+                        } else {
+                            "HEAD".to_owned()
+                        }
+                    });
+                git_revision = status_val["revision"]
+                    .as_str()
+                    .or(git_head.as_deref())
+                    .unwrap_or("unborn")
+                    .to_owned();
+
+                if let Some(arr) = status_val["changes"].as_array() {
+                    for c in arr {
+                        let Some(path) = c["path"].as_str() else {
+                            continue;
+                        };
+                        let original_path = c["originalPath"].as_str().map(str::to_owned);
+                        let kind = c["kind"].as_str().unwrap_or("ordinary").to_owned();
+                        let index_status = c["indexStatus"].as_str().unwrap_or(".").to_owned();
+                        let work_tree_status =
+                            c["workTreeStatus"].as_str().unwrap_or(".").to_owned();
+                        let is_conflict = c["isConflict"].as_bool().unwrap_or(false);
+                        let badge = if is_conflict {
+                            "U".to_owned()
+                        } else if kind == "untracked" {
+                            "?".to_owned()
+                        } else if kind == "renamed" {
+                            "R".to_owned()
+                        } else if kind == "copied" {
+                            "C".to_owned()
+                        } else if work_tree_status != "." {
+                            work_tree_status.clone()
+                        } else {
+                            index_status.clone()
+                        };
+                        let (add, del, is_bin) = navigator_uncommitted
+                            .get(path)
+                            .cloned()
+                            .unwrap_or((None, None, false));
+                        uncommitted_files.push(WorkspaceGitFileChange {
+                            path: path.to_owned(),
+                            original_path,
+                            kind: kind.clone(),
+                            status_badge: badge,
+                            index_status,
+                            work_tree_status,
+                            additions: add,
+                            deletions: del,
+                            is_binary: is_bin,
+                            is_conflict,
+                        });
+                        working_files.push(WorkspaceChangedItem {
+                            path: path.to_owned(),
+                            status: kind,
+                            additions: add.unwrap_or(0),
+                            deletions: del.unwrap_or(0),
+                        });
+                    }
+                } else if let Some(arr) = status_val["files"].as_array() {
+                    for f in arr {
+                        let Some(path) = f["path"].as_str() else {
+                            continue;
+                        };
+                        let st = f["status"].as_str().unwrap_or("modified").to_owned();
+                        let add = f["additions"].as_u64().unwrap_or(0);
+                        let del = f["deletions"].as_u64().unwrap_or(0);
+                        uncommitted_files.push(WorkspaceGitFileChange {
+                            path: path.to_owned(),
+                            original_path: None,
+                            kind: st.clone(),
+                            status_badge: "M".to_owned(),
+                            index_status: ".".to_owned(),
+                            work_tree_status: "M".to_owned(),
+                            additions: Some(add),
+                            deletions: Some(del),
+                            is_binary: false,
+                            is_conflict: false,
+                        });
+                        working_files.push(WorkspaceChangedItem {
+                            path: path.to_owned(),
+                            status: st,
+                            additions: add,
+                            deletions: del,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut branches = Vec::new();
+    let mut default_branch = None;
+    if caps.supports(WorkspaceMethod::GitBranches)
+        && let Ok(b_val) = endpoint
+            .call(
+                WorkspaceMethod::GitBranches,
+                with_repo_path(json!({ "workspaceId": ws_id })),
+                &format!("wse-git-branches-{load_gen}"),
+            )
+            .await
+    {
+        default_branch = b_val["defaultBranch"].as_str().map(str::to_owned);
+        if let Some(arr) = b_val["branches"].as_array() {
+            for b in arr {
+                let Some(name) = b["name"].as_str() else {
+                    continue;
+                };
+                branches.push(WorkspaceGitBranch {
+                    name: name.to_owned(),
+                    is_current: b["isCurrent"].as_bool().unwrap_or(false),
+                    upstream: b["upstream"].as_str().map(str::to_owned),
+                    head: b["head"].as_str().unwrap_or("").to_owned(),
+                    is_merged: b["isMerged"].as_bool(),
+                    ahead_of_upstream: b["aheadOfUpstream"].as_u64(),
+                    behind_upstream: b["behindUpstream"].as_u64(),
+                });
+            }
+        }
+    }
+
+    let mut commits = Vec::new();
+    let mut next_commit_offset = None;
+    let mut commit_log_head = None;
+    if caps.supports(WorkspaceMethod::GitLog)
+        && let Ok(log_val) = endpoint
+            .call(
+                WorkspaceMethod::GitLog,
+                with_repo_path(json!({ "workspaceId": ws_id, "limit": 50, "offset": 0 })),
+                &format!("wse-git-log-{load_gen}"),
+            )
+            .await
+    {
+        commit_log_head = log_val["head"].as_str().map(str::to_owned);
+        next_commit_offset = log_val["nextOffset"].as_u64();
+        commits = parse_git_commits(&log_val);
+    }
+
+    let scope_params = {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id != conn_id || g.workspace_id != ws_id || g.git_load_gen != load_gen {
+            return Ok(());
+        }
+        g.git_status_state = WorkspaceGitStatusState::Ready;
+        g.repositories = repositories;
+        g.selected_repository_path = Some(selected_repo);
+        g.git_branch = git_branch;
+        g.git_head = git_head;
+        g.git_detached = git_detached;
+        g.git_upstream = git_upstream;
+        g.git_revision = git_revision;
+        g.branches = branches;
+        g.default_branch = default_branch;
+        g.commits = commits;
+        g.next_commit_offset = next_commit_offset;
+        g.commit_log_head = commit_log_head;
+        g.working_files = working_files;
+        let valid_uncommitted: BTreeSet<String> = uncommitted_files
+            .iter()
+            .filter(|f| !f.is_conflict)
+            .map(|f| f.path.clone())
+            .collect();
+        if !g.commit_selection_initialized {
+            g.checked_commit_paths = valid_uncommitted;
+            g.commit_selection_initialized = !uncommitted_files.is_empty();
+        } else {
+            g.checked_commit_paths
+                .retain(|p| valid_uncommitted.contains(p));
+        }
+        g.uncommitted_files = uncommitted_files;
+        if g.selected_commit_id.is_none() {
+            g.selected_commit_id = g
+                .commits
+                .first()
+                .map(|c| c.id.clone())
+                .or_else(|| g.git_head.clone());
+        }
+        if g.base_branch.is_none() {
+            g.base_branch = g
+                .default_branch
+                .clone()
+                .or_else(|| g.git_upstream.clone())
+                .or_else(|| {
+                    g.branches
+                        .iter()
+                        .find(|b| !b.is_current)
+                        .map(|b| b.name.clone())
+                });
+        }
+        g.diff_load_gen = g.diff_load_gen.saturating_add(1);
+        g.revision_seq = g.revision_seq.saturating_add(1);
+        extract_reload_scope_params(&g)
+    };
+
+    reload_scope_diff_task(state, endpoint, wake, scope_params).await
+}
+
+async fn reload_scope_diff_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    params: ReloadScopeParams,
+) -> tekes_agent_contract::Result<()> {
+    let ReloadScopeParams {
+        conn_id,
+        ws_id,
+        load_gen,
+        repo_root_opt,
+        repo_rel,
+        scope,
+        selected_commit_id,
+        base_branch,
+        default_branch,
+        git_head,
+        git_upstream,
+        git_revision,
+        uncommitted_files,
+        active_session_id,
+        selected_turn_id,
+        prev_selected_file,
+        caps_opt,
+    } = params;
+
+    if matches!(scope, ChangesScope::LastTurn) {
+        let (Some(sid), Some(tid)) = (active_session_id, selected_turn_id) else {
+            let mut g = state.lock().expect("ws lock");
+            if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_load_gen == load_gen {
+                g.scope_files.clear();
+                g.parsed_scope_diffs.clear();
+                g.selected_change_path = None;
+                g.selected_diff_text.clear();
+                g.full_unified_diff.clear();
+                g.selected_diff_revision = "turn-none".into();
+                g.selected_file_is_binary = false;
+                g.scope_notice =
+                    Some("No recorded turn is available for this conversation.".into());
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            drop(g);
+            wake.wake();
+            return Ok(());
+        };
+        let turn_res = endpoint
+            .call(
+                WorkspaceMethod::TurnChanges,
+                json!({
+                    "workspaceId": ws_id,
+                    "sessionId": sid,
+                    "turnId": tid,
+                    "includeDiff": true,
+                }),
+                &format!("wse-turn-changes-{load_gen}"),
+            )
+            .await;
+        match turn_res {
+            Err(err) => {
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id == conn_id
+                    && g.workspace_id == ws_id
+                    && g.git_load_gen == load_gen
+                {
+                    g.scope_files.clear();
+                    g.parsed_scope_diffs.clear();
+                    g.selected_change_path = None;
+                    g.selected_diff_text.clear();
+                    g.full_unified_diff.clear();
+                    g.scope_notice = Some(format_workspace_error(&err));
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                drop(g);
+                wake.wake();
+                return Err(err);
+            }
+            Ok(val) => {
+                let tc: WorkspaceTurnChanges = serde_json::from_value(val)?;
+                let rev = format!("turn-{}-r{}", tc.turn_id, tc.revision);
+                let mut files = Vec::new();
+                let mut parsed_map = BTreeMap::new();
+                let mut combined = String::new();
+                let repo_prefix = repo_root_opt
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| format!("{}/", r.trim_end_matches('/')));
+
+                for f in &tc.files {
+                    let display_path = match &repo_prefix {
+                        Some(pref) if f.path.starts_with(pref) => {
+                            f.path.trim_start_matches(pref).to_owned()
+                        }
+                        _ => f.path.clone(),
+                    };
+                    let diff_text = f.unified_diff.clone().unwrap_or_default();
+                    if !diff_text.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&diff_text);
+                    }
+                    let add = f.additions;
+                    let del = f.deletions;
+                    let is_bin = diff_text
+                        .lines()
+                        .any(|l| l.starts_with("Binary files ") && l.ends_with(" differ"));
+                    parsed_map.insert(
+                        display_path.clone(),
+                        ParsedFileDiff {
+                            path: display_path.clone(),
+                            original_path: None,
+                            is_binary: is_bin,
+                            additions: add.unwrap_or(0),
+                            deletions: del.unwrap_or(0),
+                            unified_diff: diff_text,
+                        },
+                    );
+                    files.push(WorkspaceGitFileChange {
+                        path: display_path,
+                        original_path: None,
+                        kind: f.state.clone(),
+                        status_badge: "T".to_owned(),
+                        index_status: ".".to_owned(),
+                        work_tree_status: "M".to_owned(),
+                        additions: add,
+                        deletions: del,
+                        is_binary: is_bin,
+                        is_conflict: false,
+                    });
+                }
+                let next_selected = prev_selected_file
+                    .filter(|p| files.iter().any(|f| &f.path == p))
+                    .or_else(|| files.first().map(|f| f.path.clone()));
+                let (sel_diff, sel_bin) = next_selected
+                    .as_deref()
+                    .and_then(|p| parsed_map.get(p))
+                    .map(|d| (d.unified_diff.clone(), d.is_binary))
+                    .unwrap_or_default();
+                let notice = match tc.state.as_str() {
+                    "available" if files.is_empty() => {
+                        Some(format!("No recorded edits in Turn {}.", tc.turn_id))
+                    }
+                    "available" => None,
+                    "unobserved" => Some(format!("No recorded edits in Turn {}.", tc.turn_id)),
+                    other => Some(format!(
+                        "Recorded edits for Turn {} are {} (incomplete diff).",
+                        tc.turn_id, other
+                    )),
+                };
+
+                let mut g = state.lock().expect("ws lock");
+                if g.connection_id == conn_id
+                    && g.workspace_id == ws_id
+                    && g.git_load_gen == load_gen
+                {
+                    g.turn_changes = Some(tc);
+                    g.scope_files = files;
+                    g.parsed_scope_diffs = parsed_map;
+                    g.selected_change_path = next_selected;
+                    g.selected_diff_text = sel_diff.clone();
+                    g.selected_diff_revision = rev;
+                    g.selected_diff_digest = sha256_prefixed(sel_diff.as_bytes());
+                    g.selected_file_is_binary = sel_bin;
+                    g.full_unified_diff = combined;
+                    g.diff_truncated = false;
+                    g.scope_notice = notice;
+                    g.revision_seq = g.revision_seq.saturating_add(1);
+                }
+                drop(g);
+                wake.wake();
+                return Ok(());
+            }
+        }
+    }
+
+    let Some(git_scope) = scope.git_scope() else {
+        return Ok(());
+    };
+    let revision_arg = match scope {
+        ChangesScope::Committed => selected_commit_id.clone().or_else(|| git_head.clone()),
+        ChangesScope::Branch => base_branch
+            .clone()
+            .or(default_branch)
+            .or(git_upstream.clone()),
+        _ => None,
+    };
+    if matches!(scope, ChangesScope::Committed) && revision_arg.is_none() {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_load_gen == load_gen {
+            g.scope_files.clear();
+            g.parsed_scope_diffs.clear();
+            g.selected_change_path = None;
+            g.selected_diff_text.clear();
+            g.full_unified_diff.clear();
+            g.selected_diff_revision = "unborn".into();
+            g.selected_file_is_binary = false;
+            g.scope_notice = Some("No commits yet in this repository.".into());
+            g.revision_seq = g.revision_seq.saturating_add(1);
+        }
+        drop(g);
+        wake.wake();
+        return Ok(());
+    }
+    if matches!(scope, ChangesScope::Branch) && revision_arg.is_none() {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_load_gen == load_gen {
+            g.scope_files.clear();
+            g.parsed_scope_diffs.clear();
+            g.selected_change_path = None;
+            g.selected_diff_text.clear();
+            g.full_unified_diff.clear();
+            g.selected_diff_revision = git_revision;
+            g.selected_file_is_binary = false;
+            g.scope_notice = Some("Select a comparison branch.".into());
+            g.revision_seq = g.revision_seq.saturating_add(1);
+        }
+        drop(g);
+        wake.wake();
+        return Ok(());
+    }
+
+    let supports_git_diff = caps_opt
+        .as_ref()
+        .is_none_or(|c| c.supports(WorkspaceMethod::GitDiff));
+    if !supports_git_diff {
+        return Ok(());
+    }
+
+    let mut payload = json!({
+        "workspaceId": ws_id,
+        "scope": git_scope,
+    });
+    if let Some(rel) = &repo_rel {
+        payload["repositoryPath"] = Value::String(rel.clone());
+    }
+    if let Some(rev) = &revision_arg {
+        payload["revision"] = Value::String(rev.clone());
+    }
+    let diff_res = endpoint
+        .call(
+            WorkspaceMethod::GitDiff,
+            payload,
+            &format!("wse-git-diff-{load_gen}"),
+        )
+        .await;
+    let val = match diff_res {
+        Ok(v) => v,
+        Err(err) => {
+            let mut g = state.lock().expect("ws lock");
+            if g.connection_id == conn_id && g.workspace_id == ws_id && g.git_load_gen == load_gen {
+                g.scope_files.clear();
+                g.parsed_scope_diffs.clear();
+                g.selected_change_path = None;
+                g.selected_diff_text.clear();
+                g.full_unified_diff.clear();
+                g.scope_notice = Some(format_workspace_error(&err));
+                g.revision_seq = g.revision_seq.saturating_add(1);
+            }
+            drop(g);
+            wake.wake();
+            return Err(err);
+        }
+    };
+
+    let mut combined_diff = val["unifiedDiff"]
+        .as_str()
+        .or_else(|| val["diff"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let mut truncated = val["truncated"].as_bool().unwrap_or(false);
+
+    if matches!(scope, ChangesScope::Uncommitted | ChangesScope::Unstaged) {
+        let untracked_paths: Vec<String> = uncommitted_files
+            .iter()
+            .filter(|f| f.kind == "untracked")
+            .map(|f| f.path.clone())
+            .collect();
+        if !untracked_paths.is_empty() {
+            let mut ut_payload = json!({
+                "workspaceId": ws_id,
+                "scope": git_scope,
+                "paths": untracked_paths,
+            });
+            if let Some(rel) = &repo_rel {
+                ut_payload["repositoryPath"] = Value::String(rel.clone());
+            }
+            if let Ok(ut_val) = endpoint
+                .call(
+                    WorkspaceMethod::GitDiff,
+                    ut_payload,
+                    &format!("wse-git-diff-untracked-{load_gen}"),
+                )
+                .await
+            {
+                let ut_diff = ut_val["unifiedDiff"].as_str().unwrap_or("");
+                if !ut_diff.is_empty() {
+                    if !combined_diff.is_empty() && !combined_diff.ends_with('\n') {
+                        combined_diff.push('\n');
+                    }
+                    combined_diff.push_str(ut_diff);
+                }
+                truncated |= ut_val["truncated"].as_bool().unwrap_or(false);
+            }
+        }
+    }
+
+    let parsed_list = parse_multi_file_unified_diff(&combined_diff);
+    let mut parsed_map = BTreeMap::new();
+    for p in &parsed_list {
+        parsed_map.insert(p.path.clone(), p.clone());
+    }
+
+    let mut scope_files = Vec::new();
+    let mut seen = BTreeSet::new();
+    let status_map: BTreeMap<String, WorkspaceGitFileChange> = uncommitted_files
+        .iter()
+        .map(|f| (f.path.clone(), f.clone()))
+        .collect();
+
+    for p in &parsed_list {
+        seen.insert(p.path.clone());
+        if let Some(existing) = status_map.get(&p.path) {
+            let mut item = existing.clone();
+            if item.additions.is_none() {
+                item.additions = Some(p.additions);
+            }
+            if item.deletions.is_none() {
+                item.deletions = Some(p.deletions);
+            }
+            item.is_binary |= p.is_binary;
+            scope_files.push(item);
+        } else {
+            scope_files.push(WorkspaceGitFileChange {
+                path: p.path.clone(),
+                original_path: p.original_path.clone(),
+                kind: "diff".to_owned(),
+                status_badge: if p.original_path.is_some() {
+                    "R".to_owned()
+                } else if p.deletions > 0 && p.additions == 0 {
+                    "D".to_owned()
+                } else if p.additions > 0 && p.deletions == 0 {
+                    "A".to_owned()
+                } else {
+                    "M".to_owned()
+                },
+                index_status: ".".to_owned(),
+                work_tree_status: "M".to_owned(),
+                additions: Some(p.additions),
+                deletions: Some(p.deletions),
+                is_binary: p.is_binary,
+                is_conflict: false,
+            });
+        }
+    }
+
+    if matches!(
+        scope,
+        ChangesScope::Uncommitted | ChangesScope::Unstaged | ChangesScope::Staged
+    ) {
+        for f in &uncommitted_files {
+            let include = match scope {
+                ChangesScope::Uncommitted => true,
+                ChangesScope::Staged => f.index_status != "." && f.index_status != "?",
+                ChangesScope::Unstaged => {
+                    f.kind == "untracked"
+                        || (f.work_tree_status != "." && f.work_tree_status != " ")
+                }
+                _ => false,
+            };
+            if include && seen.insert(f.path.clone()) {
+                scope_files.push(f.clone());
+            }
+        }
+    }
+
+    let diff_rev = match scope {
+        ChangesScope::Committed => revision_arg.as_deref().unwrap_or(&git_revision).to_owned(),
+        ChangesScope::Branch => format!(
+            "branch:{}@{}",
+            revision_arg.as_deref().unwrap_or("base"),
+            git_head.as_deref().unwrap_or("HEAD")
+        ),
+        _ => val["revision"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| git_revision.clone()),
+    };
+
+    let next_selected = prev_selected_file
+        .filter(|p| scope_files.iter().any(|f| &f.path == p))
+        .or_else(|| scope_files.first().map(|f| f.path.clone()));
+    let (sel_diff, sel_bin) = next_selected
+        .as_deref()
+        .and_then(|p| parsed_map.get(p))
+        .map(|d| (d.unified_diff.clone(), d.is_binary))
+        .unwrap_or_default();
+    let empty_notice = if truncated {
+        Some("Diff is truncated; totals cover the displayed portion.".into())
+    } else if scope_files.is_empty() {
+        Some(match scope {
+            ChangesScope::Uncommitted => "Working tree is clean (no uncommitted changes).".into(),
+            ChangesScope::Staged => "No staged changes in index.".into(),
+            ChangesScope::Unstaged => "No unstaged changes in working tree.".into(),
+            ChangesScope::Committed => "Selected commit has no file diff.".into(),
+            ChangesScope::Branch => "No differences against comparison branch.".into(),
+            ChangesScope::LastTurn => "No recorded edits in turn.".into(),
+        })
+    } else {
+        None
+    };
+
+    let mut g = state.lock().expect("ws lock");
+    if g.connection_id != conn_id || g.workspace_id != ws_id || g.git_load_gen != load_gen {
+        return Ok(());
+    }
+    g.scope_files = scope_files;
+    g.parsed_scope_diffs = parsed_map;
+    g.selected_change_path = next_selected;
+    g.selected_diff_text = sel_diff.clone();
+    g.selected_diff_revision = diff_rev;
+    g.selected_diff_digest = sha256_prefixed(sel_diff.as_bytes());
+    g.selected_file_is_binary = sel_bin;
+    g.full_unified_diff = combined_diff;
+    g.diff_truncated = truncated;
+    g.scope_notice = empty_notice;
+    g.revision_seq = g.revision_seq.saturating_add(1);
+    drop(g);
+    wake.wake();
+    Ok(())
+}
+
+async fn load_artifact_task(
+    state: Arc<Mutex<WorkspaceUiState>>,
+    endpoint: Arc<dyn WorkspaceServiceEndpoint>,
+    wake: Arc<dyn UiWakeNotifier>,
+    conn_id: String,
+    ws_id: String,
+    path: String,
+    art_gen: u64,
+) -> LoadedArtifact {
+    let result = endpoint
+        .call(
+            WorkspaceMethod::FilesRead,
+            json!({
+                "workspaceId": ws_id,
+                "path": path,
+                "maxBytes": BOUNDED_PREVIEW_BYTES,
+            }),
+            &format!("wse-read-artifact-{art_gen}"),
+        )
+        .await;
+
+    let artifact = match result {
+        Err(err) => LoadedArtifact {
+            workspace_id: ws_id.clone(),
+            path: path.clone(),
+            revision: "err".into(),
+            digest: String::new(),
+            content: LoadedArtifactContent::Error(err.to_string()),
+        },
+        Ok(val) => {
+            let parsed: tekes_agent_contract::Result<WorkspaceFileContent> =
+                serde_json::from_value(val).map_err(Into::into);
+            match parsed {
+                Err(err) => LoadedArtifact {
+                    workspace_id: ws_id.clone(),
+                    path: path.clone(),
+                    revision: "err".into(),
+                    digest: String::new(),
+                    content: LoadedArtifactContent::Error(err.to_string()),
+                },
+                Ok(file) => tokio::task::spawn_blocking(move || decode_artifact(&file))
+                    .await
+                    .unwrap_or_else(|err| LoadedArtifact {
+                        workspace_id: ws_id.clone(),
+                        path: path.clone(),
+                        revision: "err".into(),
+                        digest: String::new(),
+                        content: LoadedArtifactContent::Error(err.to_string()),
+                    }),
+            }
+        }
+    };
+    let applied = {
+        let mut g = state.lock().expect("ws lock");
+        if g.connection_id == conn_id
+            && g.workspace_id == ws_id
+            && g.artifact_generations.get(&path).copied() == Some(art_gen)
+        {
+            g.loaded_artifacts.insert(path, artifact.clone());
+            g.revision_seq = g.revision_seq.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    };
+    if applied {
+        wake.wake();
+    }
+    artifact
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+
+    #[derive(Default)]
+    struct CountingWake {
+        count: AtomicUsize,
+    }
+
+    impl UiWakeNotifier for CountingWake {
+        fn wake(&self) {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for: {label}");
+    }
+
+    struct DelayedMockEndpoint {
+        gates: Mutex<BTreeMap<String, VecDeque<oneshot::Receiver<()>>>>,
+        artifact_texts: Mutex<BTreeMap<String, VecDeque<(String, String)>>>,
+        diff_texts: Mutex<BTreeMap<String, VecDeque<String>>>,
+        committed: Mutex<Vec<String>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl DelayedMockEndpoint {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                gates: Mutex::new(BTreeMap::new()),
+                artifact_texts: Mutex::new(BTreeMap::new()),
+                diff_texts: Mutex::new(BTreeMap::new()),
+                committed: Mutex::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn arm_gate(&self, key: &str) -> oneshot::Sender<()> {
+            let (tx, rx) = oneshot::channel();
+            self.gates
+                .lock()
+                .expect("gates lock")
+                .entry(key.to_owned())
+                .or_default()
+                .push_back(rx);
+            tx
+        }
+
+        fn push_artifact(&self, path: &str, rev: &str, text: &str) {
+            self.artifact_texts
+                .lock()
+                .expect("art lock")
+                .entry(path.to_owned())
+                .or_default()
+                .push_back((rev.to_owned(), text.to_owned()));
+        }
+
+        fn push_diff(&self, key: &str, diff: &str) {
+            self.diff_texts
+                .lock()
+                .expect("diff lock")
+                .entry(key.to_owned())
+                .or_default()
+                .push_back(diff.to_owned());
+        }
+
+        fn take_gate(&self, key: &str) -> Option<oneshot::Receiver<()>> {
+            self.gates
+                .lock()
+                .expect("gates lock")
+                .get_mut(key)
+                .and_then(VecDeque::pop_front)
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceServiceEndpoint for DelayedMockEndpoint {
+        fn connection_id(&self) -> &str {
+            "mock-conn"
+        }
+
+        async fn call(
+            &self,
+            method: WorkspaceMethod,
+            payload: Value,
+            _rpc_id: &str,
+        ) -> tekes_agent_contract::Result<Value> {
+            self.calls
+                .lock()
+                .expect("calls lock")
+                .push(format!("{method:?}:{payload}"));
+            match method {
+                WorkspaceMethod::Capabilities => {
+                    if let Some(rx) = self.take_gate("caps") {
+                        let _ = rx.await;
+                    }
+                    Ok(serde_json::to_value(WorkspaceServiceCapabilities {
+                        version: 1,
+                        methods: vec![
+                            "capabilities".into(),
+                            "filesList".into(),
+                            "filesSearch".into(),
+                            "filesRead".into(),
+                            "gitChangesNavigator".into(),
+                            "gitRepository".into(),
+                            "gitStatus".into(),
+                            "gitBranches".into(),
+                            "gitLog".into(),
+                            "gitDiff".into(),
+                            "gitCommit".into(),
+                            "gitChangeBranch".into(),
+                        ],
+                        mutations: true,
+                        allowed_git_operations: Some(vec![
+                            "commit".into(),
+                            "branch.create".into(),
+                            "branch.switch".into(),
+                        ]),
+                        turn_changes: false,
+                    })?)
+                }
+                WorkspaceMethod::FilesList => {
+                    let path = payload["path"].as_str().unwrap_or("").to_owned();
+                    if let Some(rx) = self.take_gate(&format!("list:{path}")) {
+                        let _ = rx.await;
+                    }
+                    let entries = if path.is_empty() {
+                        vec![
+                            json!({"name": "dir-a", "path": "dir-a", "kind": "directory", "hidden": false}),
+                            json!({"name": "root.rs", "path": "root.rs", "kind": "file", "hidden": false}),
+                        ]
+                    } else {
+                        let file_name = format!("{path}-item.rs");
+                        vec![json!({
+                            "name": file_name,
+                            "path": format!("{path}/{path}-item.rs"),
+                            "kind": "file",
+                            "hidden": false
+                        })]
+                    };
+                    Ok(json!({
+                        "workspaceId": payload["workspaceId"],
+                        "path": path,
+                        "entries": entries,
+                        "truncated": false
+                    }))
+                }
+                WorkspaceMethod::FilesSearch => {
+                    let query = payload["query"].as_str().unwrap_or("").to_owned();
+                    if let Some(rx) = self.take_gate(&format!("search:{query}")) {
+                        let _ = rx.await;
+                    }
+                    Ok(json!({
+                        "workspaceId": payload["workspaceId"],
+                        "path": "",
+                        "entries": [{
+                            "name": format!("{query}.rs"),
+                            "path": format!("hits/{query}.rs"),
+                            "kind": "file",
+                            "hidden": false
+                        }],
+                        "truncated": false
+                    }))
+                }
+                WorkspaceMethod::FilesRead => {
+                    let path = payload["path"].as_str().unwrap_or("").to_owned();
+                    let (rev, body) = self
+                        .artifact_texts
+                        .lock()
+                        .expect("art lock")
+                        .get_mut(&path)
+                        .and_then(VecDeque::pop_front)
+                        .unwrap_or_else(|| ("r1".to_owned(), format!("content of {path}")));
+                    if let Some(rx) = self.take_gate(&format!("read:{path}")) {
+                        let _ = rx.await;
+                    }
+                    Ok(json!({
+                        "workspaceId": payload["workspaceId"],
+                        "path": path,
+                        "encoding": "base64",
+                        "content": STANDARD.encode(body.as_bytes()),
+                        "size": body.len(),
+                        "truncated": false,
+                        "revision": rev
+                    }))
+                }
+                WorkspaceMethod::GitChangesNavigator => Ok(json!({
+                    "workspaceId": payload["workspaceId"],
+                    "repositories": [{
+                        "repositoryRoot": "/repo",
+                        "name": "repo",
+                        "branch": "main",
+                        "head": "abc12345",
+                        "detached": false,
+                        "uncommitted": [
+                            {"path": "a.rs", "additions": 1, "deletions": 0, "isBinary": false},
+                            {"path": "b.rs", "additions": 2, "deletions": 0, "isBinary": false}
+                        ]
+                    }]
+                })),
+                WorkspaceMethod::GitStatus => Ok(json!({
+                    "workspaceId": payload["workspaceId"],
+                    "branch": "main",
+                    "head": "abc12345",
+                    "detached": false,
+                    "revision": "rev-1",
+                    "changes": [
+                        {"path": "a.rs", "kind": "modified", "indexStatus": "M", "workTreeStatus": "M", "isConflict": false},
+                        {"path": "b.rs", "kind": "modified", "indexStatus": "M", "workTreeStatus": "M", "isConflict": false}
+                    ]
+                })),
+                WorkspaceMethod::GitBranches => Ok(json!({
+                    "defaultBranch": "main",
+                    "branches": [
+                        {"name": "main", "isCurrent": true, "head": "abc12345"},
+                        {"name": "feat/next", "isCurrent": false, "head": "def67890"}
+                    ]
+                })),
+                WorkspaceMethod::GitLog => {
+                    if let Some(rx) = self.take_gate("git_log") {
+                        let _ = rx.await;
+                    }
+                    let offset = payload["offset"].as_u64().unwrap_or(0);
+                    Ok(json!({
+                        "head": "abc12345",
+                        "commits": [{
+                            "id": format!("commit-{offset}"),
+                            "author": "Dev",
+                            "date": "2026-01-01",
+                            "subject": format!("msg-{offset}")
+                        }],
+                        "nextOffset": offset + 50
+                    }))
+                }
+                WorkspaceMethod::GitDiff => {
+                    let scope = payload["scope"].as_str().unwrap_or("all");
+                    let single_path = payload["paths"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str);
+                    let key = if let Some(p) = single_path {
+                        format!("diff_path:{p}")
+                    } else {
+                        format!("diff_scope:{scope}")
+                    };
+                    let diff_text = self
+                        .diff_texts
+                        .lock()
+                        .expect("diff lock")
+                        .get_mut(&key)
+                        .and_then(VecDeque::pop_front)
+                        .unwrap_or_else(|| {
+                            let target = single_path.unwrap_or("a.rs");
+                            format!(
+                                "diff --git a/{target} b/{target}\n--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-old\n+new {key}\n"
+                            )
+                        });
+                    if let Some(rx) = self.take_gate(&key) {
+                        let _ = rx.await;
+                    }
+                    Ok(json!({
+                        "workspaceId": payload["workspaceId"],
+                        "revision": "rev-1",
+                        "unifiedDiff": diff_text,
+                        "truncated": false,
+                        "isBinary": false
+                    }))
+                }
+                WorkspaceMethod::GitCommit => {
+                    if let Some(rx) = self.take_gate("commit") {
+                        let _ = rx.await;
+                    }
+                    let msg = payload["message"].as_str().unwrap_or("").to_owned();
+                    self.committed
+                        .lock()
+                        .expect("committed lock")
+                        .push(msg.clone());
+                    Ok(json!({
+                        "shortCommit": "deadbeef",
+                        "subject": msg
+                    }))
+                }
+                WorkspaceMethod::GitChangeBranch => {
+                    if let Some(rx) = self.take_gate("branch") {
+                        let _ = rx.await;
+                    }
+                    Ok(json!({ "ok": true }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    #[test]
+    fn interactive_click_methods_never_block_on_non_tokio_thread() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ep = DelayedMockEndpoint::new();
+        let wake = Arc::new(CountingWake::default());
+        let ws = WorkspaceBinding::new(
+            "ws-nonblock",
+            Arc::clone(&ep) as Arc<dyn WorkspaceServiceEndpoint>,
+            rt.handle().clone(),
+            Arc::clone(&wake) as Arc<dyn UiWakeNotifier>,
+        );
+        ws.refresh_all_blocking().unwrap();
+
+        let _list_gate = ep.arm_gate("list:slow-dir");
+        let _search_gate = ep.arm_gate("search:slow-q");
+        let _caps_gate = ep.arm_gate("caps");
+        let _read_gate = ep.arm_gate("read:slow.rs");
+        let _diff_gate = ep.arm_gate("diff_scope:staged");
+        let _path_diff_gate = ep.arm_gate("diff_path:uncached.rs");
+        let _log_gate = ep.arm_gate("git_log");
+        let commit_gate = ep.arm_gate("commit");
+
+        let ws_t = Arc::clone(&ws);
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            let start = Instant::now();
+            ws_t.navigate_to_dir_async("slow-dir");
+            assert_eq!(ws_t.files_status(), WorkspaceFilesStatus::Loading);
+            ws_t.go_to_parent_dir_async();
+            ws_t.set_file_search_query_async("slow-q".into());
+            ws_t.refresh_async(None);
+            assert!(matches!(
+                ws_t.snapshot_git_review().status_state,
+                WorkspaceGitStatusState::Loading
+            ));
+            ws_t.load_artifact_async("slow.rs");
+            ws_t.reload_artifact_async("slow.rs");
+            assert!(matches!(
+                ws_t.get_artifact("slow.rs").map(|a| a.content),
+                Some(LoadedArtifactContent::Loading)
+            ));
+            ws_t.set_review_scope_async(ChangesScope::Staged);
+            ws_t.select_change_and_load_diff_async("uncached.rs".into());
+            ws_t.load_more_commits_async();
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "async workspace actions must never block non-tokio thread"
+            );
+        })
+        .join()
+        .unwrap();
+
+        // Also test commit busy indicator while commit RPC is paused.
+        let _ = commit_gate.send(());
+        ws.refresh_all_blocking().unwrap();
+        let commit_gate_2 = ep.arm_gate("commit");
+        let ws_c = Arc::clone(&ws);
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            ws_c.commit_checked_paths_async("feat: async commit");
+            let snap = ws_c.snapshot_git_review();
+            assert!(!snap.can_commit);
+            assert!(!snap.can_change_branch);
+            assert_eq!(snap.mutation_notice.as_deref(), Some("Committing changes…"));
+        })
+        .join()
+        .unwrap();
+
+        let _ = commit_gate_2.send(());
+        wait_until("async commit completes and refreshes", || {
+            let snap = ws.snapshot_git_review();
+            snap.can_change_branch
+                && snap
+                    .mutation_notice
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("Committed deadbeef"))
+        });
+        assert_eq!(
+            ep.committed.lock().unwrap().as_slice(),
+            ["feat: async commit"]
+        );
+    }
+
+    #[test]
+    fn generation_fencing_drops_stale_files_dir_and_search_results() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ep = DelayedMockEndpoint::new();
+        let wake = Arc::new(CountingWake::default());
+        let ws = WorkspaceBinding::new(
+            "ws-files-fence",
+            Arc::clone(&ep) as Arc<dyn WorkspaceServiceEndpoint>,
+            rt.handle().clone(),
+            Arc::clone(&wake) as Arc<dyn UiWakeNotifier>,
+        );
+
+        let dir_a_gate = ep.arm_gate("list:dir-a");
+        let ws_t = Arc::clone(&ws);
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            ws_t.navigate_to_dir_async("dir-a");
+            ws_t.navigate_to_dir_async("dir-b");
+        })
+        .join()
+        .unwrap();
+
+        wait_until("dir-b listing completes first", || {
+            ws.current_dir() == "dir-b"
+                && ws
+                    .visible_tree_items()
+                    .iter()
+                    .any(|i| i.path == "dir-b/dir-b-item.rs")
+        });
+
+        // Release stale dir-a response and ensure dir-b stays authoritative.
+        let _ = dir_a_gate.send(());
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(ws.current_dir(), "dir-b");
+        let paths: Vec<String> = ws
+            .visible_tree_items()
+            .into_iter()
+            .map(|i| i.path)
+            .collect();
+        assert_eq!(paths, vec!["dir-b/dir-b-item.rs"]);
+
+        // Rapid search switch: alpha (slow) -> beta (fast), release alpha -> beta wins.
+        let alpha_gate = ep.arm_gate("search:alpha");
+        let ws_s = Arc::clone(&ws);
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            ws_s.set_file_search_query_async("alpha".into());
+            ws_s.set_file_search_query_async("beta".into());
+        })
+        .join()
+        .unwrap();
+
+        wait_until("beta search completes", || {
+            ws.file_search_query() == "beta"
+                && ws
+                    .visible_tree_items()
+                    .iter()
+                    .any(|i| i.path == "hits/beta.rs")
+        });
+        let _ = alpha_gate.send(());
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(ws.file_search_query(), "beta");
+        let search_paths: Vec<String> = ws
+            .visible_tree_items()
+            .into_iter()
+            .map(|i| i.path)
+            .collect();
+        assert_eq!(search_paths, vec!["hits/beta.rs"]);
+    }
+
+    #[test]
+    fn generation_fencing_drops_stale_git_scope_diff_and_artifact_results() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ep = DelayedMockEndpoint::new();
+        let wake = Arc::new(CountingWake::default());
+        let ws = WorkspaceBinding::new(
+            "ws-git-fence",
+            Arc::clone(&ep) as Arc<dyn WorkspaceServiceEndpoint>,
+            rt.handle().clone(),
+            Arc::clone(&wake) as Arc<dyn UiWakeNotifier>,
+        );
+        ws.refresh_all_blocking().unwrap();
+
+        // 1. Rapid scope switch: Staged (delayed) -> Unstaged (fast).
+        let staged_gate = ep.arm_gate("diff_scope:staged");
+        ep.push_diff(
+            "diff_scope:staged",
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+STALE_STAGED\n",
+        );
+        ep.push_diff(
+            "diff_scope:unstaged",
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+CURRENT_UNSTAGED\n",
+        );
+
+        let ws_g = Arc::clone(&ws);
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            ws_g.set_review_scope_async(ChangesScope::Staged);
+            ws_g.set_review_scope_async(ChangesScope::Unstaged);
+        })
+        .join()
+        .unwrap();
+
+        wait_until("unstaged diff applied", || {
+            let snap = ws.snapshot_git_review();
+            snap.scope == ChangesScope::Unstaged
+                && snap.selected_file_diff.contains("CURRENT_UNSTAGED")
+        });
+        let _ = staged_gate.send(());
+        std::thread::sleep(Duration::from_millis(30));
+        let snap = ws.snapshot_git_review();
+        assert_eq!(snap.scope, ChangesScope::Unstaged);
+        assert!(snap.selected_file_diff.contains("CURRENT_UNSTAGED"));
+        assert!(!snap.selected_file_diff.contains("STALE_STAGED"));
+
+        // 2. Rapid file diff click: uncached_old.rs (delayed) -> uncached_new.rs (fast).
+        let old_diff_gate = ep.arm_gate("diff_path:uncached_old.rs");
+        ep.push_diff("diff_path:uncached_old.rs", "+STALE_OLD_FILE_DIFF");
+        ep.push_diff("diff_path:uncached_new.rs", "+CURRENT_NEW_FILE_DIFF");
+        let ws_d = Arc::clone(&ws);
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            ws_d.select_change_and_load_diff_async("uncached_old.rs".into());
+            ws_d.select_change_and_load_diff_async("uncached_new.rs".into());
+        })
+        .join()
+        .unwrap();
+        wait_until("uncached_new.rs diff applied", || {
+            let snap = ws.snapshot_git_review();
+            snap.selected_file_path.as_deref() == Some("uncached_new.rs")
+                && snap.selected_file_diff.contains("CURRENT_NEW_FILE_DIFF")
+        });
+        let _ = old_diff_gate.send(());
+        std::thread::sleep(Duration::from_millis(30));
+        let snap = ws.snapshot_git_review();
+        assert_eq!(snap.selected_file_path.as_deref(), Some("uncached_new.rs"));
+        assert!(snap.selected_file_diff.contains("CURRENT_NEW_FILE_DIFF"));
+        assert!(!snap.selected_file_diff.contains("STALE_OLD_FILE_DIFF"));
+
+        // 3. Rapid artifact reload: v1 (delayed) -> v2 (fast), release v1 -> v2 remains.
+        let art_v1_gate = ep.arm_gate("read:doc.rs");
+        ep.push_artifact("doc.rs", "r1", "STALE_V1_BODY");
+        ep.push_artifact("doc.rs", "r2", "CURRENT_V2_BODY");
+        let ws_a = Arc::clone(&ws);
+        std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            ws_a.reload_artifact_async("doc.rs");
+            ws_a.reload_artifact_async("doc.rs");
+        })
+        .join()
+        .unwrap();
+
+        wait_until("doc.rs v2 loaded", || {
+            matches!(
+                ws.get_artifact("doc.rs").map(|a| a.content),
+                Some(LoadedArtifactContent::CodeText { text, .. }) if text == "CURRENT_V2_BODY"
+            )
+        });
+        let _ = art_v1_gate.send(());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(matches!(
+            ws.get_artifact("doc.rs").map(|a| a.content),
+            Some(LoadedArtifactContent::CodeText { text, .. }) if text == "CURRENT_V2_BODY"
+        ));
+    }
 }

@@ -129,10 +129,10 @@ impl AgentContainerAdapter for WorkspaceFilesAdapter {
                     });
                 }
                 FilesIntent::NavigateDir(path) => {
-                    let _ = ws.navigate_to_dir(&path);
+                    ws.navigate_to_dir_async(&path);
                 }
                 FilesIntent::GoToParentDir => {
-                    let _ = ws.go_to_parent_dir();
+                    ws.go_to_parent_dir_async();
                 }
                 FilesIntent::ToggleHidden => {
                     ws.toggle_show_hidden();
@@ -159,10 +159,10 @@ impl AgentContainerAdapter for WorkspaceFilesAdapter {
                     });
                 }
                 FilesIntent::SearchChanged(q) => {
-                    ws.set_file_search_query(q);
+                    ws.set_file_search_query_async(q);
                 }
                 FilesIntent::Refresh => {
-                    let _ = ws.refresh_all_blocking();
+                    ws.refresh_async(None);
                 }
             }
         }
