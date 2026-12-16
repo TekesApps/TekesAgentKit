@@ -535,6 +535,7 @@ fn files_and_artifact_containers_surface_status_and_transfer_bar() {
         );
     });
 
+    ws_local.load_artifact_blocking("huge.txt");
     let mut viewer = ArtifactViewerContainer::build("viewer", workbench, None).unwrap();
     viewer.with_host(&mut |h| {
         let hdr = h

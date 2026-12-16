@@ -2022,7 +2022,7 @@ impl SharedAgentWorkbench {
 
     pub fn open_artifact(&self, req: ArtifactOpenRequest) {
         if let Some(ws) = self.artifact_workspace(&req) {
-            let _ = ws.load_artifact_blocking(&req.path);
+            ws.load_artifact_async(&req.path);
         }
         let dedup_key = format!("artifact:{}:{}", req.workspace_id, req.path);
         let title = req
