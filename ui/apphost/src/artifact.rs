@@ -24,6 +24,22 @@ use tekes_ui_scene::Size;
 
 const DEFAULT_MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 
+fn get_or_request_artifact(ws: &WorkspaceBinding, path: &str) -> LoadedArtifact {
+    match ws.get_artifact(path) {
+        Some(art) => art,
+        None => {
+            ws.load_artifact_async(path);
+            ws.get_artifact(path).unwrap_or_else(|| LoadedArtifact {
+                workspace_id: ws.workspace_id(),
+                path: path.to_owned(),
+                revision: String::new(),
+                digest: String::new(),
+                content: LoadedArtifactContent::Loading,
+            })
+        }
+    }
+}
+
 /// Host-supplied custom viewer extension (e.g., CAD specs, schematics, waveform inspectors).
 pub trait ArtifactViewerProvider: Send + Sync {
     fn supports_path(&self, path: &str) -> bool;
@@ -114,9 +130,7 @@ impl ArtifactViewerAdapter {
             );
         };
 
-        let artifact = ws
-            .get_artifact(path)
-            .unwrap_or_else(|| ws.load_artifact_blocking(path));
+        let artifact = get_or_request_artifact(ws, path);
 
         let transfer = match ws.file_transfer_state(path) {
             WorkspaceFileTransferState::Idle => {
@@ -287,7 +301,7 @@ impl AgentContainerAdapter for ArtifactViewerAdapter {
                     }
                 }
                 ArtifactIntent::Reload(path) => {
-                    ws.load_artifact_blocking(&path);
+                    ws.reload_artifact_async(&path);
                 }
                 ArtifactIntent::DownloadFullFile(path) => {
                     let _ = ws.start_file_transfer(&path, DEFAULT_MAX_TRANSFER_BYTES);
@@ -364,9 +378,7 @@ impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
         );
         if let Some((ws, target_path)) = target {
             if let Some(p) = &target_path {
-                let art = ws
-                    .get_artifact(p)
-                    .unwrap_or_else(|| ws.load_artifact_blocking(p));
+                let art = get_or_request_artifact(&ws, p);
                 if matches!(art.content, LoadedArtifactContent::Image { .. }) {
                     self.last_image_artifact = Some(art);
                 } else {
@@ -443,7 +455,7 @@ impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
                         }
                     }
                     ArtifactIntent::Reload(path) => {
-                        ws.load_artifact_blocking(&path);
+                        ws.reload_artifact_async(&path);
                     }
                     ArtifactIntent::DownloadFullFile(path) => {
                         let _ = ws.start_file_transfer(&path, DEFAULT_MAX_TRANSFER_BYTES);
@@ -643,6 +655,18 @@ mod tests {
 
         c1.on_container_key(&k1);
         c2.on_container_key(&k2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let ready = ["alpha.rs", "beta.rs"].iter().all(|p| {
+                ws.get_artifact(p)
+                    .is_some_and(|a| !matches!(a.content, LoadedArtifactContent::Loading))
+            });
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        wb.sync_background_revision();
         c1.prepare_for_render();
         c2.prepare_for_render();
 

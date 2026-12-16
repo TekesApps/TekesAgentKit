@@ -14,9 +14,9 @@ use tekes_agent_apphost::{
 };
 use tekes_agent_components_ui::{
     ARTIFACT_BODY_SLOT_ID, ARTIFACT_HEADER_ID, ARTIFACT_TRANSFER_BAR_ID,
-    ARTIFACT_TRANSFER_PRIMARY_BTN_ID, FILES_FOOTER_TEXT_ID, FILES_HEADER_ID, FILES_HIDDEN_BTN_ID,
-    FILES_PARENT_BTN_ID, FILES_SEARCH_ID, FILES_STATUS_PANEL_ID, FILES_STATUS_RETRY_BTN_ID,
-    FILES_STATUS_TEXT_ID, FILES_TREE_ID,
+    ARTIFACT_TRANSFER_PRIMARY_BTN_ID, FILES_EMPTY_STATE_ID, FILES_FOOTER_TEXT_ID, FILES_HEADER_ID,
+    FILES_HIDDEN_BTN_ID, FILES_PARENT_BTN_ID, FILES_SEARCH_ID, FILES_STATUS_PANEL_ID,
+    FILES_STATUS_RETRY_BTN_ID, FILES_STATUS_TEXT_ID, FILES_TREE_ID,
 };
 use tekes_agent_contract::{SessionAddress, WorkspaceServiceEndpoint};
 use tekes_agent_presentation::RunController;
@@ -28,7 +28,8 @@ use tekes_agent_ui_bindings::{
     UnavailableWorkspaceServiceEndpoint, WorkspaceBinding, WorkspaceFilesStatus, sha256_prefixed,
 };
 use tekes_ui_controls::composition::{
-    Button, ComponentId, ContentHost, SearchFieldContent, TextContent, TreeContent,
+    Button, ComponentId, ContentHost, EmptyStateContent, SearchFieldContent, TextContent,
+    TreeContent,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -412,7 +413,12 @@ fn localized_files_follow_bound_project_directory_search_and_unresolved_switch()
                 .query(),
             "no-match"
         );
-        assert_eq!(text(h, FILES_STATUS_TEXT_ID), "没有匹配的文件");
+        let empty = h
+            .get(FILES_EMPTY_STATE_ID)
+            .unwrap()
+            .component::<EmptyStateContent>()
+            .unwrap();
+        assert_eq!(empty.model().title, "没有匹配的文件");
     });
     ws.navigate_to_dir("locked").unwrap_err();
     inspect(&mut |h| {
@@ -535,6 +541,7 @@ fn files_and_artifact_containers_surface_status_and_transfer_bar() {
         );
     });
 
+    ws_local.load_artifact_blocking("huge.txt");
     let mut viewer = ArtifactViewerContainer::build("viewer", workbench, None).unwrap();
     viewer.with_host(&mut |h| {
         let hdr = h

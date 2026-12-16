@@ -73,6 +73,8 @@ fn topology_b_domain_first_cad_viewer_and_zero_rebuild_focus_swap() {
     // 1. Verify custom CadSpecViewerProvider injects custom CAD inspector slot inside ArtifactViewerContainer.
     rt.workbench
         .set_artifact_target("cad-spec-1", "specs/chassis.cadspec");
+    rt.workspace_binding
+        .load_artifact_blocking("specs/chassis.cadspec");
     let provider: Arc<dyn ArtifactViewerProvider> = Arc::new(CadSpecViewerProvider);
     let mut cad_viewer =
         ArtifactViewerContainer::build("cad-spec-1", rt.workbench.clone(), Some(provider)).unwrap();

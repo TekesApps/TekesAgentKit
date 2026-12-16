@@ -12,10 +12,11 @@ use tekes_ui_controls::{
     ButtonVariant, ScrollArea,
     composition::{
         Button, ComponentId, Content, ContentActionKind, ContentActionPayload, ContentActionRecord,
-        ContentHost, MenuContent, MenuEntry, ScrollContent, SearchCommandKind, SearchFieldContent,
-        StackContent, TextContent, TreeContent, TreeContentNode, TreeDisplayUpdate, TreeIntentKind,
+        ContentHost, EmptyStateContent, MenuContent, MenuEntry, ScrollContent, SearchCommandKind,
+        SearchFieldContent, StackContent, TextContent, TreeContent, TreeContentNode,
+        TreeDisplayUpdate, TreeIntentKind,
     },
-    extended::{KeyedTreeNode, TreeDatasetKey, TreeNodeKey},
+    extended::{EmptyState, KeyedTreeNode, TreeDatasetKey, TreeNodeKey},
     layout::Insets,
 };
 use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
@@ -134,14 +135,12 @@ impl WorkspaceFilesSurface {
         let search = self.search_field("");
         let mut parent_btn = Button::new(locale.text("Up", "上一级"))
             .with_accessible_name(locale.text("Parent directory", "返回上一级目录"));
-        parent_btn.set_variant(ButtonVariant::Quiet);
-        parent_btn.set_transparent_chrome(true);
+        parent_btn.set_variant(ButtonVariant::Secondary);
         parent_btn.set_disabled(true);
 
         let mut hidden_btn = Button::new(locale.text("Hidden", "隐藏文件"))
             .with_accessible_name(locale.text("Show hidden files", "显示隐藏文件"));
-        hidden_btn.set_variant(ButtonVariant::Quiet);
-        hidden_btn.set_transparent_chrome(true);
+        hidden_btn.set_variant(ButtonVariant::Secondary);
 
         let refresh_btn = icon_button(
             FILES_REFRESH_ICON_ID,
@@ -161,7 +160,7 @@ impl WorkspaceFilesSurface {
             ],
         )
         .with_flexible_child(FILES_HEADER_ID)
-        .into_content_with_distribution(FILES_HEADER_ROW_ID, MainAxisDistribution::SpaceBetween);
+        .into_content_with_distribution(FILES_HEADER_ROW_ID, MainAxisDistribution::Start);
 
         let mut tree = TreeContent::new(
             locale.text("Workspace tree", "工作区文件树"),
@@ -219,6 +218,45 @@ impl WorkspaceFilesSurface {
 
     pub fn bind_context_menu(host: &mut ContentHost) {
         let _ = host.bind_context_menu(FILES_TREE_ID, FILES_CONTEXT_MENU_ID);
+    }
+
+    fn ellipsize_header_path(raw: &str) -> String {
+        const MAX_CHARS: usize = 28;
+        let trimmed = raw.trim();
+        if trimmed.chars().count() <= MAX_CHARS {
+            return trimmed.to_owned();
+        }
+        let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if let Some(&last) = segments.last() {
+            if last.chars().count() + 2 <= MAX_CHARS {
+                if segments.len() >= 2 {
+                    let prev = segments[segments.len() - 2];
+                    let two = format!("…/{prev}/{last}");
+                    if two.chars().count() <= MAX_CHARS {
+                        return two;
+                    }
+                }
+                return format!("…/{last}");
+            }
+            let tail: String = last
+                .chars()
+                .rev()
+                .take(MAX_CHARS - 2)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            return format!("…/{tail}");
+        }
+        let tail: String = trimmed
+            .chars()
+            .rev()
+            .take(MAX_CHARS - 1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
     }
 
     fn key_for(&mut self, path: &str) -> TreeNodeKey {
@@ -401,7 +439,7 @@ impl WorkspaceFilesSurface {
             .get_mut(FILES_HEADER_ID)
             .and_then(|c| c.component_mut::<TextContent>())
         {
-            let next_title = if vm.current_dir.is_empty() || vm.is_searching {
+            let raw_title = if vm.current_dir.is_empty() || vm.is_searching {
                 project_label
                     .map(str::trim)
                     .filter(|label| !label.is_empty())
@@ -409,8 +447,9 @@ impl WorkspaceFilesSurface {
             } else {
                 vm.current_dir
             };
+            let next_title = Self::ellipsize_header_path(raw_title);
             if header.text() != next_title {
-                header.set_text(next_title.to_owned());
+                header.set_text(next_title);
             }
         }
 
@@ -487,12 +526,43 @@ impl WorkspaceFilesSurface {
                     }
                     FilesStatusKind::Empty { is_search }
                     | FilesStatusKind::Ready { is_search, .. } => {
-                        let message = if *is_search {
-                            locale.text("No matching files", "没有匹配的文件")
+                        let (title, detail, action, action_id) = if *is_search {
+                            (
+                                locale.text("No matching files", "没有匹配的文件"),
+                                locale.text(
+                                    "Try another filename or clear the search filter.",
+                                    "尝试其他文件名或清除搜索过滤条件。",
+                                ),
+                                None,
+                                FILES_EMPTY_ACTION_ID,
+                            )
                         } else {
-                            locale.text("No files to display", "没有可显示的文件")
+                            (
+                                locale.text("No files to display", "没有可显示的文件"),
+                                locale.text(
+                                    "This folder is empty or has no visible entries.",
+                                    "此目录为空或没有可显示的文件。",
+                                ),
+                                Some(locale.text("Refresh", "刷新").to_owned()),
+                                FILES_STATUS_RETRY_BTN_ID,
+                            )
                         };
-                        (message.to_owned(), false)
+                        let empty = EmptyStateContent::new(
+                            locale.text("Empty workspace files", "工作区文件为空"),
+                            EmptyState {
+                                title: title.to_owned(),
+                                detail: detail.to_owned(),
+                                action,
+                            },
+                            action_id,
+                        )
+                        .expect("valid files EmptyState");
+                        replace_stack_children(
+                            host,
+                            FILES_BODY_SLOT_ID,
+                            vec![Content::new(FILES_EMPTY_STATE_ID, empty)],
+                        );
+                        return;
                     }
                     FilesStatusKind::Disconnected(_) if !available => (
                         locale
@@ -520,7 +590,7 @@ impl WorkspaceFilesSurface {
                     vec![Content::new(FILES_STATUS_TEXT_ID, secondary_text(message))];
                 if can_retry {
                     let mut retry_btn = Button::new(locale.text("Retry", "重试"));
-                    retry_btn.set_variant(ButtonVariant::Panel);
+                    retry_btn.set_variant(ButtonVariant::Secondary);
                     panel_children.push(Content::new(FILES_STATUS_RETRY_BTN_ID, retry_btn));
                 }
                 let panel = card_panel(
@@ -695,5 +765,111 @@ impl WorkspaceFilesSurface {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::render_host;
+
+    fn view_model<'a>(
+        current_dir: &'a str,
+        status: &'a FilesStatusKind,
+        items: &'a [FileTreeRowModel],
+    ) -> FilesViewModel<'a> {
+        FilesViewModel {
+            connection_id: "local",
+            workspace_id: "ws-1",
+            current_dir,
+            show_hidden: false,
+            is_searching: false,
+            status,
+            items,
+            selected_path: None,
+        }
+    }
+
+    #[test]
+    fn files_header_uses_start_distribution_ellipsized_path_and_secondary_buttons() {
+        let mut surface = WorkspaceFilesSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("files host");
+        let long_path = "/Users/frankqin/workspace/very/deeply/nested/project/directory/src/components/surface/view.rs";
+        let status = FilesStatusKind::Ready {
+            truncated: false,
+            is_search: false,
+            total_entries: 1,
+        };
+        let items = vec![FileTreeRowModel {
+            path: "src/lib.rs".to_owned(),
+            parent_path: None,
+            name: "lib.rs".to_owned(),
+            is_dir: false,
+        }];
+        let model = view_model(long_path, &status, &items);
+
+        surface.sync_view(&mut host, &model, ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 420.0, 600.0);
+
+        let header_frame = host
+            .get(FILES_HEADER_ROW_ID)
+            .expect("files header row mounted")
+            .frame();
+        let path_frame = host
+            .get(FILES_HEADER_ID)
+            .expect("path label mounted")
+            .frame();
+        let parent_frame = host
+            .get(FILES_PARENT_BTN_ID)
+            .expect("parent button mounted")
+            .frame();
+        assert!(
+            (parent_frame.min_x() - path_frame.max_x()) < 48.0,
+            "Start distribution should keep header controls beside path without a large void (header={}, path={}, parent={})",
+            header_frame.size.width,
+            path_frame.max_x(),
+            parent_frame.min_x()
+        );
+
+        let path_text = host
+            .get(FILES_HEADER_ID)
+            .and_then(|c| c.component::<TextContent>())
+            .expect("path label")
+            .text()
+            .to_owned();
+        assert!(path_text.chars().count() < long_path.chars().count());
+        assert!(path_text.starts_with('…'));
+
+        for id in [FILES_PARENT_BTN_ID, FILES_HIDDEN_BTN_ID] {
+            let btn = host
+                .get(id)
+                .and_then(|c| c.component::<Button>())
+                .expect("header action button");
+            assert_eq!(btn.variant(), ButtonVariant::Secondary);
+        }
+    }
+
+    #[test]
+    fn files_empty_and_error_states_use_empty_state_and_secondary_retry() {
+        let mut surface = WorkspaceFilesSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("files host");
+
+        let empty_status = FilesStatusKind::Empty { is_search: false };
+        let empty_model = view_model("/workspace", &empty_status, &[]);
+        surface.sync_view(&mut host, &empty_model, ResponsiveWidthMode::Expanded);
+        let empty = host
+            .get(FILES_EMPTY_STATE_ID)
+            .and_then(|c| c.component::<EmptyStateContent>())
+            .expect("empty files uses EmptyStateContent");
+        assert!(!empty.model().title.is_empty());
+
+        let err_status = FilesStatusKind::Error("network error".to_owned());
+        let err_model = view_model("/workspace", &err_status, &[]);
+        surface.sync_view(&mut host, &err_model, ResponsiveWidthMode::Expanded);
+        let retry = host
+            .get(FILES_STATUS_RETRY_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("retry button");
+        assert_eq!(retry.variant(), ButtonVariant::Secondary);
     }
 }

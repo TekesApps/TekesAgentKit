@@ -42,6 +42,37 @@ pub use workspace_subprocess::{
     UnavailableWorkspaceServiceEndpoint,
 };
 
+fn web_thread_action_label(kind: tekes_agent_presentation::ThreadActionKind) -> String {
+    use tekes_agent_presentation::ThreadActionKind;
+    match kind {
+        ThreadActionKind::Pin => "置顶",
+        ThreadActionKind::Unpin => "取消置顶",
+        ThreadActionKind::Rename => "重命名",
+        ThreadActionKind::Fork => "分叉会话",
+        ThreadActionKind::CopySessionId => "复制会话 ID",
+        ThreadActionKind::Archive => "归档会话",
+        ThreadActionKind::Unarchive => "取消归档",
+    }
+    .to_owned()
+}
+
+fn web_thread_action_disabled_reason(
+    reason: tekes_agent_presentation::ThreadActionDisabledReason,
+) -> String {
+    use tekes_agent_presentation::ThreadActionDisabledReason;
+    match reason {
+        ThreadActionDisabledReason::EndpointNotConnected => "Agent 尚未连接",
+        ThreadActionDisabledReason::UnsupportedByHarness => "当前 Harness 不支持此操作",
+        ThreadActionDisabledReason::SessionBusy => "会话仍有运行或排队中的任务",
+        ThreadActionDisabledReason::PinUnsupported => "当前连接暂不支持置顶",
+        ThreadActionDisabledReason::ArchiveStoreUnavailable => "当前宿主未提供应用归档存储",
+        ThreadActionDisabledReason::ArchivedInSourceHarness => {
+            "此会话已在原 Harness 归档，请在原 Harness 恢复"
+        }
+    }
+    .to_owned()
+}
+
 // Connection history belongs to this observation, never to another endpoint/view.
 fn view_run_presentation(
     state: &MemoryProjectionStore,
@@ -884,7 +915,7 @@ impl SharedAgent {
         let archived = state.archived_session_ids.iter().any(|s| s == id)
             || summary.is_some_and(|s| s["status"] == "archived");
         let running = tekes_agent_presentation::session_has_active_work(session);
-        Ok(tekes_agent_presentation::thread_actions(
+        Ok(tekes_agent_presentation::thread_actions_with_formatter(
             &tekes_agent_presentation::ThreadActionContext {
                 endpoint: &state.endpoint_id,
                 session_id: id,
@@ -898,6 +929,9 @@ impl SharedAgent {
                 pin: inputs.pin.as_ref(),
                 host_methods: &inputs.host_methods,
             },
+            "会话操作",
+            web_thread_action_label,
+            web_thread_action_disabled_reason,
         ))
     }
     fn present_turn_actions(
@@ -916,13 +950,15 @@ impl SharedAgent {
             .sessions
             .get(id)
             .ok_or_else(|| unsupported("unknown thread"))?;
-        tekes_agent_presentation::present_turn_actions(
+        tekes_agent_presentation::present_turn_actions_with_formatter(
             &tekes_agent_presentation::TurnActionContext {
                 capabilities: &caps,
                 ready: state.connection == ConnectionState::Ready && shared.connected().is_ok(),
                 running: tekes_agent_presentation::session_has_active_work(session),
             },
             transcript,
+            "从此回合分叉",
+            |reason| web_thread_action_disabled_reason(reason.into()),
         );
         Ok(())
     }

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- [#150](https://github.com/TekesApps/TekesAgentKit/issues/150): Reuse persistent `tekes-workspace-service --serve` NDJSON worker sessions (with automatic one-shot fallback and cached confined git-root discovery) in `SubprocessWorkspaceServiceEndpoint`, and eliminate main-thread `block_on` on interactive UI click paths across `ui/bindings` and `ui/apphost` via async dispatch with monotonic generation fencing.
+- [#151](https://github.com/TekesApps/TekesAgentKit/issues/151): Skip idle `AgentRunAdapter::handle_actions` snapshot locks, cache `AgentRunAdapter::toolbar_items()` across unchanged revisions, and inspect `RichContent::has_link_actions()` read-only before mutating `ContentHost`.
+- [#152](https://github.com/TekesApps/TekesAgentKit/issues/152): Split the Run toolbar capsule into orthogonal Harness, Approval, Model + Effort, and Preset controls; upgrade native buttons, Gold7 Composer icon controls + delegated focus ring, and non-modal `FloatingSurface` `ShortcutLayer`.
+- [#153](https://github.com/TekesApps/TekesAgentKit/issues/153): Upgrade transcript tool cards (`TranscriptToolCardModel`), reasoning chrome, `BannerContent` notices, right-aligned user attachment previews, compact composer attachment pills, `EmptyStateContent` empty states, and on-demand sidebar slot mounting + badge counts.
+- [#154](https://github.com/TekesApps/TekesAgentKit/issues/154): Replace hardcoded Simplified Chinese strings in `crates/presentation` with language-neutral reason/choice/action codes and host formatters; add neutral defaults plus configurable `SharedAgentWorkbench::set_brand_name` / `set_show_brand_header` and localized approval / search-fallback wiring across `ui/bindings`, `ui/apphost`, and `ui/components`.
+- Pin native consumers to `TekesUI` `0.5.6` at `5b1c6f13832da600ae76920c121fce9dd3a60785`.
+
 ## 0.7.4 — 2026-12-14
 
 - [#146](https://github.com/TekesApps/TekesAgentKit/issues/146) requires an explicit host confirmation for the native Full Access menu item. A denied live change leaves the last confirmed value in place. Use `set_live_approval_hook` to save an acknowledged session preference. New drafts recover the target project's own permission.

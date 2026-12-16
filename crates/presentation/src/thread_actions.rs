@@ -1,6 +1,128 @@
 //! Native ClientKit sidebar policy projected for every renderer, in one place.
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use tekes_agent_contract::*;
+
+/// Language-neutral identifier for a thread menu action.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadActionKind {
+    Pin,
+    Unpin,
+    Rename,
+    Fork,
+    CopySessionId,
+    Archive,
+    Unarchive,
+}
+
+impl ThreadActionKind {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+            Self::Rename => "rename",
+            Self::Fork => "fork",
+            Self::CopySessionId => "copySessionId",
+            Self::Archive => "archive",
+            Self::Unarchive => "unarchive",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "pin" => Some(Self::Pin),
+            "unpin" => Some(Self::Unpin),
+            "rename" => Some(Self::Rename),
+            "fork" => Some(Self::Fork),
+            "copySessionId" => Some(Self::CopySessionId),
+            "archive" => Some(Self::Archive),
+            "unarchive" => Some(Self::Unarchive),
+            _ => None,
+        }
+    }
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+            Self::Rename => "rename",
+            Self::Fork => "fork",
+            Self::CopySessionId => "copy",
+            Self::Archive => "archive",
+            Self::Unarchive => "unarchive",
+        }
+    }
+
+    pub const fn interaction(self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::CopySessionId => "copy",
+            Self::Pin | Self::Unpin | Self::Fork | Self::Archive | Self::Unarchive => "execute",
+        }
+    }
+
+    pub const fn default_label(self) -> &'static str {
+        match self {
+            Self::Pin => "Pin",
+            Self::Unpin => "Unpin",
+            Self::Rename => "Rename",
+            Self::Fork => "Fork thread",
+            Self::CopySessionId => "Copy session ID",
+            Self::Archive => "Archive thread",
+            Self::Unarchive => "Unarchive thread",
+        }
+    }
+}
+
+/// Language-neutral reason why a thread menu action is disabled.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadActionDisabledReason {
+    EndpointNotConnected,
+    UnsupportedByHarness,
+    SessionBusy,
+    PinUnsupported,
+    ArchiveStoreUnavailable,
+    ArchivedInSourceHarness,
+}
+
+impl ThreadActionDisabledReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::EndpointNotConnected => "endpoint-not-connected",
+            Self::UnsupportedByHarness => "unsupported-by-harness",
+            Self::SessionBusy => "session-busy",
+            Self::PinUnsupported => "pin-unsupported",
+            Self::ArchiveStoreUnavailable => "archive-store-unavailable",
+            Self::ArchivedInSourceHarness => "archived-in-source-harness",
+        }
+    }
+
+    pub const fn default_message(self) -> &'static str {
+        match self {
+            Self::EndpointNotConnected => "Agent is not connected",
+            Self::UnsupportedByHarness => "This Harness does not support this action",
+            Self::SessionBusy => "This session has running or queued tasks",
+            Self::PinUnsupported => "Pinning is not available on this connection",
+            Self::ArchiveStoreUnavailable => {
+                "This host does not provide application archive storage"
+            }
+            Self::ArchivedInSourceHarness => {
+                "This session is archived in its source Harness; restore it there"
+            }
+        }
+    }
+}
+
+/// Structured, language-neutral thread action item for native/Rust UI consumers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadActionItem {
+    pub kind: ThreadActionKind,
+    pub enabled: bool,
+    pub disabled_reason: Option<ThreadActionDisabledReason>,
+    pub copy_text: Option<String>,
+}
 
 pub struct ThreadActionContext<'a> {
     pub endpoint: &'a str,
@@ -16,63 +138,83 @@ pub struct ThreadActionContext<'a> {
     pub pin: Option<&'a ThreadPinState>,
     pub host_methods: &'a BTreeSet<String>,
 }
-fn action(
-    id: &str,
-    label: &str,
-    icon: &str,
-    interaction: &str,
-    reason: Option<&str>,
+fn format_action_definition(
+    item: &ThreadActionItem,
+    format_label: &impl Fn(ThreadActionKind) -> String,
+    format_reason: &impl Fn(ThreadActionDisabledReason) -> String,
 ) -> ThreadActionDefinition {
     ThreadActionDefinition {
-        id: id.into(),
-        label: label.into(),
-        icon: icon.into(),
-        interaction: interaction.into(),
-        enabled: reason.is_none(),
-        disabled_reason: reason.map(String::from),
-        copy_text: None,
+        id: item.kind.id().into(),
+        label: format_label(item.kind),
+        icon: item.kind.icon().into(),
+        interaction: item.kind.interaction().into(),
+        enabled: item.enabled,
+        disabled_reason: item.disabled_reason.map(format_reason),
+        copy_text: item.copy_text.clone(),
     }
 }
-pub(crate) fn fork_action(
+pub(crate) fn fork_disabled_reason(
     capabilities: &EndpointCapabilities,
     ready: bool,
     running: bool,
-) -> ThreadActionDefinition {
-    let reason = if !ready {
-        Some("Agent 尚未连接")
+) -> Option<ThreadActionDisabledReason> {
+    if !ready {
+        Some(ThreadActionDisabledReason::EndpointNotConnected)
     } else if !capabilities.supports("session.fork") {
-        Some("当前 Harness 不支持此操作")
+        Some(ThreadActionDisabledReason::UnsupportedByHarness)
     } else if running {
-        Some("会话仍有运行或排队中的任务")
+        Some(ThreadActionDisabledReason::SessionBusy)
     } else {
         None
-    };
-    action("fork", "分叉会话", "fork", "execute", reason)
-}
-pub fn thread_actions(context: &ThreadActionContext<'_>) -> ThreadActionsPresentation {
-    let c = context;
-    let unavailable = if !c.ready {
-        Some("Agent 尚未连接")
-    } else {
-        None
-    };
-    let pin_support = {
-        (c.pin.is_none() || !c.host_methods.contains("thread.setPinned"))
-            .then_some("当前连接暂不支持置顶")
-    };
-    let pinned = c.pin.is_some_and(|p| p.pinned);
-    let mut items = vec![action(
-        if pinned { "unpin" } else { "pin" },
-        if pinned { "取消置顶" } else { "置顶" },
-        if pinned { "unpin" } else { "pin" },
-        "execute",
-        pin_support,
-    )];
-    if c.capabilities.supports("session.rename") {
-        items.push(action("rename", "重命名", "rename", "rename", unavailable));
     }
-    items.push(fork_action(c.capabilities, c.ready, c.running));
-    let mut copy = action("copySessionId", "复制会话 ID", "copy", "copy", None);
+}
+pub(crate) fn fork_action_with_formatter(
+    capabilities: &EndpointCapabilities,
+    ready: bool,
+    running: bool,
+    format_label: &impl Fn(ThreadActionKind) -> String,
+    format_reason: &impl Fn(ThreadActionDisabledReason) -> String,
+) -> ThreadActionDefinition {
+    let reason = fork_disabled_reason(capabilities, ready, running);
+    let item = ThreadActionItem {
+        kind: ThreadActionKind::Fork,
+        enabled: reason.is_none(),
+        disabled_reason: reason,
+        copy_text: None,
+    };
+    format_action_definition(&item, format_label, format_reason)
+}
+pub fn thread_action_items(context: &ThreadActionContext<'_>) -> Vec<ThreadActionItem> {
+    let c = context;
+    let unavailable = (!c.ready).then_some(ThreadActionDisabledReason::EndpointNotConnected);
+    let pin_support = (c.pin.is_none() || !c.host_methods.contains("thread.setPinned"))
+        .then_some(ThreadActionDisabledReason::PinUnsupported);
+    let pinned = c.pin.is_some_and(|p| p.pinned);
+    let mut items = vec![ThreadActionItem {
+        kind: if pinned {
+            ThreadActionKind::Unpin
+        } else {
+            ThreadActionKind::Pin
+        },
+        enabled: pin_support.is_none(),
+        disabled_reason: pin_support,
+        copy_text: None,
+    }];
+    if c.capabilities.supports("session.rename") {
+        items.push(ThreadActionItem {
+            kind: ThreadActionKind::Rename,
+            enabled: unavailable.is_none(),
+            disabled_reason: unavailable,
+            copy_text: None,
+        });
+    }
+    let fork_reason = fork_disabled_reason(c.capabilities, c.ready, c.running);
+    items.push(ThreadActionItem {
+        kind: ThreadActionKind::Fork,
+        enabled: fork_reason.is_none(),
+        disabled_reason: fork_reason,
+        copy_text: None,
+    });
     let raw = if c.kind == "dsh" {
         c.session_id
             .strip_prefix("dsh:thread:")
@@ -85,42 +227,63 @@ pub fn thread_actions(context: &ThreadActionContext<'_>) -> ThreadActionsPresent
     } else {
         c.kind
     };
-    copy.copy_text = Some(format!("{}://{backend}/{raw}", c.url_scheme));
-    items.push(copy);
+    items.push(ThreadActionItem {
+        kind: ThreadActionKind::CopySessionId,
+        enabled: true,
+        disabled_reason: None,
+        copy_text: Some(format!("{}://{backend}/{raw}", c.url_scheme)),
+    });
     let local_archive = c.application_archive.is_some_and(|state| state.archived);
     let local_unavailable = (c.application_archive.is_none()
         || !c.host_methods.contains("thread.setArchived"))
-    .then_some("当前宿主未提供应用归档存储");
+    .then_some(ThreadActionDisabledReason::ArchiveStoreUnavailable);
     if c.archived {
-        items.push(action(
-            "unarchive",
-            "取消归档",
-            "unarchive",
-            "execute",
-            Some("此会话已在原 Harness 归档，请在原 Harness 恢复"),
-        ));
+        items.push(ThreadActionItem {
+            kind: ThreadActionKind::Unarchive,
+            enabled: false,
+            disabled_reason: Some(ThreadActionDisabledReason::ArchivedInSourceHarness),
+            copy_text: None,
+        });
     } else if local_archive {
-        items.push(action(
-            "unarchive",
-            "取消归档",
-            "unarchive",
-            "execute",
-            local_unavailable,
-        ));
+        items.push(ThreadActionItem {
+            kind: ThreadActionKind::Unarchive,
+            enabled: local_unavailable.is_none(),
+            disabled_reason: local_unavailable,
+            copy_text: None,
+        });
     } else {
         // Application organization never stops or mutates a Harness run.
-        items.push(action(
-            "archive",
-            "归档会话",
-            "archive",
-            "execute",
-            local_unavailable,
-        ));
+        items.push(ThreadActionItem {
+            kind: ThreadActionKind::Archive,
+            enabled: local_unavailable.is_none(),
+            disabled_reason: local_unavailable,
+            copy_text: None,
+        });
     }
+    items
+}
+pub fn thread_actions(context: &ThreadActionContext<'_>) -> ThreadActionsPresentation {
+    thread_actions_with_formatter(
+        context,
+        "Thread actions",
+        |kind| kind.default_label().to_owned(),
+        |reason| reason.default_message().to_owned(),
+    )
+}
+pub fn thread_actions_with_formatter(
+    context: &ThreadActionContext<'_>,
+    menu_label: &str,
+    format_label: impl Fn(ThreadActionKind) -> String,
+    format_reason: impl Fn(ThreadActionDisabledReason) -> String,
+) -> ThreadActionsPresentation {
+    let items = thread_action_items(context)
+        .iter()
+        .map(|item| format_action_definition(item, &format_label, &format_reason))
+        .collect();
     ThreadActionsPresentation {
-        endpoint: c.endpoint.into(),
-        session_id: c.session_id.into(),
-        label: "会话操作".into(),
+        endpoint: context.endpoint.into(),
+        session_id: context.session_id.into(),
+        label: menu_label.into(),
         items,
     }
 }
@@ -246,12 +409,15 @@ mod tests {
             ["pin", "rename", "fork", "copySessionId", "archive"]
         );
         assert!(!result.items[0].enabled);
-        assert!(
-            result.items[0]
-                .disabled_reason
-                .as_deref()
-                .unwrap()
-                .contains("置顶")
+        assert_eq!(
+            result.items[0].disabled_reason.as_deref(),
+            Some(ThreadActionDisabledReason::PinUnsupported.default_message())
+        );
+        let structured = thread_action_items(&context);
+        assert_eq!(structured[0].kind, ThreadActionKind::Pin);
+        assert_eq!(
+            structured[0].disabled_reason,
+            Some(ThreadActionDisabledReason::PinUnsupported)
         );
         assert_eq!(
             result.items[3].copy_text.as_deref(),

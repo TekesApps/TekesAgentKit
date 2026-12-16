@@ -237,6 +237,7 @@ fn phase2_artifact_multiple_factory_quote_staleness_png_gpu_and_cap_std_fs() {
     let provider: Arc<dyn ArtifactViewerProvider> = Arc::new(TestCadProvider);
 
     // Build custom instance via ArtifactViewerContainer::build on .cadspec.
+    ws.load_artifact_blocking("specs/chassis.cadspec");
     workbench.set_artifact_target("viewer-cad", "specs/chassis.cadspec");
     let mut cad_viewer = ArtifactViewerContainer::build(
         "viewer-cad",
@@ -257,6 +258,7 @@ fn phase2_artifact_multiple_factory_quote_staleness_png_gpu_and_cap_std_fs() {
     });
 
     // Build markdown instance.
+    ws.load_artifact_blocking("docs/architecture.md");
     workbench.set_artifact_target("viewer-md", "docs/architecture.md");
     let mut md_viewer =
         ArtifactViewerContainer::build("viewer-md", workbench.clone(), None).unwrap();
@@ -270,6 +272,7 @@ fn phase2_artifact_multiple_factory_quote_staleness_png_gpu_and_cap_std_fs() {
     });
 
     // Build PNG image instance and verify ImageContent mounts cleanly before GPU render.
+    ws.load_artifact_blocking("assets/preview.png");
     workbench.set_artifact_target("viewer-png", "assets/preview.png");
     let mut png_viewer =
         ArtifactViewerContainer::build("viewer-png", workbench.clone(), None).unwrap();

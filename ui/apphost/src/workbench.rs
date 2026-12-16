@@ -105,6 +105,8 @@ struct WorkbenchInner {
     draft_harness: Option<Rc<DraftHarnessHooks>>,
     draft_retarget: Option<Rc<DraftRetarget>>,
     locale: AgentLocale,
+    brand_name: Option<String>,
+    show_brand_header: bool,
     revision: u64,
     active_session: Option<SessionAddress>,
     active_workspace_id: Option<String>,
@@ -194,6 +196,8 @@ impl SharedAgentWorkbench {
         Self {
             inner: Rc::new(RefCell::new(WorkbenchInner {
                 locale: AgentLocale::default(),
+                brand_name: None,
+                show_brand_header: true,
                 revision: 1,
                 active_session: None,
                 active_workspace_id: Some("ws-main".to_owned()),
@@ -457,6 +461,32 @@ impl SharedAgentWorkbench {
 
     pub fn locale(&self) -> AgentLocale {
         self.inner.borrow().locale
+    }
+
+    /// Configure the optional product brand name shown in the sidebar header and
+    /// composer placeholder. Defaults to `None` (neutral copy).
+    pub fn set_brand_name(&self, name: Option<String>) {
+        let normalized = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        if self.inner.borrow().brand_name != normalized {
+            self.inner.borrow_mut().brand_name = normalized;
+            self.bump_revision();
+        }
+    }
+
+    pub fn brand_name(&self) -> Option<String> {
+        self.inner.borrow().brand_name.clone()
+    }
+
+    /// Control whether the sidebar renders its top brand/section header row.
+    pub fn set_show_brand_header(&self, show: bool) {
+        if self.inner.borrow().show_brand_header != show {
+            self.inner.borrow_mut().show_brand_header = show;
+            self.bump_revision();
+        }
+    }
+
+    pub fn show_brand_header(&self) -> bool {
+        self.inner.borrow().show_brand_header
     }
 
     /// Opt into editable Markdown live preview. Source text owns the draft and submission.
@@ -2022,7 +2052,7 @@ impl SharedAgentWorkbench {
 
     pub fn open_artifact(&self, req: ArtifactOpenRequest) {
         if let Some(ws) = self.artifact_workspace(&req) {
-            let _ = ws.load_artifact_blocking(&req.path);
+            ws.load_artifact_async(&req.path);
         }
         let dedup_key = format!("artifact:{}:{}", req.workspace_id, req.path);
         let title = req

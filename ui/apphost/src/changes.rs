@@ -107,7 +107,7 @@ impl WorkspaceChangesAdapter {
 
     fn sync_session_turns(workbench: &SharedAgentWorkbench, ws: &WorkspaceBinding) {
         let Some(run) = workbench.run_binding() else {
-            ws.set_session_turns(None, Vec::new());
+            ws.set_session_turns_async(None, Vec::new());
             return;
         };
         let session_id = run.current_scope().map(|s| s.session_id);
@@ -132,7 +132,7 @@ impl WorkspaceChangesAdapter {
                 }
             })
             .collect();
-        ws.set_session_turns(session_id, turns);
+        ws.set_session_turns_async(session_id, turns);
     }
 
     fn review_view_model(ws: &WorkspaceBinding) -> ChangesReviewViewModel {
@@ -381,40 +381,40 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
         for intent in self.surface.handle_review_actions(host, &model, &records) {
             match intent {
                 ChangesReviewIntent::SelectRepository(root) => {
-                    let _ = ws.select_repository_blocking(&root);
+                    ws.select_repository_async(&root);
                 }
                 ChangesReviewIntent::SwitchBranch(name) => {
-                    let _ = ws.switch_branch_blocking(&name);
+                    ws.switch_branch_async(&name);
                 }
                 ChangesReviewIntent::CreateBranch(name) => {
-                    let _ = ws.create_branch_blocking(&name);
+                    ws.create_branch_async(&name);
                 }
                 ChangesReviewIntent::SelectScope(scope) => {
-                    let _ = ws.set_review_scope_blocking(Self::map_scope_from_view(scope));
+                    ws.set_review_scope_async(Self::map_scope_from_view(scope));
                 }
                 ChangesReviewIntent::SelectCommit(id) => {
-                    let _ = ws.select_commit_blocking(&id);
+                    ws.select_commit_async(&id);
                 }
                 ChangesReviewIntent::LoadMoreCommits => {
-                    let _ = ws.load_more_commits_blocking();
+                    ws.load_more_commits_async();
                 }
                 ChangesReviewIntent::SelectBaseBranch(branch) => {
-                    let _ = ws.select_base_branch_blocking(&branch);
+                    ws.select_base_branch_async(&branch);
                 }
                 ChangesReviewIntent::SelectTurn(turn_id) => {
-                    let _ = ws.select_turn_blocking(&turn_id);
+                    ws.select_turn_async(&turn_id);
                 }
                 ChangesReviewIntent::SelectLayout(layout) => {
                     ws.set_diff_layout(Self::map_layout_from_view(layout));
                 }
                 ChangesReviewIntent::SelectFile(path) => {
-                    ws.select_change_and_load_diff(path);
+                    ws.select_change_and_load_diff_async(path);
                 }
                 ChangesReviewIntent::SetCommitPathChecked { path, checked } => {
                     ws.set_commit_path_checked(&path, checked);
                 }
                 ChangesReviewIntent::CommitChecked { message } => {
-                    let _ = ws.commit_checked_paths_blocking(&message);
+                    ws.commit_checked_paths_async(&message);
                 }
                 ChangesReviewIntent::QuoteDiff {
                     path,
@@ -454,7 +454,7 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
                     }
                 }
                 ChangesReviewIntent::Refresh => {
-                    let _ = ws.refresh_git_review_blocking();
+                    ws.refresh_git_review_async();
                 }
             }
         }

@@ -6,7 +6,9 @@
 
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
-use crate::ui_helpers::{CONVERSATION_GUTTER, CenteredColumn, card_panel, secondary_text};
+use crate::ui_helpers::{
+    CONVERSATION_GUTTER, CenteredColumn, card_panel, plain_icon, secondary_text,
+};
 use std::collections::BTreeMap;
 use tekes_agent_presentation::{ComposerArtifact, ComposerDestination, RunScope, RunSnapshot};
 use tekes_ui_controls::{
@@ -103,8 +105,7 @@ impl RunSetupToolbar {
         if !entries.is_empty() {
             let _ = menu.set_entries(entries);
         }
-        menu.set_trigger_variant(ButtonVariant::Panel);
-        menu.set_trigger_transparent_chrome(true);
+        menu.set_trigger_variant(ButtonVariant::Quiet);
         menu
     }
 
@@ -621,10 +622,12 @@ struct QueuedStripItem {
 #[derive(Debug)]
 pub struct ComposerSurface {
     locale: crate::AgentLocale,
+    brand_name: Option<String>,
     selected: Option<ComposerDestination>,
     editors: BTreeMap<String, Content>,
     format_composer_text: bool,
     restore_editor_focus: bool,
+    showing_stop: Option<bool>,
     committed_text: String,
     synced_rev: u64,
     attachment_statuses: BTreeMap<String, AttachmentStatus>,
@@ -650,10 +653,12 @@ impl ComposerSurface {
     pub fn localized(locale: crate::AgentLocale) -> Self {
         Self {
             locale,
+            brand_name: None,
             selected: None,
             editors: BTreeMap::new(),
             format_composer_text: false,
             restore_editor_focus: false,
+            showing_stop: None,
             committed_text: String::new(),
             synced_rev: 0,
             attachment_statuses: BTreeMap::new(),
@@ -663,6 +668,35 @@ impl ComposerSurface {
             active_queued: None,
             last_queued_sig: String::new(),
             last_draft_bar_sig: String::new(),
+        }
+    }
+
+    pub fn with_brand_name(mut self, name: impl Into<String>) -> Self {
+        self.set_brand_name(Some(name.into()));
+        self
+    }
+
+    pub fn with_optional_brand_name(mut self, name: Option<String>) -> Self {
+        self.set_brand_name(name);
+        self
+    }
+
+    pub fn set_brand_name(&mut self, name: Option<String>) {
+        self.brand_name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+    }
+
+    pub fn brand_name(&self) -> Option<&str> {
+        self.brand_name.as_deref()
+    }
+
+    fn placeholder_text(&self) -> String {
+        match (&self.brand_name, self.locale) {
+            (Some(brand), crate::AgentLocale::En) => format!("Ask {brand}…"),
+            (Some(brand), crate::AgentLocale::ZhHans) => format!("告诉 {brand} 你想做什么…"),
+            (None, _) => self
+                .locale
+                .text("Ask anything…", "输入你想做什么…")
+                .to_owned(),
         }
     }
 
@@ -699,7 +733,7 @@ impl ComposerSurface {
             min: 28.0,
             max: 140.0,
         };
-        let placeholder = self.locale.text("Ask Tekes…", "告诉 Tekes 你想做什么…");
+        let placeholder = self.placeholder_text();
         if formatted {
             let mut field = MarkdownEditorContent::new(key, 1, source)
                 .expect("composer storage keys are nonempty")
@@ -710,12 +744,13 @@ impl ComposerSurface {
             field.select_source_range(selection.0, selection.1);
             Content::new(COMPOSER_EDITOR_ID, field)
         } else {
-            let mut field = TextFieldContent::multiline(self.locale.composer_label(), source);
+            let mut field = TextFieldContent::multiline(self.locale.composer_label(), source)
+                .with_delegate_focus_ring(true);
             field.set_surface_presentation(TextSurfacePresentation::Content);
             field.show_metadata = false;
             field.viewport = viewport;
             field.submit_policy = TextSubmitPolicy::Enter;
-            field.set_placeholder(Some(placeholder.to_owned()));
+            field.set_placeholder(Some(placeholder));
             field.set_selection(selection.0, selection.1);
             Content::new(COMPOSER_EDITOR_ID, field)
         }
@@ -747,14 +782,20 @@ impl ComposerSurface {
             StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
         );
 
-        let mut attach_btn = Button::new("+")
-            .with_accessible_name(self.locale.text("Add file reference", "添加文件引用"));
-        attach_btn.set_variant(ButtonVariant::Panel);
+        let attach_label = self.locale.text("Add file reference", "添加文件引用");
+        let mut attach_btn = Button::new(plain_icon(COMPOSER_ATTACH_ICON_ID, "tekes-new"))
+            .with_accessible_name(attach_label)
+            .with_help(attach_label);
+        attach_btn.set_variant(ButtonVariant::Secondary);
+        attach_btn.set_toolbar_icon_slot(true);
         attach_btn.set_frame_policy(ButtonFramePolicy::Exact);
-        attach_btn.set_transparent_chrome(true);
 
-        let mut send_btn = Button::new("↑").with_accessible_name(self.locale.text("Send", "发送"));
+        let send_label = self.locale.text("Send", "发送");
+        let mut send_btn = Button::new(plain_icon(COMPOSER_SEND_ICON_ID, "tekes-send"))
+            .with_accessible_name(send_label)
+            .with_help(send_label);
         send_btn.set_variant(ButtonVariant::Primary);
+        send_btn.set_toolbar_icon_slot(true);
         send_btn.set_frame_policy(ButtonFramePolicy::Exact);
 
         let input_row = Content::new(
@@ -764,8 +805,8 @@ impl ComposerSurface {
                 COMPOSER_EDITOR_ID,
                 vec![
                     self.make_editor(false, "none", "", (0, 0)),
-                    Content::new(COMPOSER_SEND_BTN_ID, send_btn),
                     Content::new(COMPOSER_ATTACH_BTN_ID, attach_btn),
+                    Content::new(COMPOSER_SEND_BTN_ID, send_btn),
                 ],
             ),
         );
@@ -777,7 +818,7 @@ impl ComposerSurface {
         let card = card_panel(
             COMPOSER_CARD_ID,
             card_body,
-            Insets::new(6.0, 6.0, 6.0, 20.0),
+            Insets::new(8.0, 12.0, 8.0, 12.0),
         );
 
         let draft_project_slot = Content::new(
@@ -861,13 +902,11 @@ impl ComposerSurface {
             } else {
                 item.text
             };
-            let mut steer_btn = Button::new("Steer");
-            steer_btn.set_variant(ButtonVariant::Panel);
-            steer_btn.set_transparent_chrome(true);
+            let mut steer_btn = Button::new(self.locale.text("Steer", "引导"));
+            steer_btn.set_variant(ButtonVariant::Secondary);
             let mut remove_btn = Button::new("×")
                 .with_accessible_name(self.locale.text("Remove queued prompt", "移除排队中的消息"));
-            remove_btn.set_variant(ButtonVariant::Panel);
-            remove_btn.set_transparent_chrome(true);
+            remove_btn.set_variant(ButtonVariant::Secondary);
 
             let actions = Content::new(
                 ComponentId(421),
@@ -998,8 +1037,7 @@ impl ComposerSurface {
         };
         let mut menu = MenuContent::new(trigger, Vec::<String>::new());
         let _ = menu.set_entries(entries);
-        menu.set_trigger_variant(ButtonVariant::Panel);
-        menu.set_trigger_transparent_chrome(true);
+        menu.set_trigger_variant(ButtonVariant::Secondary);
         menu.set_trigger_help(Some(
             self.locale.text("Choose project", "选择项目").to_owned(),
         ));
@@ -1053,8 +1091,7 @@ impl ComposerSurface {
                 };
                 let mut preset_menu = MenuContent::new(preset_trigger, Vec::<String>::new());
                 let _ = preset_menu.set_entries(preset_entries);
-                preset_menu.set_trigger_variant(ButtonVariant::Panel);
-                preset_menu.set_trigger_transparent_chrome(true);
+                preset_menu.set_trigger_variant(ButtonVariant::Secondary);
                 preset_menu.set_trigger_help(Some(
                     self.locale
                         .text("Choose session preset", "选择对话预设")
@@ -1075,8 +1112,7 @@ impl ComposerSurface {
             }
             if pbar.options.is_empty() && pbar.can_refresh {
                 let mut refresh_btn = Button::new(self.locale.text("Refresh Presets", "刷新预设"));
-                refresh_btn.set_variant(ButtonVariant::Panel);
-                refresh_btn.set_transparent_chrome(true);
+                refresh_btn.set_variant(ButtonVariant::Secondary);
                 row_children.push(Content::new(
                     COMPOSER_DRAFT_PRESET_REFRESH_BTN_ID,
                     refresh_btn,
@@ -1242,11 +1278,11 @@ impl ComposerSurface {
                 COMPOSER_INPUT_ROW_ID,
                 &[
                     COMPOSER_EDITOR_ID,
-                    COMPOSER_SEND_BTN_ID,
                     COMPOSER_ATTACH_BTN_ID,
+                    COMPOSER_SEND_BTN_ID,
                 ],
             )
-            .expect("composer input row has editor, send and attach controls");
+            .expect("composer input row has editor, attach and send controls");
             self.selected = destination.clone();
             self.committed_text = Self::editor_source(host).unwrap_or_default().to_owned();
         }
@@ -1257,20 +1293,25 @@ impl ComposerSurface {
 
         let composing_now = Self::composing(host);
         let can_cancel = snapshot.run.as_ref().is_some_and(|r| r.can_cancel);
+        let stop_changed = self.showing_stop != Some(can_cancel);
         if let Some(send) = host
             .get_mut(COMPOSER_SEND_BTN_ID)
             .and_then(|c| c.component_mut::<Button>())
         {
             if can_cancel {
-                if send.label() != "■" {
-                    send.set_contents("■");
-                    send.set_accessible_name(Some(self.locale.text("Stop", "停止").to_owned()));
+                if stop_changed {
+                    let label = self.locale.text("Stop", "停止");
+                    send.set_contents(plain_icon(COMPOSER_SEND_ICON_ID, "tekes-stop"));
+                    send.set_accessible_name(Some(label.to_owned()));
+                    send.set_help(Some(label.to_owned()));
                 }
                 send.set_disabled(false);
             } else {
-                if send.label() != "↑" {
-                    send.set_contents("↑");
-                    send.set_accessible_name(Some(self.locale.text("Send", "发送").to_owned()));
+                if stop_changed {
+                    let label = self.locale.text("Send", "发送");
+                    send.set_contents(plain_icon(COMPOSER_SEND_ICON_ID, "tekes-send"));
+                    send.set_accessible_name(Some(label.to_owned()));
+                    send.set_help(Some(label.to_owned()));
                 }
                 send.set_disabled(
                     !snapshot.can_submit
@@ -1282,6 +1323,7 @@ impl ComposerSurface {
                 );
             }
         }
+        self.showing_stop = Some(can_cancel);
     }
 
     pub fn set_attachment_statuses(
@@ -1356,35 +1398,54 @@ impl ComposerSurface {
         for art in &snapshot.draft.artifacts {
             let mut row = Vec::new();
             let status = self.attachment_statuses.get(art.id());
-            let label = match art {
-                ComposerArtifact::Reference { path: Some(p), .. } => {
-                    format!("{} ×", p.rsplit('/').next().unwrap_or(p))
-                }
-                ComposerArtifact::Attachment { name, .. } => {
+            let (icon_name, label) = match art {
+                ComposerArtifact::Reference { path: Some(p), .. } => (
+                    "tekes-file-generic",
+                    format!("{} ×", p.rsplit('/').next().unwrap_or(p)),
+                ),
+                ComposerArtifact::Attachment { name, facts, .. } => {
                     let visible = if name.chars().count() > 27 {
                         format!("{}…", name.chars().take(25).collect::<String>())
                     } else {
                         name.clone()
                     };
-                    match status {
+                    let media_type = facts
+                        .as_ref()
+                        .and_then(|facts| facts.media_type.as_deref())
+                        .unwrap_or("");
+                    let lower_name = name.to_ascii_lowercase();
+                    let icon = if media_type.starts_with("image/")
+                        || lower_name.ends_with(".png")
+                        || lower_name.ends_with(".jpg")
+                        || lower_name.ends_with(".jpeg")
+                        || lower_name.ends_with(".gif")
+                        || lower_name.ends_with(".webp")
+                    {
+                        "tekes-image"
+                    } else {
+                        "tekes-attach"
+                    };
+                    let text = match status {
                         Some(AttachmentStatus::Preparing) => format!(
                             "{visible} · {} ×",
                             self.locale.text("Preparing…", "准备中…")
                         ),
                         Some(_) => format!("{visible} · {} ×", self.locale.text("Failed", "失败")),
                         None => format!("{visible} ×"),
-                    }
+                    };
+                    (icon, text)
                 }
-                ComposerArtifact::Command { name, .. } => format!("/{name} ×"),
-                ComposerArtifact::Skill { name, .. } => format!("{name} ×"),
-                ComposerArtifact::Reference { id, .. } => format!("{id} ×"),
+                ComposerArtifact::Command { name, .. } => ("tekes-commands", format!("/{name} ×")),
+                ComposerArtifact::Skill { name, .. } => ("tekes-plugin", format!("{name} ×")),
+                ComposerArtifact::Reference { id, .. } => ("tekes-file-generic", format!("{id} ×")),
             };
             let id = ComponentId(next_id);
             next_id += 1;
             self.chip_targets
                 .insert(id, ChipTarget::Artifact(art.id().to_owned()));
-            let mut btn = Button::new(label);
-            btn.set_variant(ButtonVariant::Panel);
+            let mut btn =
+                Button::icon_label(icon_name, label.clone()).unwrap_or_else(|_| Button::new(label));
+            btn.set_variant(ButtonVariant::Secondary);
             if let ComposerArtifact::Attachment { name, .. } = art {
                 btn.set_accessible_name(Some(format!(
                     "{} {name}",
@@ -1407,10 +1468,9 @@ impl ComposerSurface {
                         let retry = ComponentId(next_id);
                         next_id += 1;
                         self.attachment_retries.insert(retry, art.id().to_owned());
-                        row.push(Content::new(
-                            retry,
-                            Button::new(self.locale.text("Retry", "重试")),
-                        ));
+                        let mut retry_btn = Button::new(self.locale.text("Retry", "重试"));
+                        retry_btn.set_variant(ButtonVariant::Secondary);
+                        row.push(Content::new(retry, retry_btn));
                     }
                 }
                 Some(AttachmentStatus::UploadFailed(err)) if !retry_send => {
@@ -1419,16 +1479,15 @@ impl ComposerSurface {
                     let retry = ComponentId(next_id);
                     next_id += 1;
                     self.chip_targets.insert(retry, ChipTarget::RetrySend);
-                    row.push(Content::new(
-                        retry,
-                        Button::new(self.locale.text("Retry send", "重新发送")),
-                    ));
+                    let mut retry_btn = Button::new(self.locale.text("Retry send", "重新发送"));
+                    retry_btn.set_variant(ButtonVariant::Secondary);
+                    row.push(Content::new(retry, retry_btn));
                 }
                 _ => {}
             }
             children.push(Content::new(
                 ComponentId(next_id),
-                StackContent::horizontal(Spacing::Tight.value(), row).with_flexible_child(id),
+                StackContent::horizontal(Spacing::Tight.value(), row),
             ));
             next_id += 1;
             if let Some(err) = message {
@@ -1455,8 +1514,9 @@ impl ComposerSurface {
             next_id += 1;
             self.chip_targets
                 .insert(id, ChipTarget::Annotation(ann.id.clone()));
-            let mut btn = Button::new(tag);
-            btn.set_variant(ButtonVariant::Panel);
+            let mut btn =
+                Button::icon_label("tekes-quote", tag.clone()).unwrap_or_else(|_| Button::new(tag));
+            btn.set_variant(ButtonVariant::Secondary);
             children.push(Content::new(id, btn));
         }
 
@@ -1658,5 +1718,202 @@ impl ComposerSurface {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AgentLocale;
+    use crate::test_support::{base_snapshot, render_host};
+    use tekes_agent_presentation::{
+        AttachmentFacts, ConnectionPhase, ConnectionPresentation, RunPhase, RunPresentation,
+    };
+
+    #[test]
+    fn composer_card_insets_trailing_send_order_icons_and_focus_delegation() {
+        let mut surface = ComposerSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("composer host");
+        let snapshot = base_snapshot();
+
+        surface.sync(&mut host, &snapshot, ResponsiveWidthMode::Expanded);
+        let (_, text) = render_host(&mut host, 920.0, 320.0);
+
+        let card_bounds = host
+            .get(COMPOSER_CARD_ID)
+            .expect("composer card mounted")
+            .frame();
+        let stack_bounds = host
+            .get(COMPOSER_CARD_STACK_ID)
+            .expect("composer card stack mounted")
+            .frame();
+        assert!((stack_bounds.min_x() - card_bounds.min_x() - 12.0).abs() < 0.5);
+        assert!((card_bounds.max_x() - stack_bounds.max_x() - 12.0).abs() < 0.5);
+        assert!((stack_bounds.min_y() - card_bounds.min_y() - 8.0).abs() < 0.5);
+        assert!((card_bounds.max_y() - stack_bounds.max_y() - 8.0).abs() < 0.5);
+
+        let input_row = host
+            .get(COMPOSER_INPUT_ROW_ID)
+            .and_then(|c| c.component::<ComposerInputRow>())
+            .expect("input row");
+        let child_ids: Vec<ComponentId> = input_row.children().iter().map(|c| c.id()).collect();
+        assert_eq!(
+            child_ids,
+            vec![
+                COMPOSER_EDITOR_ID,
+                COMPOSER_ATTACH_BTN_ID,
+                COMPOSER_SEND_BTN_ID
+            ]
+        );
+
+        let attach_btn = host
+            .get(COMPOSER_ATTACH_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("attach button");
+        assert_eq!(attach_btn.variant(), ButtonVariant::Secondary);
+
+        let send_btn = host
+            .get(COMPOSER_SEND_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("send button");
+        assert_eq!(send_btn.variant(), ButtonVariant::Primary);
+
+        assert!(text.drawn_icons.iter().any(|name| name == "tekes-new"));
+        assert!(text.drawn_icons.iter().any(|name| name == "tekes-send"));
+
+        let editor = host
+            .get(COMPOSER_EDITOR_ID)
+            .and_then(|c| c.component::<TextFieldContent>())
+            .expect("composer editor");
+        assert!(editor.delegates_focus_ring());
+
+        let mut running_snapshot = snapshot;
+        running_snapshot.run = Some(RunPresentation {
+            scope: RunScope::main("local", "sess-1"),
+            connection_epoch: 1,
+            phase: RunPhase::Running,
+            connection: ConnectionPresentation {
+                phase: ConnectionPhase::Connected,
+                can_submit: true,
+                history_is_stale: false,
+                message: None,
+                read_only_reason: None,
+            },
+            can_submit: true,
+            can_cancel: true,
+            can_update_queue: false,
+            actionables: Vec::new(),
+            queue: Vec::new(),
+            jobs: Vec::new(),
+            error: None,
+            read_only_reason: None,
+        });
+        surface.sync(&mut host, &running_snapshot, ResponsiveWidthMode::Expanded);
+        let (_, running_text) = render_host(&mut host, 920.0, 320.0);
+        assert!(
+            running_text
+                .drawn_icons
+                .iter()
+                .any(|name| name == "tekes-stop")
+        );
+    }
+
+    #[test]
+    fn composer_attachment_chips_are_compact_left_aligned_icon_pills() {
+        let mut surface = ComposerSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("composer host");
+        let mut snapshot = base_snapshot();
+        snapshot.draft.artifacts.push(ComposerArtifact::Attachment {
+            id: "att-1".to_owned(),
+            name: "screenshot.png".to_owned(),
+            content: Default::default(),
+            facts: Some(AttachmentFacts {
+                byte_count: 1024,
+                attachment_id: Some("file-1".to_owned()),
+                media_type: Some("image/png".to_owned()),
+            }),
+        });
+
+        surface.sync(&mut host, &snapshot, ResponsiveWidthMode::Expanded);
+        let (_, text) = render_host(&mut host, 920.0, 320.0);
+
+        let card_bounds = host.get(COMPOSER_CARD_ID).expect("card mounted").frame();
+        let strip = host
+            .get(COMPOSER_CHIPS_ROW_ID)
+            .and_then(|c| c.component::<StackContent>())
+            .expect("chips strip");
+        assert_eq!(strip.children().len(), 1);
+        let row_id = strip.children()[0].id();
+        let row = host
+            .get(row_id)
+            .and_then(|c| c.component::<StackContent>())
+            .expect("chip row");
+        let chip_id = row.children()[0].id();
+        let chip_btn = host
+            .get(chip_id)
+            .and_then(|c| c.component::<Button>())
+            .expect("chip button");
+        assert_eq!(chip_btn.variant(), ButtonVariant::Secondary);
+
+        let chip_bounds = host.get(chip_id).expect("chip mounted").frame();
+        assert!(
+            chip_bounds.size.width < card_bounds.size.width * 0.5,
+            "chip width {} should remain compact inside card {}",
+            chip_bounds.size.width,
+            card_bounds.size.width
+        );
+        assert!(text.drawn_icons.iter().any(|name| name == "tekes-image"));
+    }
+
+    #[test]
+    fn composer_brand_name_is_configurable_and_defaults_neutral() {
+        let mut surface = ComposerSurface::new();
+        assert_eq!(surface.brand_name(), None);
+        let mut host = ContentHost::with_actions(surface.content()).expect("composer host");
+        let snapshot = base_snapshot();
+
+        surface.sync(&mut host, &snapshot, ResponsiveWidthMode::Expanded);
+        let (_, en_text) = render_host(&mut host, 920.0, 320.0);
+        assert!(
+            en_text.shaped_texts.iter().any(|t| t == "Ask anything…"),
+            "expected neutral En placeholder, got {:?}",
+            en_text.shaped_texts
+        );
+        assert!(
+            en_text.shaped_texts.iter().all(|t| !t.contains("Tekes")),
+            "default En composer must not hardcode Tekes"
+        );
+
+        let mut zh_surface = ComposerSurface::localized(AgentLocale::ZhHans);
+        let mut zh_host =
+            ContentHost::with_actions(zh_surface.content()).expect("zh composer host");
+        zh_surface.sync(&mut zh_host, &snapshot, ResponsiveWidthMode::Expanded);
+        let (_, zh_text) = render_host(&mut zh_host, 920.0, 320.0);
+        assert!(zh_text.shaped_texts.iter().any(|t| t == "输入你想做什么…"));
+        assert!(zh_text.shaped_texts.iter().all(|t| !t.contains("Tekes")));
+
+        let mut branded = ComposerSurface::new().with_brand_name("Acme");
+        assert_eq!(branded.brand_name(), Some("Acme"));
+        let mut branded_host = ContentHost::with_actions(branded.content()).expect("branded host");
+        branded.sync(&mut branded_host, &snapshot, ResponsiveWidthMode::Expanded);
+        let (_, branded_en) = render_host(&mut branded_host, 920.0, 320.0);
+        assert!(branded_en.shaped_texts.iter().any(|t| t == "Ask Acme…"));
+
+        let mut branded_zh_surface =
+            ComposerSurface::localized(AgentLocale::ZhHans).with_brand_name("Acme");
+        let mut branded_zh_host =
+            ContentHost::with_actions(branded_zh_surface.content()).expect("branded zh host");
+        branded_zh_surface.sync(
+            &mut branded_zh_host,
+            &snapshot,
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, branded_zh) = render_host(&mut branded_zh_host, 920.0, 320.0);
+        assert!(
+            branded_zh
+                .shaped_texts
+                .iter()
+                .any(|t| t == "告诉 Acme 你想做什么…")
+        );
     }
 }
