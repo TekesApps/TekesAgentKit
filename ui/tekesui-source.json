@@ -1,7 +1,7 @@
 {
   "kind": "published-git-revision",
   "repository": "https://github.com/TekesApps/TekesUI.git",
-  "pinType": "exact-commit",
-  "tag": null,
-  "rev": "3b736ec96c45260438d8834f27dd7db3677982f1"
+  "pinType": "annotated-tag",
+  "tag": "v0.5.6",
+  "rev": "5b1c6f13832da600ae76920c121fce9dd3a60785"
 }
