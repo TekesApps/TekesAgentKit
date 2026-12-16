@@ -19,11 +19,12 @@ use tekes_agent_presentation::{
 use tekes_ui_controls::{
     ButtonVariant, DraftRevision, ExternalSelection, ExternalUndo, ScrollArea,
     composition::{
-        Button, Component, ComponentId, Content, ContentActionKind, ContentActionPayload,
-        ContentActionRecord, ContentActionSource, ContentHost, ContentRole, DisclosureContent,
-        KeyedSelectableListContent, ListDisplayUpdate, ListIntentKind, ListRowDisplay, MenuContent,
-        MenuEntry, MenuSelection, ScrollContent, SearchCommandKind, SearchFieldContent,
-        SelectableListContent, StackContent, TextContent, TextFieldContent, TextSubmitPolicy,
+        BadgeContent, Button, Component, ComponentId, Content, ContentActionKind,
+        ContentActionPayload, ContentActionRecord, ContentActionSource, ContentHost, ContentRole,
+        DisclosureContent, KeyedSelectableListContent, ListDisplayUpdate, ListIntentKind,
+        ListRowDisplay, MenuContent, MenuEntry, MenuSelection, ScrollContent, SearchCommandKind,
+        SearchFieldContent, SelectableListContent, StackContent, TextContent, TextFieldContent,
+        TextSubmitPolicy,
     },
     extended::{KeyedListItem, KeyedListSnapshot, ListBudget, ListDatasetKey, ListItemKey},
     layout::Insets,
@@ -109,6 +110,7 @@ struct MountedGroup {
     group_stack_id: ComponentId,
     disc_id: ComponentId,
     trigger_id: ComponentId,
+    header_id: ComponentId,
     title_id: ComponentId,
     count_id: ComponentId,
     list_id: ComponentId,
@@ -145,6 +147,8 @@ struct ItemMeta {
 #[derive(Debug)]
 pub struct SidebarSurface {
     locale: crate::AgentLocale,
+    brand_name: Option<String>,
+    show_brand_header: bool,
     next_key: u64,
     id_to_key: BTreeMap<SessionAddress, ListItemKey>,
     key_to_id: BTreeMap<ListItemKey, SessionAddress>,
@@ -230,6 +234,8 @@ impl SidebarSurface {
     pub fn localized(locale: crate::AgentLocale) -> Self {
         Self {
             locale,
+            brand_name: None,
+            show_brand_header: true,
             next_key: 1,
             id_to_key: BTreeMap::new(),
             key_to_id: BTreeMap::new(),
@@ -259,6 +265,37 @@ impl SidebarSurface {
             last_pagination_sig: None,
             search_synced_rev: 0,
         }
+    }
+
+    pub fn with_brand_name(mut self, name: impl Into<String>) -> Self {
+        self.set_brand_name(Some(name.into()));
+        self
+    }
+
+    pub fn with_optional_brand_name(mut self, name: Option<String>) -> Self {
+        self.set_brand_name(name);
+        self
+    }
+
+    pub fn set_brand_name(&mut self, name: Option<String>) {
+        self.brand_name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+    }
+
+    pub fn brand_name(&self) -> Option<&str> {
+        self.brand_name.as_deref()
+    }
+
+    pub fn with_show_brand_header(mut self, show: bool) -> Self {
+        self.show_brand_header = show;
+        self
+    }
+
+    pub fn set_show_brand_header(&mut self, show: bool) {
+        self.show_brand_header = show;
+    }
+
+    pub fn show_brand_header(&self) -> bool {
+        self.show_brand_header
     }
 
     fn budget() -> ListBudget {
@@ -375,7 +412,6 @@ impl SidebarSurface {
                 )
                 .expect("valid sidebar view menu trigger");
         view_menu.set_trigger_variant(ButtonVariant::Quiet);
-        view_menu.set_trigger_transparent_chrome(true);
         view_menu.set_trigger_toolbar_icon_slot(true);
         view_menu.set_trigger_help(Some(
             self.locale
@@ -420,24 +456,7 @@ impl SidebarSurface {
             ),
         );
 
-        let top_bar = StackContent::horizontal(
-            Spacing::Tight.value(),
-            vec![
-                Content::new(SIDEBAR_BRAND_LABEL_ID, heading_text("Tekes")),
-                top_actions,
-            ],
-        )
-        .into_content_with_distribution(SIDEBAR_TOP_BAR_ID, MainAxisDistribution::SpaceBetween);
-
-        let search_slot = Content::new(
-            SIDEBAR_SEARCH_SLOT_ID,
-            StackContent::vertical(0.0, Vec::new()),
-        );
-
-        let search_status_slot = Content::new(
-            SIDEBAR_SEARCH_STATUS_SLOT_ID,
-            StackContent::vertical(0.0, Vec::new()),
-        );
+        let top_bar = self.build_top_bar(top_actions);
 
         let groups_stack = Content::new(
             SIDEBAR_GROUPS_STACK_ID,
@@ -445,26 +464,6 @@ impl SidebarSurface {
         );
 
         let list_scroll = ScrollContent::new(ScrollArea::default(), groups_stack).scrollbar(true);
-
-        let pagination_slot = Content::new(
-            SIDEBAR_PAGINATION_SLOT_ID,
-            StackContent::vertical(0.0, Vec::new()),
-        );
-
-        let archived_notice_slot = Content::new(
-            SIDEBAR_ARCHIVED_NOTICE_ROW_ID,
-            StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
-        );
-
-        let rename_slot = Content::new(
-            SIDEBAR_RENAME_ROW_ID,
-            StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
-        );
-
-        let connection_slot = Content::new(
-            SIDEBAR_CONNECTION_SLOT_ID,
-            StackContent::vertical(0.0, Vec::new()),
-        );
 
         let settings_btn = icon_text_button(
             ComponentId(624),
@@ -491,13 +490,7 @@ impl SidebarSurface {
             Spacing::Regular.value(),
             vec![
                 top_bar,
-                search_slot,
-                search_status_slot,
                 Content::new(SIDEBAR_LIST_SCROLL_ID, list_scroll),
-                pagination_slot,
-                archived_notice_slot,
-                rename_slot,
-                connection_slot,
                 Content::new(SIDEBAR_SETTINGS_BTN_ID, settings_btn),
                 context_menu,
                 row_context_menus,
@@ -505,6 +498,96 @@ impl SidebarSurface {
         )
         .with_flexible_child(SIDEBAR_LIST_SCROLL_ID)
         .into_content_with_padding(SIDEBAR_ROOT_ID, Insets::new(12.0, 12.0, 12.0, 12.0))
+    }
+
+    fn reorder_root_slots(host: &mut ContentHost) {
+        const ORDER: &[ComponentId] = &[
+            SIDEBAR_TOP_BAR_ID,
+            SIDEBAR_SEARCH_SLOT_ID,
+            SIDEBAR_SEARCH_STATUS_SLOT_ID,
+            SIDEBAR_LIST_SCROLL_ID,
+            SIDEBAR_PAGINATION_SLOT_ID,
+            SIDEBAR_ARCHIVED_NOTICE_ROW_ID,
+            SIDEBAR_RENAME_ROW_ID,
+            SIDEBAR_CONNECTION_SLOT_ID,
+            SIDEBAR_SETTINGS_BTN_ID,
+            SIDEBAR_CONTEXT_MENU_ID,
+            SIDEBAR_CONTEXT_MENUS_ID,
+        ];
+        let present: Vec<ComponentId> = ORDER
+            .iter()
+            .copied()
+            .filter(|id| host.get(*id).is_some())
+            .collect();
+        let _ = host.reorder(SIDEBAR_ROOT_ID, &present);
+    }
+
+    fn sync_optional_slot(host: &mut ContentHost, slot_id: ComponentId, content: Option<Content>) {
+        match content {
+            Some(node) => {
+                if host.get(slot_id).is_some() {
+                    let _ = host.remove(slot_id);
+                }
+                if host.insert(SIDEBAR_ROOT_ID, node).is_ok() {
+                    Self::reorder_root_slots(host);
+                }
+            }
+            None => {
+                if host.get(slot_id).is_some() {
+                    let _ = host.remove(slot_id);
+                }
+            }
+        }
+    }
+
+    fn build_top_bar(&self, top_actions: Content) -> Content {
+        if self.show_brand_header {
+            let brand_label = self
+                .brand_name
+                .as_deref()
+                .unwrap_or_else(|| self.locale.text("Threads", "对话"));
+            StackContent::horizontal(
+                Spacing::Tight.value(),
+                vec![
+                    Content::new(SIDEBAR_BRAND_LABEL_ID, heading_text(brand_label)),
+                    top_actions,
+                ],
+            )
+            .into_content_with_distribution(SIDEBAR_TOP_BAR_ID, MainAxisDistribution::SpaceBetween)
+        } else {
+            StackContent::horizontal(Spacing::Tight.value(), vec![top_actions])
+                .into_content_with_distribution(SIDEBAR_TOP_BAR_ID, MainAxisDistribution::End)
+        }
+    }
+
+    fn sync_brand_header(&self, host: &mut ContentHost) {
+        let desired_label = self
+            .brand_name
+            .as_deref()
+            .unwrap_or_else(|| self.locale.text("Threads", "对话"));
+        let mounted_brand = host.get(SIDEBAR_BRAND_LABEL_ID).is_some();
+        if self.show_brand_header && mounted_brand {
+            let needs_text = host
+                .get(SIDEBAR_BRAND_LABEL_ID)
+                .and_then(|c| c.component::<TextContent>())
+                .is_some_and(|t| t.text() != desired_label);
+            if needs_text
+                && let Some(text) = host
+                    .get_mut(SIDEBAR_BRAND_LABEL_ID)
+                    .and_then(|c| c.component_mut::<TextContent>())
+            {
+                text.set_text(desired_label);
+            }
+            return;
+        }
+        if self.show_brand_header != mounted_brand
+            && host.get(SIDEBAR_TOP_BAR_ID).is_some()
+            && let Ok(top_actions) = host.remove(SIDEBAR_TOP_ACTIONS_ID)
+        {
+            let _ = host.remove(SIDEBAR_TOP_BAR_ID);
+            let _ = host.insert(SIDEBAR_ROOT_ID, self.build_top_bar(top_actions));
+            Self::reorder_root_slots(host);
+        }
     }
 
     /// Context menus are bound per-row and per-group-list inside `sync()`.
@@ -716,6 +799,27 @@ impl SidebarSurface {
         }
     }
 
+    fn ellipsize_title(title: &str, max_graphemes: usize) -> String {
+        let normalized: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.graphemes(true).count() <= max_graphemes {
+            return normalized;
+        }
+        let mut graphemes: Vec<&str> = normalized.graphemes(true).take(max_graphemes - 1).collect();
+        if let Some(space_idx) = graphemes
+            .iter()
+            .rposition(|g| *g == " ")
+            .filter(|&i| i >= max_graphemes / 2)
+        {
+            graphemes.truncate(space_idx);
+        }
+        let mut out: String = graphemes.concat();
+        while out.ends_with([' ', '-', '·', ',']) {
+            out.pop();
+        }
+        out.push('\u{2026}');
+        out
+    }
+
     fn compact_snippet(snippet: &str) -> String {
         let normalized: String = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
         let count = normalized.graphemes(true).count();
@@ -727,13 +831,13 @@ impl SidebarSurface {
         }
     }
 
-    fn search_meta_line(item: &SidebarSessionItem) -> String {
+    fn search_meta_line(locale: crate::AgentLocale, item: &SidebarSessionItem) -> String {
         let project = item
             .folder_label
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Unassigned");
+            .unwrap_or_else(|| locale.text("Unassigned", "未分配"));
         let endpoint = item.endpoint_label.trim();
         if endpoint.is_empty() {
             project.to_owned()
@@ -759,9 +863,10 @@ impl SidebarSurface {
         let meta_id = ComponentId(decor_base + 5);
         let snippet_id = ComponentId(decor_base + 6);
 
+        let display_title = Self::ellipsize_title(&title, if snippet.is_some() { 48 } else { 64 });
         let mut top_children = vec![
             plain_icon(icon_id, icon_name),
-            Content::new(title_id, TextContent::new(title)),
+            Content::new(title_id, TextContent::new(display_title)),
         ];
         if snippet.is_none()
             && let Some(badge) = endpoint_badge
@@ -803,13 +908,13 @@ impl SidebarSurface {
                     .text("Search threads\u{2026}", "搜索对话…")
                     .to_owned(),
             ));
-            replace_stack_children(
-                host,
+            let slot = Content::new(
                 SIDEBAR_SEARCH_SLOT_ID,
-                vec![Content::new(SIDEBAR_SEARCH_ID, search)],
+                StackContent::vertical(0.0, vec![Content::new(SIDEBAR_SEARCH_ID, search)]),
             );
-        } else if !visible && is_mounted {
-            replace_stack_children(host, SIDEBAR_SEARCH_SLOT_ID, Vec::new());
+            Self::sync_optional_slot(host, SIDEBAR_SEARCH_SLOT_ID, Some(slot));
+        } else if !visible && (is_mounted || host.get(SIDEBAR_SEARCH_SLOT_ID).is_some()) {
+            Self::sync_optional_slot(host, SIDEBAR_SEARCH_SLOT_ID, None);
         }
     }
 
@@ -829,31 +934,23 @@ impl SidebarSurface {
             save_btn.set_variant(ButtonVariant::Primary);
             let mut cancel_btn = Button::new("\u{00d7}")
                 .with_accessible_name(self.locale.text("Cancel rename", "取消重命名"));
-            cancel_btn.set_variant(ButtonVariant::Quiet);
-            if let Some(slot) = host
-                .get_mut(SIDEBAR_RENAME_ROW_ID)
-                .and_then(|c| c.component_mut::<StackContent>())
-            {
-                slot.set_flexible_child(Some(SIDEBAR_RENAME_INPUT_ID));
-            }
-            replace_stack_children(
-                host,
+            cancel_btn.set_variant(ButtonVariant::Secondary);
+            let slot = Content::new(
                 SIDEBAR_RENAME_ROW_ID,
-                vec![
-                    Content::new(SIDEBAR_RENAME_INPUT_ID, input),
-                    Content::new(SIDEBAR_RENAME_BTN_ID, save_btn),
-                    Content::new(SIDEBAR_RENAME_CANCEL_BTN_ID, cancel_btn),
-                ],
+                StackContent::horizontal(
+                    Spacing::Tight.value(),
+                    vec![
+                        Content::new(SIDEBAR_RENAME_INPUT_ID, input),
+                        Content::new(SIDEBAR_RENAME_BTN_ID, save_btn),
+                        Content::new(SIDEBAR_RENAME_CANCEL_BTN_ID, cancel_btn),
+                    ],
+                )
+                .with_flexible_child(SIDEBAR_RENAME_INPUT_ID),
             );
+            Self::sync_optional_slot(host, SIDEBAR_RENAME_ROW_ID, Some(slot));
             let _ = host.focus(Some(SIDEBAR_RENAME_INPUT_ID), true);
-        } else if !visible && is_mounted {
-            if let Some(slot) = host
-                .get_mut(SIDEBAR_RENAME_ROW_ID)
-                .and_then(|c| c.component_mut::<StackContent>())
-            {
-                slot.set_flexible_child(None);
-            }
-            replace_stack_children(host, SIDEBAR_RENAME_ROW_ID, Vec::new());
+        } else if !visible && (is_mounted || host.get(SIDEBAR_RENAME_ROW_ID).is_some()) {
+            Self::sync_optional_slot(host, SIDEBAR_RENAME_ROW_ID, None);
         }
     }
 
@@ -872,38 +969,28 @@ impl SidebarSurface {
             restore_btn.set_variant(ButtonVariant::Primary);
             let mut dismiss_btn = Button::new("\u{00d7}")
                 .with_accessible_name(self.locale.text("Dismiss archived notice", "关闭归档提示"));
-            dismiss_btn.set_variant(ButtonVariant::Quiet);
-            if let Some(slot) = host
-                .get_mut(SIDEBAR_ARCHIVED_NOTICE_ROW_ID)
-                .and_then(|c| c.component_mut::<StackContent>())
-            {
-                slot.set_flexible_child(Some(SIDEBAR_ARCHIVED_NOTICE_LABEL_ID));
-            }
-            replace_stack_children(
-                host,
+            dismiss_btn.set_variant(ButtonVariant::Secondary);
+            let slot = Content::new(
                 SIDEBAR_ARCHIVED_NOTICE_ROW_ID,
-                vec![
-                    Content::new(
-                        SIDEBAR_ARCHIVED_NOTICE_LABEL_ID,
-                        caption_text(format!(
-                            "{}{label}",
-                            self.locale.text("Archived: ", "已归档：")
-                        )),
-                    ),
-                    Content::new(SIDEBAR_ARCHIVED_RESTORE_BTN_ID, restore_btn),
-                    Content::new(SIDEBAR_ARCHIVED_DISMISS_BTN_ID, dismiss_btn),
-                ],
+                StackContent::horizontal(
+                    Spacing::Tight.value(),
+                    vec![
+                        Content::new(
+                            SIDEBAR_ARCHIVED_NOTICE_LABEL_ID,
+                            caption_text(format!(
+                                "{}{label}",
+                                self.locale.text("Archived: ", "已归档：")
+                            )),
+                        ),
+                        Content::new(SIDEBAR_ARCHIVED_RESTORE_BTN_ID, restore_btn),
+                        Content::new(SIDEBAR_ARCHIVED_DISMISS_BTN_ID, dismiss_btn),
+                    ],
+                )
+                .with_flexible_child(SIDEBAR_ARCHIVED_NOTICE_LABEL_ID),
             );
-        } else if host.get(SIDEBAR_ARCHIVED_RESTORE_BTN_ID).is_some()
-            || host.get(SIDEBAR_ARCHIVED_NOTICE_LABEL_ID).is_some()
-        {
-            if let Some(slot) = host
-                .get_mut(SIDEBAR_ARCHIVED_NOTICE_ROW_ID)
-                .and_then(|c| c.component_mut::<StackContent>())
-            {
-                slot.set_flexible_child(None);
-            }
-            replace_stack_children(host, SIDEBAR_ARCHIVED_NOTICE_ROW_ID, Vec::new());
+            Self::sync_optional_slot(host, SIDEBAR_ARCHIVED_NOTICE_ROW_ID, Some(slot));
+        } else if host.get(SIDEBAR_ARCHIVED_NOTICE_ROW_ID).is_some() {
+            Self::sync_optional_slot(host, SIDEBAR_ARCHIVED_NOTICE_ROW_ID, None);
         }
     }
 
@@ -1283,8 +1370,8 @@ impl SidebarSurface {
         }
         self.last_search_status_sig = Some(sig);
 
-        let children = if summary_text.is_empty() && self.search_retry_targets.is_empty() {
-            Vec::new()
+        let slot = if summary_text.is_empty() && self.search_retry_targets.is_empty() {
+            None
         } else {
             let mut items = Vec::new();
             if !summary_text.is_empty() {
@@ -1296,19 +1383,23 @@ impl SidebarSurface {
             if !self.search_retry_targets.is_empty() {
                 let mut retry_btn = Button::new(self.locale.text("Retry search", "重新搜索"))
                     .with_accessible_name(self.locale.text("Retry sidebar search", "重试侧栏搜索"));
-                retry_btn.set_variant(ButtonVariant::Panel);
+                retry_btn.set_variant(ButtonVariant::Secondary);
                 items.push(Content::new(SIDEBAR_SEARCH_RETRY_BTN_ID, retry_btn));
             }
-            vec![card_panel(
+            let panel = card_panel(
                 SIDEBAR_SEARCH_STATUS_PANEL_ID,
                 Content::new(
                     SIDEBAR_SEARCH_STATUS_STACK_ID,
                     StackContent::vertical(Spacing::Tight.value(), items),
                 ),
                 Insets::new(6.0, 8.0, 6.0, 8.0),
-            )]
+            );
+            Some(Content::new(
+                SIDEBAR_SEARCH_STATUS_SLOT_ID,
+                StackContent::vertical(0.0, vec![panel]),
+            ))
         };
-        replace_stack_children(host, SIDEBAR_SEARCH_STATUS_SLOT_ID, children);
+        Self::sync_optional_slot(host, SIDEBAR_SEARCH_STATUS_SLOT_ID, slot);
     }
 
     fn sync_pagination(&mut self, host: &mut ContentHost, projection: &SidebarProjection) {
@@ -1325,7 +1416,7 @@ impl SidebarSurface {
         }
         self.last_pagination_sig = Some(sig);
 
-        let children = if projection.has_more_items {
+        let slot = if projection.has_more_items {
             let remaining = projection
                 .total_active_count
                 .saturating_sub(projection.visible_active_count);
@@ -1333,14 +1424,17 @@ impl SidebarSurface {
                 crate::AgentLocale::ZhHans => format!("显示更多（还有 {remaining} 条）"),
                 crate::AgentLocale::En => format!("Show more ({remaining} more)"),
             };
-            let mut btn = Button::new(label.clone())
+            let mut btn = Button::new(label)
                 .with_accessible_name(self.locale.text("Show more threads", "显示更多对话"));
-            btn.set_variant(ButtonVariant::Quiet);
-            vec![Content::new(SIDEBAR_LOAD_MORE_BTN_ID, btn)]
+            btn.set_variant(ButtonVariant::Secondary);
+            Some(Content::new(
+                SIDEBAR_PAGINATION_SLOT_ID,
+                StackContent::vertical(0.0, vec![Content::new(SIDEBAR_LOAD_MORE_BTN_ID, btn)]),
+            ))
         } else {
-            Vec::new()
+            None
         };
-        replace_stack_children(host, SIDEBAR_PAGINATION_SLOT_ID, children);
+        Self::sync_optional_slot(host, SIDEBAR_PAGINATION_SLOT_ID, slot);
     }
 
     pub fn sync_connection_status(
@@ -1357,28 +1451,38 @@ impl SidebarSurface {
         self.last_connection_sig = Some(sig);
         self.connection_endpoint_id = status.map(|s| s.endpoint_id.clone());
 
-        let children = if let Some(s) = status {
-            let mut items = vec![Content::new(
-                SIDEBAR_CONNECTION_TEXT_ID,
-                caption_text(s.message.clone()),
-            )];
+        let slot = if let Some(s) = status {
+            let msg = if s.endpoint_id == "unconfigured"
+                || s.message.trim().eq_ignore_ascii_case("unconfigured")
+            {
+                self.locale
+                    .text("No agent configured", "尚未配置智能体")
+                    .to_owned()
+            } else {
+                s.message.clone()
+            };
+            let mut items = vec![Content::new(SIDEBAR_CONNECTION_TEXT_ID, caption_text(msg))];
             if s.can_reconnect {
                 let mut retry_btn = Button::new(self.locale.text("Retry connection", "重新连接"));
-                retry_btn.set_variant(ButtonVariant::Panel);
+                retry_btn.set_variant(ButtonVariant::Secondary);
                 items.push(Content::new(SIDEBAR_RETRY_BTN_ID, retry_btn));
             }
-            vec![card_panel(
+            let panel = card_panel(
                 SIDEBAR_CONNECTION_PANEL_ID,
                 Content::new(
                     ComponentId(641),
                     StackContent::vertical(Spacing::Tight.value(), items),
                 ),
                 Insets::new(8.0, 10.0, 8.0, 10.0),
-            )]
+            );
+            Some(Content::new(
+                SIDEBAR_CONNECTION_SLOT_ID,
+                StackContent::vertical(0.0, vec![panel]),
+            ))
         } else {
-            Vec::new()
+            None
         };
-        replace_stack_children(host, SIDEBAR_CONNECTION_SLOT_ID, children);
+        Self::sync_optional_slot(host, SIDEBAR_CONNECTION_SLOT_ID, slot);
     }
 
     pub fn sync(
@@ -1388,6 +1492,7 @@ impl SidebarSurface {
         width_mode: ResponsiveWidthMode,
     ) {
         self.last_mode = width_mode;
+        self.sync_brand_header(host);
 
         let previous_selected = self.last_selected_session.clone();
         self.observe_open_list_menus(host, previous_selected.as_ref());
@@ -1522,17 +1627,20 @@ impl SidebarSurface {
                             .insert(list_menu_id, default_archived);
                     }
 
-                    let header = Content::new(
-                        header_id,
-                        StackContent::horizontal(
-                            Spacing::Tight.value(),
-                            vec![
-                                Content::new(title_id, caption_text(group_label)),
-                                Content::new(count_id, caption_text(group.items.len().to_string())),
-                            ],
-                        )
-                        .with_flexible_child(title_id),
-                    );
+                    let mut header_children =
+                        vec![Content::new(title_id, caption_text(group_label))];
+                    if !group.items.is_empty() {
+                        header_children.push(Content::new(
+                            count_id,
+                            BadgeContent::decorative(group.items.len().to_string()),
+                        ));
+                    }
+                    let header = StackContent::horizontal(Spacing::Tight.value(), header_children)
+                        .with_flexible_child(title_id)
+                        .into_content_with_distribution(
+                            header_id,
+                            MainAxisDistribution::SpaceBetween,
+                        );
 
                     let disc = DisclosureContent::new(
                         trigger_id,
@@ -1553,7 +1661,9 @@ impl SidebarSurface {
                         let title = title.clone();
                         let badge = Self::badge_for(item, view_model);
                         let snippet = item.search_snippet.as_deref().map(Self::compact_snippet);
-                        let meta_line = snippet.as_ref().map(|_| Self::search_meta_line(item));
+                        let meta_line = snippet
+                            .as_ref()
+                            .map(|_| Self::search_meta_line(self.locale, item));
                         let row_sig = format!(
                             "{}:{icon_name}:{title}:{}:{}:{}",
                             key.0,
@@ -1591,8 +1701,7 @@ impl SidebarSurface {
                             let cta_label = self.locale.new_thread_in(group_label);
                             let mut cta_btn =
                                 Button::new(cta_label.clone()).with_accessible_name(cta_label);
-                            cta_btn.set_variant(ButtonVariant::Quiet);
-                            cta_btn.set_transparent_chrome(true);
+                            cta_btn.set_variant(ButtonVariant::Secondary);
                             group_children.push(Content::new(empty_btn_id, cta_btn));
                         } else {
                             let snap = KeyedListSnapshot {
@@ -1625,6 +1734,7 @@ impl SidebarSurface {
                         group_stack_id,
                         disc_id,
                         trigger_id,
+                        header_id,
                         title_id,
                         count_id,
                         list_id,
@@ -1657,13 +1767,24 @@ impl SidebarSurface {
                     text.set_text(group_label.to_owned());
                     mounted.label = group_label.to_owned();
                 }
-                if let Some(count_text) = host
-                    .get_mut(mounted.count_id)
-                    .and_then(|c| c.component_mut::<TextContent>())
-                {
+                if group.items.is_empty() {
+                    if host.get(mounted.count_id).is_some() {
+                        let _ = host.remove(mounted.count_id);
+                    }
+                } else {
                     let count_str = group.items.len().to_string();
-                    if count_text.text() != count_str {
-                        count_text.set_text(count_str);
+                    if let Some(badge) = host
+                        .get_mut(mounted.count_id)
+                        .and_then(|c| c.component_mut::<BadgeContent>())
+                    {
+                        if badge.label() != count_str {
+                            let _ = badge.update(count_str, None, None, true);
+                        }
+                    } else {
+                        let _ = host.insert(
+                            mounted.header_id,
+                            Content::new(mounted.count_id, BadgeContent::decorative(count_str)),
+                        );
                     }
                 }
 
@@ -1709,8 +1830,7 @@ impl SidebarSurface {
                     } else {
                         let mut cta_btn =
                             Button::new(cta_label.clone()).with_accessible_name(cta_label);
-                        cta_btn.set_variant(ButtonVariant::Quiet);
-                        cta_btn.set_transparent_chrome(true);
+                        cta_btn.set_variant(ButtonVariant::Secondary);
                         let _ = host.insert(
                             mounted.group_stack_id,
                             Content::new(mounted.empty_btn_id, cta_btn),
@@ -1744,7 +1864,9 @@ impl SidebarSurface {
                     let title = title.clone();
                     let badge = Self::badge_for(item, view_model);
                     let snippet = item.search_snippet.as_deref().map(Self::compact_snippet);
-                    let meta_line = snippet.as_ref().map(|_| Self::search_meta_line(item));
+                    let meta_line = snippet
+                        .as_ref()
+                        .map(|_| Self::search_meta_line(self.locale, item));
                     let row_sig = format!(
                         "{}:{icon_name}:{title}:{}:{}:{}",
                         key.0,
@@ -2421,5 +2543,244 @@ impl SidebarSurface {
 
     pub fn group_count(&self) -> usize {
         self.mounted_groups.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AgentLocale;
+    use crate::test_support::render_host;
+    use tekes_agent_contract::ThreadActivity;
+    use tekes_agent_presentation::{
+        SidebarFolderIdentity, SidebarFolderKey, SidebarGroup, SidebarGroupBy, SidebarGroupKey,
+        SidebarProjection, SidebarSessionItem, SidebarSessionKind, SidebarSort,
+    };
+
+    fn empty_projection() -> SidebarProjection {
+        SidebarProjection {
+            group_by: SidebarGroupBy::Folder,
+            sort: SidebarSort::RecentActivity,
+            show_archived: false,
+            pinned: None,
+            groups: Vec::new(),
+            archived_count: 0,
+            archived: None,
+            total_active_count: 0,
+            visible_active_count: 0,
+            has_more_items: false,
+        }
+    }
+
+    fn make_session(id: &str, title: &str) -> SidebarSessionItem {
+        SidebarSessionItem {
+            address: SessionAddress {
+                endpoint_id: "local".to_owned(),
+                session_id: id.to_owned(),
+            },
+            endpoint_label: "Local".to_owned(),
+            harness_kind: "pi".to_owned(),
+            title: title.to_owned(),
+            kind: SidebarSessionKind::Main,
+            parent_session_id: None,
+            folder_key: SidebarFolderKey {
+                endpoint_id: "local".to_owned(),
+                identity: SidebarFolderIdentity::Path("/work/app".to_owned()),
+            },
+            folder_label: Some("app".to_owned()),
+            cwd: Some("/work/app".to_owned()),
+            activity: ThreadActivity {
+                status: "idle".to_owned(),
+                is_stale: false,
+            },
+            updated_at_ms: 1_000,
+            pinned: false,
+            archived: false,
+            application_archived: false,
+            harness_archived: false,
+            search_snippet: None,
+        }
+    }
+
+    #[test]
+    fn sidebar_brand_name_is_configurable_and_optional_slots_mount_on_demand() {
+        let mut surface = SidebarSurface::new();
+        assert_eq!(surface.brand_name(), None);
+        assert!(surface.show_brand_header());
+
+        let mut host = ContentHost::with_actions(surface.content()).expect("sidebar host");
+        let model = SidebarViewModel {
+            projection: empty_projection(),
+            selected_session: None,
+            show_endpoint_badges: false,
+        };
+        surface.sync(&mut host, &model, ResponsiveWidthMode::Expanded);
+
+        let brand = host
+            .get(SIDEBAR_BRAND_LABEL_ID)
+            .and_then(|c| c.component::<TextContent>())
+            .expect("brand label")
+            .text()
+            .to_owned();
+        assert_eq!(brand, "Threads");
+        assert!(!brand.contains("Tekes"));
+
+        let root = host
+            .get(SIDEBAR_ROOT_ID)
+            .and_then(|c| c.component::<StackContent>())
+            .expect("sidebar root stack");
+        let root_ids: Vec<ComponentId> = root.children().iter().map(|c| c.id()).collect();
+        for optional_slot in [
+            SIDEBAR_SEARCH_SLOT_ID,
+            SIDEBAR_SEARCH_STATUS_SLOT_ID,
+            SIDEBAR_PAGINATION_SLOT_ID,
+            SIDEBAR_ARCHIVED_NOTICE_ROW_ID,
+            SIDEBAR_RENAME_ROW_ID,
+            SIDEBAR_CONNECTION_SLOT_ID,
+        ] {
+            assert!(
+                !root_ids.contains(&optional_slot),
+                "inactive optional slot {optional_slot:?} should not be permanently mounted"
+            );
+        }
+
+        // Enabling search and connection banner mounts only those slots.
+        surface.set_search_visible(&mut host, true);
+        let status = SidebarConnectionStatus {
+            endpoint_id: "local".to_owned(),
+            message: "unconfigured".to_owned(),
+            can_reconnect: true,
+        };
+        surface.sync_connection_status(&mut host, Some(&status));
+        let root = host
+            .get(SIDEBAR_ROOT_ID)
+            .and_then(|c| c.component::<StackContent>())
+            .expect("sidebar root stack");
+        let root_ids: Vec<ComponentId> = root.children().iter().map(|c| c.id()).collect();
+        assert!(root_ids.contains(&SIDEBAR_SEARCH_SLOT_ID));
+        assert!(root_ids.contains(&SIDEBAR_CONNECTION_SLOT_ID));
+
+        let status_text = host
+            .get(SIDEBAR_CONNECTION_TEXT_ID)
+            .and_then(|c| c.component::<TextContent>())
+            .expect("connection text")
+            .text()
+            .to_owned();
+        assert!(!status_text.to_lowercase().contains("unconfigured"));
+
+        let retry = host
+            .get(SIDEBAR_RETRY_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("offline retry button");
+        assert_eq!(retry.variant(), ButtonVariant::Secondary);
+
+        // Configurable brand header & ZhHans localization.
+        let mut zh_surface = SidebarSurface::localized(AgentLocale::ZhHans).with_brand_name("Acme");
+        let mut zh_host = ContentHost::with_actions(zh_surface.content()).expect("zh sidebar");
+        zh_surface.sync(&mut zh_host, &model, ResponsiveWidthMode::Expanded);
+        let brand = zh_host
+            .get(SIDEBAR_BRAND_LABEL_ID)
+            .and_then(|c| c.component::<TextContent>())
+            .expect("brand label")
+            .text()
+            .to_owned();
+        assert_eq!(brand, "Acme");
+
+        zh_surface.set_show_brand_header(false);
+        zh_surface.sync(&mut zh_host, &model, ResponsiveWidthMode::Expanded);
+        let header_row = zh_host
+            .get(SIDEBAR_TOP_BAR_ID)
+            .and_then(|c| c.component::<StackContent>())
+            .expect("header row");
+        assert!(
+            header_row
+                .children()
+                .iter()
+                .all(|c| c.id() != SIDEBAR_BRAND_LABEL_ID)
+        );
+    }
+
+    #[test]
+    fn sidebar_group_badges_ellipsis_and_secondary_empty_action() {
+        let mut surface = SidebarSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("sidebar host");
+        let mut proj = empty_projection();
+        let long_title = "Very long session title that keeps going well past sixty four characters so it must be ellipsized cleanly";
+        proj.groups.push(SidebarGroup {
+            key: SidebarGroupKey::Folder(SidebarFolderKey {
+                endpoint_id: "local".to_owned(),
+                identity: SidebarFolderIdentity::Path("/work/app".to_owned()),
+            }),
+            label: "app".to_owned(),
+            workspace_path: Some("/work/app".to_owned()),
+            workspace_id: Some("ws-app".to_owned()),
+            collapsed: false,
+            items: vec![make_session("s1", long_title)],
+        });
+        proj.groups.push(SidebarGroup {
+            key: SidebarGroupKey::Folder(SidebarFolderKey {
+                endpoint_id: "local".to_owned(),
+                identity: SidebarFolderIdentity::Path("/work/empty".to_owned()),
+            }),
+            label: "empty-project".to_owned(),
+            workspace_path: Some("/work/empty".to_owned()),
+            workspace_id: Some("ws-empty".to_owned()),
+            collapsed: false,
+            items: Vec::new(),
+        });
+
+        let model = SidebarViewModel {
+            projection: proj,
+            selected_session: None,
+            show_endpoint_badges: false,
+        };
+        surface.sync(&mut host, &model, ResponsiveWidthMode::Expanded);
+        let (_, rendered) = render_host(&mut host, 260.0, 720.0);
+
+        let g0 = &surface.mounted_groups[0];
+        let g0_header_frame = host
+            .get(g0.header_id)
+            .expect("group 0 header mounted")
+            .frame();
+        let g0_title_frame = host
+            .get(g0.title_id)
+            .expect("group 0 title mounted")
+            .frame();
+        let g0_badge_frame = host
+            .get(g0.count_id)
+            .expect("group 0 badge mounted")
+            .frame();
+        assert!(
+            g0_badge_frame.min_x() > g0_title_frame.max_x()
+                && (g0_header_frame.max_x() - g0_badge_frame.max_x()).abs() < 24.0,
+            "count badge should be right-aligned on header (header={:?}, badge={:?})",
+            g0_header_frame,
+            g0_badge_frame
+        );
+        let badge = host
+            .get(g0.count_id)
+            .and_then(|c| c.component::<BadgeContent>())
+            .expect("non-empty group count uses BadgeContent");
+        assert_eq!(badge.label(), "1");
+
+        assert!(
+            rendered
+                .drawn_texts
+                .iter()
+                .any(|t| t.contains('…') && t.chars().count() < long_title.chars().count()),
+            "expected ellipsized title in {:?}",
+            rendered.drawn_texts
+        );
+
+        let g1 = &surface.mounted_groups[1];
+        assert!(
+            host.get(g1.count_id).is_none(),
+            "zero-count group must omit count badge (never 'Project 0')"
+        );
+        let empty_btn = host
+            .get(g1.empty_btn_id)
+            .and_then(|c| c.component::<Button>())
+            .expect("empty group button");
+        assert_eq!(empty_btn.variant(), ButtonVariant::Secondary);
     }
 }

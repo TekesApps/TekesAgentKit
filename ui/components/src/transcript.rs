@@ -6,28 +6,30 @@
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{
-    CONVERSATION_GUTTER, CenteredColumn, UserBubble, card_panel, icon_button, label_text,
-    secondary_icon_row, secondary_text,
+    AccentPanel, CONVERSATION_GUTTER, CenteredColumn, UserBubble, caption_text, card_panel,
+    icon_button, label_text, plain_icon, secondary_icon_row, secondary_text,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use tekes_agent_presentation::{
     ActionablePrompt, ConnectionPhase, RunPhase, RunScope, RunSnapshot,
     TranscriptAttachmentDisplayItem, TranscriptBlockContent, TranscriptDocument, TranscriptItem,
-    TranscriptItemKind, TranscriptToolReportWording, TranscriptToolRowInputs,
-    TranscriptToolRowWording,
+    TranscriptItemKind, TranscriptToolCardModel, TranscriptToolReportWording,
+    TranscriptToolRowInputs, TranscriptToolRowWording, TranscriptToolSearch, TranscriptToolWeb,
 };
 use tekes_ui_controls::{
     ButtonFramePolicy, ButtonTextAlign, ButtonTextRenderer, ButtonVariant, ReadingAnchorUpdate,
     ReadingController, ReadingDocumentVersion, ScrollArea, ScrollPolicy, ScrollRevealOptions,
     TextRangeMapping, TextSurface, TextSurfacePresentation,
     composition::{
-        AccessibilityAction, Button, Component, ComponentId, Content, ContentActionKind,
-        ContentActionPayload, ContentActionRecord, ContentEvent, ContentHost, ContentResponse,
-        ContentRole, ContentSemantics, ContentTheme, CurveSubtreeCapability, ImageContent,
-        ImageSemantics, RichContent, RichDocument, ScrollContent, SearchCommandKind,
-        SearchFieldContent, StackContent, TextContent, TextFieldContent, TextViewport,
+        AccessibilityAction, BannerContent, Button, Component, ComponentId, Content,
+        ContentActionKind, ContentActionPayload, ContentActionRecord, ContentEvent, ContentHost,
+        ContentResponse, ContentRole, ContentSemantics, ContentTheme, CurveSubtreeCapability,
+        EmptyStateContent, ImageContent, ImageSemantics, RichContent, RichDocument, ScrollContent,
+        SearchCommandKind, SearchFieldContent, StackContent, TextContent, TextFieldContent,
+        TextViewport,
     },
+    extended::{Banner, EmptyState, NoticeTone},
     layout::{Insets, MeasuredChild},
 };
 use tekes_ui_scene::{Rect, Scene, Size};
@@ -278,9 +280,12 @@ struct TurnToolModel {
     tool_id: String,
     icon_name: String,
     header: String,
+    summary: String,
     running: bool,
+    failed: bool,
     artifact_path: Option<String>,
     is_subagent: bool,
+    card: Option<TranscriptToolCardModel>,
     detail_sections: Vec<(String, String)>,
 }
 
@@ -373,9 +378,11 @@ struct TurnRenderModel {
     user_text: String,
     attachments: Vec<HistoryAttachment>,
     reasoning_parts: Vec<String>,
+    reasoning_duration: Option<String>,
     tools: Vec<TurnToolModel>,
     assistant_markdown: String,
     error_text: Option<String>,
+    info_text: Option<String>,
     show_thinking: bool,
     is_latest_settled: bool,
 }
@@ -385,32 +392,56 @@ impl TurnRenderModel {
         let has_reason = !self.reasoning_parts.is_empty();
         let tool_count = self.tools.len();
         let any_running = self.tools.iter().any(|t| t.running);
-        let thought = locale.text("Thought process", "推理过程");
+        let thought_label = match (&self.reasoning_duration, locale) {
+            (Some(dur), crate::AgentLocale::En) => format!("Thought for {dur}"),
+            (Some(dur), crate::AgentLocale::ZhHans) => format!("思考了 {dur}"),
+            (None, _) => locale.text("Thought process", "推理过程").to_owned(),
+        };
         if tool_count == 0 {
             return if has_reason {
-                thought.to_owned()
+                thought_label
             } else {
                 String::new()
             };
         }
-        let count = match locale {
-            crate::AgentLocale::En => format!(
-                "{tool_count} tool{}",
-                if tool_count == 1 { "" } else { "s" }
-            ),
-            crate::AgentLocale::ZhHans => format!("{tool_count} 个工具"),
+        let tool_summary = if tool_count == 1 {
+            self.tools[0].summary.clone()
+        } else {
+            let mut unique_names = Vec::new();
+            for t in &self.tools {
+                let short = t.summary.split(" · ").next().unwrap_or(&t.summary);
+                let short = truncate_single_line(short, 24);
+                if !unique_names.contains(&short) {
+                    unique_names.push(short);
+                    if unique_names.len() == 3 {
+                        break;
+                    }
+                }
+            }
+            let sep = locale.text(", ", "、");
+            let mut joined = unique_names.join(sep);
+            if self.tools.len() > unique_names.len() {
+                joined.push_str(locale.text(", …", "等"));
+            }
+            match locale {
+                crate::AgentLocale::En => format!("{tool_count} tools ({joined})"),
+                crate::AgentLocale::ZhHans => format!("{tool_count} 个工具（{joined}）"),
+            }
         };
+
         if has_reason {
             let prefix = if any_running {
-                locale.text("Thinking", "思考中")
+                locale.text("Thinking", "思考中").to_owned()
             } else {
-                thought
+                thought_label
             };
-            format!("{prefix} · {count}")
+            format!("{prefix} · {tool_summary}")
         } else if any_running {
-            format!("{} · {count}", locale.text("Working", "执行中"))
+            format!("{} · {tool_summary}", locale.text("Working", "执行中"))
+        } else if tool_count == 1 {
+            tool_summary
         } else {
-            format!("{} {count}", locale.text("Used", "已使用"))
+            format!("{} {tool_summary}", locale.text("Used", "已使用"))
         }
     }
 }
@@ -554,11 +585,6 @@ impl TranscriptSurface {
             StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
         );
 
-        let header = Content::new(
-            TRANSCRIPT_HEADER_ID,
-            StackContent::vertical(Spacing::Tight.value(), Vec::new()),
-        );
-
         let turns_stack = Content::new(
             TRANSCRIPT_TURNS_STACK_ID,
             StackContent::vertical(24.0, Vec::new()),
@@ -571,7 +597,7 @@ impl TranscriptSurface {
 
         let scroll_inner = Content::new(
             TRANSCRIPT_SCROLL_INNER_ID,
-            StackContent::vertical(18.0, vec![header, turns_stack, actionables_stack]),
+            StackContent::vertical(18.0, vec![turns_stack, actionables_stack]),
         );
 
         let centered_column = CenteredColumn::content(TRANSCRIPT_SCROLL_COLUMN_ID, scroll_inner);
@@ -581,7 +607,7 @@ impl TranscriptSurface {
             ScrollContent::new(ScrollArea::default(), centered_column)
                 .scrollbar(true)
                 .content_insets(Insets::new(
-                    16.0,
+                    12.0,
                     CONVERSATION_GUTTER,
                     16.0,
                     CONVERSATION_GUTTER,
@@ -695,54 +721,108 @@ impl TranscriptSurface {
             children.push(row);
         }
 
-        for attachment in &turn.attachments {
-            let id = ComponentId(self.next_tool_id);
-            self.next_tool_id += 1;
-            if let Some(key) = &attachment.key {
-                let action = match &attachment.preview {
-                    None => self.locale.text("Preview", "预览"),
-                    Some(AttachmentPreview::Failed(_)) => {
-                        self.locale.text("Retry preview", "重试预览")
-                    }
-                    Some(_) => self.locale.text("Hide", "收起"),
-                };
-                let mut button = Button::new(format!("{} · {action}", attachment.label));
-                button.set_variant(ButtonVariant::Quiet);
-                self.attachment_targets.insert(id, key.clone());
-                self.turn_tool_action_ids
-                    .entry(turn.turn_key.clone())
-                    .or_default()
-                    .push(id);
-                children.push(Content::new(id, button));
-            } else {
-                children.push(Content::new(id, secondary_text(attachment.label.clone())));
-            }
-            if let Some(preview) = &attachment.preview {
+        if !turn.attachments.is_empty() {
+            let mut att_items = Vec::new();
+            for attachment in &turn.attachments {
                 let id = ComponentId(self.next_tool_id);
                 self.next_tool_id += 1;
-                match preview {
-                    AttachmentPreview::Text(s) | AttachmentPreview::Failed(s) => {
-                        children.push(Content::new(id, secondary_text(s.clone())))
-                    }
-                    AttachmentPreview::Loading => children.push(Content::new(
+                let pill = if let Some(key) = &attachment.key {
+                    let action = match &attachment.preview {
+                        None => self.locale.text("Preview", "预览"),
+                        Some(AttachmentPreview::Failed(_)) => {
+                            self.locale.text("Retry preview", "重试预览")
+                        }
+                        Some(_) => self.locale.text("Hide", "收起"),
+                    };
+                    let label = format!("{} · {action}", attachment.label);
+                    let mut button = Button::icon_label("tekes-attach", label.clone())
+                        .unwrap_or_else(|_| Button::new(label));
+                    button.set_variant(ButtonVariant::Secondary);
+                    self.attachment_targets.insert(id, key.clone());
+                    self.turn_tool_action_ids
+                        .entry(turn.turn_key.clone())
+                        .or_default()
+                        .push(id);
+                    Content::new(id, button)
+                } else {
+                    let row_id = ComponentId(self.next_tool_id);
+                    let icon_id = ComponentId(self.next_tool_id + 1);
+                    let text_id = ComponentId(self.next_tool_id + 2);
+                    self.next_tool_id += 3;
+                    card_panel(
                         id,
-                        secondary_text(self.locale.text("Loading…", "加载中…").to_owned()),
-                    )),
-                    AttachmentPreview::Image { width, height } => {
-                        let scale = (480.0 / (*width as f32))
-                            .min(320.0 / (*height as f32))
-                            .min(1.0);
-                        let size = Size::new(*width as f32 * scale, *height as f32 * scale);
-                        let image = ImageContent::loading(
-                            size,
-                            ImageSemantics::Alternative(attachment.label.clone()),
-                        )
-                        .expect("validated image metadata");
-                        self.preview_mount = Some((id, ComponentId(base + 16)));
-                        children.push(Content::new(id, image));
-                    }
+                        secondary_icon_row(
+                            row_id,
+                            icon_id,
+                            text_id,
+                            "tekes-attach",
+                            attachment.label.clone(),
+                        ),
+                        Insets::new(4.0, 8.0, 4.0, 8.0),
+                    )
+                };
+                let pill_row_id = ComponentId(self.next_tool_id);
+                self.next_tool_id += 1;
+                att_items.push(
+                    StackContent::horizontal(0.0, vec![pill])
+                        .into_content_with_distribution(pill_row_id, MainAxisDistribution::End),
+                );
+                if let Some(preview) = &attachment.preview {
+                    let preview_id = ComponentId(self.next_tool_id);
+                    let card_id = ComponentId(self.next_tool_id + 1);
+                    let preview_row_id = ComponentId(self.next_tool_id + 2);
+                    self.next_tool_id += 3;
+                    let inner = match preview {
+                        AttachmentPreview::Text(s) => {
+                            let mut field = TextFieldContent::read_only_content(
+                                attachment.label.clone(),
+                                s,
+                                tekes_ui_tokens::proposal::TextRole::UiSecondary,
+                            )
+                            .with_viewport(TextViewport::Grow {
+                                min: 0.0,
+                                max: 180.0,
+                            });
+                            field.set_scroll_policy(ScrollPolicy::Disabled, ScrollPolicy::Auto);
+                            field.set_scrollbar_visibility(false, true);
+                            Content::new(preview_id, field)
+                        }
+                        AttachmentPreview::Failed(s) => {
+                            Content::new(preview_id, secondary_text(s.clone()))
+                        }
+                        AttachmentPreview::Loading => Content::new(
+                            preview_id,
+                            secondary_text(self.locale.text("Loading…", "加载中…").to_owned()),
+                        ),
+                        AttachmentPreview::Image { width, height } => {
+                            let scale = (480.0 / (*width as f32))
+                                .min(320.0 / (*height as f32))
+                                .min(1.0);
+                            let size = Size::new(*width as f32 * scale, *height as f32 * scale);
+                            let image = ImageContent::loading(
+                                size,
+                                ImageSemantics::Alternative(attachment.label.clone()),
+                            )
+                            .expect("validated image metadata");
+                            self.preview_mount = Some((preview_id, ComponentId(base + 16)));
+                            Content::new(preview_id, image)
+                        }
+                    };
+                    let preview_card =
+                        card_panel(card_id, inner, Insets::new(8.0, 10.0, 8.0, 10.0));
+                    att_items.push(
+                        StackContent::horizontal(0.0, vec![preview_card])
+                            .into_content_with_distribution(
+                                preview_row_id,
+                                MainAxisDistribution::End,
+                            ),
+                    );
                 }
             }
+            children.push(Content::new(
+                ComponentId(base + 19),
+                StackContent::vertical(Spacing::Tight.value(), att_items),
+            ));
         }
 
         if turn.show_thinking {
@@ -772,7 +852,6 @@ impl TranscriptSurface {
                 .with_accessible_name(activity_title)
                 .with_frame_policy(ButtonFramePolicy::Exact);
             toggle_btn.set_variant(ButtonVariant::Quiet);
-            toggle_btn.set_transparent_chrome(true);
             let toggle_row = Content::new(
                 ComponentId(base + 4),
                 StackContent::horizontal(0.0, vec![Content::new(toggle_id, toggle_btn)]),
@@ -782,6 +861,21 @@ impl TranscriptSurface {
             if expanded {
                 let mut detail_children = Vec::new();
                 if !turn.reasoning_parts.is_empty() {
+                    let mut header_items = vec![Content::new(
+                        ComponentId(base + 14),
+                        caption_text(self.locale.text("Reasoning", "推理过程")),
+                    )];
+                    if let Some(dur) = &turn.reasoning_duration {
+                        header_items.push(Content::new(
+                            ComponentId(base + 15),
+                            caption_text(dur.clone()),
+                        ));
+                    }
+                    let header_row = StackContent::horizontal(Spacing::Tight.value(), header_items)
+                        .into_content_with_distribution(
+                            ComponentId(base + 13),
+                            MainAxisDistribution::SpaceBetween,
+                        );
                     let mut reasoning = TextFieldContent::read_only_content(
                         self.locale.text("Reasoning", "推理过程"),
                         &turn.reasoning_parts.join("\n\n"),
@@ -790,7 +884,17 @@ impl TranscriptSurface {
                     .with_viewport(TextViewport::Grow { min: 0., max: 180. });
                     reasoning.set_scroll_policy(ScrollPolicy::Disabled, ScrollPolicy::Auto);
                     reasoning.set_scrollbar_visibility(false, true);
-                    detail_children.push(Content::new(ComponentId(base + 8), reasoning));
+                    let reasoning_stack = Content::new(
+                        ComponentId(base + 12),
+                        StackContent::vertical(
+                            Spacing::Tight.value(),
+                            vec![header_row, Content::new(ComponentId(base + 8), reasoning)],
+                        ),
+                    );
+                    detail_children.push(AccentPanel::content(
+                        ComponentId(base + 11),
+                        reasoning_stack,
+                    ));
                 }
                 for tool in &turn.tools {
                     let action_target = if let Some(path) = &tool.artifact_path {
@@ -820,7 +924,6 @@ impl TranscriptSurface {
                             .with_accessible_name(&tool.header)
                             .with_frame_policy(ButtonFramePolicy::Exact);
                         btn.set_variant(ButtonVariant::Quiet);
-                        btn.set_transparent_chrome(true);
                         self.tool_action_targets.insert(btn_id, target);
                         self.turn_tool_action_ids
                             .entry(turn.turn_key.clone())
@@ -840,7 +943,13 @@ impl TranscriptSurface {
                             tool.header.clone(),
                         ));
                     }
-                    if !tool.detail_sections.is_empty() {
+                    if let Some(card) = &tool.card {
+                        if let Some(card_content) =
+                            build_tool_card_content(card, self.locale, &mut self.next_tool_id)
+                        {
+                            detail_children.push(card_content);
+                        }
+                    } else if !tool.detail_sections.is_empty() {
                         let mut sec_rows = Vec::new();
                         for (title, body) in &tool.detail_sections {
                             let sec_id = ComponentId(self.next_tool_id);
@@ -885,18 +994,54 @@ impl TranscriptSurface {
         }
 
         if let Some(err) = &turn.error_text {
-            children.push(Content::new(
-                ComponentId(base + 17),
-                secondary_text(err.clone()),
-            ));
+            let notice = BannerContent::new(
+                self.locale.text("Turn error", "对话错误"),
+                Banner {
+                    message: err.clone(),
+                    tone: NoticeTone::Error,
+                    dismissible: false,
+                    visible: true,
+                },
+                ComponentId(base + 18),
+            )
+            .expect("valid error BannerContent");
+            children.push(Content::new(ComponentId(base + 17), notice));
+        } else if let Some(info) = &turn.info_text {
+            let notice = BannerContent::new(
+                self.locale.text("Search status", "搜索结果"),
+                Banner {
+                    message: info.clone(),
+                    tone: NoticeTone::Info,
+                    dismissible: false,
+                    visible: true,
+                },
+                ComponentId(base + 18),
+            )
+            .expect("valid info BannerContent");
+            children.push(Content::new(ComponentId(base + 17), notice));
         }
 
         if turn.is_latest_settled {
-            let copy_btn = icon_button(TRANSCRIPT_COPY_ICON_ID, "tekes-copy", "Copy");
-            let up_btn = icon_button(TRANSCRIPT_UP_ICON_ID, "tekes-thumbs-up", "Good response");
-            let down_btn =
-                icon_button(TRANSCRIPT_DOWN_ICON_ID, "tekes-thumbs-down", "Bad response");
-            let fork_btn = icon_button(TRANSCRIPT_FORK_ICON_ID, "tekes-fork", "Fork thread");
+            let copy_btn = icon_button(
+                TRANSCRIPT_COPY_ICON_ID,
+                "tekes-copy",
+                self.locale.text("Copy", "复制"),
+            );
+            let up_btn = icon_button(
+                TRANSCRIPT_UP_ICON_ID,
+                "tekes-thumbs-up",
+                self.locale.text("Good response", "赞成此回复"),
+            );
+            let down_btn = icon_button(
+                TRANSCRIPT_DOWN_ICON_ID,
+                "tekes-thumbs-down",
+                self.locale.text("Bad response", "不赞成此回复"),
+            );
+            let fork_btn = icon_button(
+                TRANSCRIPT_FORK_ICON_ID,
+                "tekes-fork",
+                self.locale.text("Fork thread", "分叉对话"),
+            );
             let footnote_row = Content::new(
                 TRANSCRIPT_FOOTNOTE_ROW_ID,
                 StackContent::horizontal(
@@ -959,7 +1104,20 @@ impl TranscriptSurface {
                 ),
                 ConnectionPhase::Failed => {
                     if !self.can_reconnect && !has_run_selection {
-                        snapshot.connection.message.clone()
+                        let raw = snapshot.connection.message.as_deref().unwrap_or("");
+                        if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("unconfigured")
+                        {
+                            Some(
+                                self.locale
+                                    .text(
+                                        "No agent configured. Open Settings to set up an agent.",
+                                        "尚未配置智能体，请在设置中完成配置。",
+                                    )
+                                    .to_owned(),
+                            )
+                        } else {
+                            snapshot.connection.message.clone()
+                        }
                     } else if self.history_cached && has_run_selection {
                         Some(
                             self.locale
@@ -998,8 +1156,10 @@ impl TranscriptSurface {
             && snapshot.connection.phase != ConnectionPhase::Connected;
         let has_earlier = snapshot.transcript.has_more_before;
         let connected = snapshot.connection.phase == ConnectionPhase::Connected;
+        let has_turns =
+            !snapshot.transcript.items.is_empty() || !snapshot.transcript.turns.is_empty();
         let sig = format!(
-            "{notice_text:?}:{:?}:{:?}:{has_earlier}:{}:{}:{}",
+            "{notice_text:?}:{:?}:{:?}:{has_earlier}:{}:{}:{}:{has_turns}",
             self.session_error,
             self.navigation_notice,
             is_uncached_offline,
@@ -1020,16 +1180,41 @@ impl TranscriptSurface {
                 Insets::new(8.0, 12.0, 8.0, 12.0),
             ));
         }
-        if let Some(msg) = notice_text {
+        if self.show_setup
+            && !has_turns
+            && self.session_error.is_none()
+            && self.navigation_notice.is_none()
+        {
+            let empty = EmptyStateContent::new(
+                self.locale.text("Agent setup", "智能体配置"),
+                EmptyState {
+                    title: self
+                        .locale
+                        .text("No agent configured", "尚未配置智能体")
+                        .to_owned(),
+                    detail: self
+                        .locale
+                        .text(
+                            "Set up an agent in Settings to start a conversation.",
+                            "请先在设置中配置智能体，再开始对话。",
+                        )
+                        .to_owned(),
+                    action: Some(self.locale.text("Open Settings", "打开设置").to_owned()),
+                },
+                TRANSCRIPT_SETTINGS_BTN_ID,
+            )
+            .expect("valid unconfigured EmptyStateContent");
+            children.push(Content::new(TRANSCRIPT_EMPTY_STATE_ID, empty));
+        } else if let Some(msg) = notice_text {
             let mut row_children =
                 vec![Content::new(TRANSCRIPT_NOTICE_TEXT_ID, secondary_text(msg))];
             if self.show_setup {
                 let mut button = Button::new(self.locale.text("Open Settings", "打开设置"));
-                button.set_variant(ButtonVariant::Panel);
+                button.set_variant(ButtonVariant::Primary);
                 row_children.push(Content::new(TRANSCRIPT_SETTINGS_BTN_ID, button));
             } else if self.can_reconnect {
                 let mut reconnect_btn = Button::new(self.locale.text("Reconnect", "重新连接"));
-                reconnect_btn.set_variant(ButtonVariant::Panel);
+                reconnect_btn.set_variant(ButtonVariant::Primary);
                 row_children.push(Content::new(TRANSCRIPT_RECONNECT_BTN_ID, reconnect_btn));
             }
             let row = StackContent::horizontal(Spacing::Tight.value(), row_children)
@@ -1072,8 +1257,7 @@ impl TranscriptSurface {
                     self.locale
                         .text("↑ Load earlier messages", "↑ 加载更早的消息"),
                 );
-                earlier_btn.set_variant(ButtonVariant::Quiet);
-                earlier_btn.set_transparent_chrome(true);
+                earlier_btn.set_variant(ButtonVariant::Secondary);
                 Content::new(TRANSCRIPT_EARLIER_BTN_ID, earlier_btn)
             } else {
                 Content::new(
@@ -1092,7 +1276,30 @@ impl TranscriptSurface {
             children.push(row);
         }
 
-        replace_stack_children(host, TRANSCRIPT_HEADER_ID, children);
+        if children.is_empty() {
+            if host.get(TRANSCRIPT_HEADER_ID).is_some() {
+                let _ = host.remove(TRANSCRIPT_HEADER_ID);
+            }
+        } else {
+            if host.get(TRANSCRIPT_HEADER_ID).is_none() {
+                let header = Content::new(
+                    TRANSCRIPT_HEADER_ID,
+                    StackContent::vertical(Spacing::Tight.value(), children),
+                );
+                if host.insert(TRANSCRIPT_SCROLL_INNER_ID, header).is_ok() {
+                    let _ = host.reorder(
+                        TRANSCRIPT_SCROLL_INNER_ID,
+                        &[
+                            TRANSCRIPT_HEADER_ID,
+                            TRANSCRIPT_TURNS_STACK_ID,
+                            TRANSCRIPT_ACTIONABLES_STACK_ID,
+                        ],
+                    );
+                }
+            } else {
+                replace_stack_children(host, TRANSCRIPT_HEADER_ID, children);
+            }
+        }
     }
 
     fn sync_jump_pill(&mut self, host: &mut ContentHost) {
@@ -1104,11 +1311,12 @@ impl TranscriptSurface {
         if following {
             replace_stack_children(host, TRANSCRIPT_LATEST_SLOT_ID, Vec::new());
         } else {
-            let btn = icon_button(
-                TRANSCRIPT_LATEST_ICON_ID,
-                "tekes-jump-bottom",
-                self.locale.text("Jump to latest", "跳至最新消息"),
-            );
+            let label = self.locale.text("Jump to latest", "跳至最新消息");
+            let mut btn = Button::new(plain_icon(TRANSCRIPT_LATEST_ICON_ID, "tekes-jump-bottom"))
+                .with_accessible_name(label)
+                .with_help(label);
+            btn.set_variant(ButtonVariant::Secondary);
+            btn.set_toolbar_icon_slot(true);
             let row =
                 StackContent::horizontal(0.0, vec![Content::new(TRANSCRIPT_LATEST_BTN_ID, btn)])
                     .into_content_with_distribution(ComponentId(139), MainAxisDistribution::End);
@@ -1368,7 +1576,7 @@ impl TranscriptSurface {
                 btn.set_variant(if choice.id == "allow" || choice.id == "option-0" {
                     ButtonVariant::Primary
                 } else {
-                    ButtonVariant::Panel
+                    ButtonVariant::Secondary
                 });
                 buttons.push(Content::new(btn_id, btn));
             }
@@ -1504,7 +1712,7 @@ impl TranscriptSurface {
             let has_links = host
                 .get(rich_id)
                 .and_then(|c| c.component::<RichContent>())
-                .is_some_and(|rich| !rich.document().links().is_empty());
+                .is_some_and(RichContent::has_link_actions);
             if !has_links {
                 continue;
             }
@@ -1643,10 +1851,10 @@ impl ButtonTextRenderer for RevealTextAdapter {
     }
 }
 
-fn tool_wording<'a>(label: &'a str) -> TranscriptToolRowWording<'a> {
+fn tool_wording<'a>(label: &'a str, locale: crate::AgentLocale) -> TranscriptToolRowWording<'a> {
     TranscriptToolRowWording {
         label,
-        stopped: "Stopped",
+        stopped: locale.text("Stopped", "已停止"),
         title_hint: None,
         detail: None,
         progress: None,
@@ -1662,6 +1870,284 @@ fn report_wording() -> TranscriptToolReportWording {
         magnitude: |count, obj| format!("{count} {obj}"),
         join: |a, b| format!("{a} · {b}"),
     }
+}
+
+fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let mut out: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn format_reasoning_duration(
+    started_at: Option<f64>,
+    ended_at: Option<f64>,
+    locale: crate::AgentLocale,
+) -> Option<String> {
+    let (start, end) = (started_at?, ended_at?);
+    if !start.is_finite() || !end.is_finite() || end < start {
+        return None;
+    }
+    let elapsed_ms = end - start;
+    if elapsed_ms < 100.0 {
+        return None;
+    }
+    let total_secs = (elapsed_ms / 1000.0).round() as u64;
+    if total_secs < 1 {
+        let tenths = (elapsed_ms / 100.0).round() as u64;
+        return Some(match locale {
+            crate::AgentLocale::En => format!("0.{tenths}s"),
+            crate::AgentLocale::ZhHans => format!("0.{tenths} 秒"),
+        });
+    }
+    if total_secs < 60 {
+        return Some(match locale {
+            crate::AgentLocale::En => format!("{total_secs}s"),
+            crate::AgentLocale::ZhHans => format!("{total_secs} 秒"),
+        });
+    }
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    Some(match locale {
+        crate::AgentLocale::En => format!("{mins}m {secs}s"),
+        crate::AgentLocale::ZhHans => format!("{mins} 分 {secs} 秒"),
+    })
+}
+
+fn read_only_tool_block(id: ComponentId, name: &str, body: &str, max_height: f32) -> Content {
+    let mut field =
+        TextFieldContent::read_only_content(name, body, proposal::TextRole::UiSecondary)
+            .with_viewport(TextViewport::Grow {
+                min: 0.0,
+                max: max_height,
+            });
+    field.set_scroll_policy(ScrollPolicy::Disabled, ScrollPolicy::Auto);
+    field.set_scrollbar_visibility(false, true);
+    Content::new(id, field)
+}
+
+fn build_tool_card_content(
+    card: &TranscriptToolCardModel,
+    locale: crate::AgentLocale,
+    next_id: &mut u64,
+) -> Option<Content> {
+    let mut alloc = || {
+        let id = ComponentId(*next_id);
+        *next_id = next_id.saturating_add(1);
+        id
+    };
+    let mut body_rows: Vec<Content> = Vec::new();
+    match card {
+        TranscriptToolCardModel::Terminal(term) => {
+            let mut cmd_line = format!("$ {}", term.command.trim());
+            if let Some(dir) = term.workdir.as_deref().filter(|d| !d.trim().is_empty()) {
+                cmd_line.push_str(&format!("  ({dir})"));
+            }
+            let status = if term.running {
+                locale.text("Running…", "运行中…").to_owned()
+            } else if let Some(sig) = &term.signal {
+                match locale {
+                    crate::AgentLocale::En => format!("Signal {sig}"),
+                    crate::AgentLocale::ZhHans => format!("信号 {sig}"),
+                }
+            } else if let Some(code) = term.exit_code {
+                match locale {
+                    crate::AgentLocale::En => format!("Exit {code}"),
+                    crate::AgentLocale::ZhHans => format!("退出码 {code}"),
+                }
+            } else {
+                locale.text("Done", "已完成").to_owned()
+            };
+            let cmd_id = alloc();
+            let header_row = StackContent::horizontal(
+                Spacing::Tight.value(),
+                vec![
+                    Content::new(cmd_id, label_text(truncate_single_line(&cmd_line, 90))),
+                    Content::new(alloc(), caption_text(status)),
+                ],
+            )
+            .with_flexible_child(cmd_id)
+            .into_content_with_distribution(alloc(), MainAxisDistribution::SpaceBetween);
+            body_rows.push(header_row);
+            if let Some(output) = term
+                .output
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let preview = truncate_tool_detail(output, 1600);
+                body_rows.push(read_only_tool_block(
+                    alloc(),
+                    locale.text("Terminal output", "终端输出"),
+                    &preview,
+                    160.0,
+                ));
+            }
+        }
+        TranscriptToolCardModel::Read(read) => {
+            let end_line = read.offset + (read.lines.len() as i64).saturating_sub(1);
+            let meta = match locale {
+                crate::AgentLocale::En => format!(
+                    "{} · lines {}–{} of {}",
+                    read.path, read.offset, end_line, read.total_lines
+                ),
+                crate::AgentLocale::ZhHans => format!(
+                    "{} · 第 {}–{} 行（共 {} 行）",
+                    read.path, read.offset, end_line, read.total_lines
+                ),
+            };
+            body_rows.push(Content::new(alloc(), caption_text(meta)));
+            if !read.lines.is_empty() {
+                let snippet: String = read
+                    .lines
+                    .iter()
+                    .take(40)
+                    .map(|l| format!("{:>4} │ {}", l.number, l.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let preview = truncate_tool_detail(&snippet, 2000);
+                body_rows.push(read_only_tool_block(
+                    alloc(),
+                    locale.text("File content", "文件内容"),
+                    &preview,
+                    180.0,
+                ));
+            }
+        }
+        TranscriptToolCardModel::Diff { hunks } => {
+            if hunks.is_empty() {
+                return None;
+            }
+            for hunk in hunks.iter().take(4) {
+                body_rows.push(Content::new(alloc(), caption_text(hunk.path.clone())));
+                let mut diff_lines = Vec::new();
+                if let Some(old) = &hunk.old_text {
+                    for line in old.lines().take(12) {
+                        diff_lines.push(format!("- {line}"));
+                    }
+                }
+                for line in hunk.new_text.lines().take(12) {
+                    diff_lines.push(format!("+ {line}"));
+                }
+                if !diff_lines.is_empty() {
+                    let preview = truncate_tool_detail(&diff_lines.join("\n"), 1600);
+                    body_rows.push(read_only_tool_block(
+                        alloc(),
+                        locale.text("Diff hunk", "变更片段"),
+                        &preview,
+                        160.0,
+                    ));
+                }
+            }
+        }
+        TranscriptToolCardModel::Search {
+            result,
+            truncated,
+            total,
+        } => {
+            let suffix = if *truncated {
+                locale.text(" (truncated)", "（已截断）")
+            } else {
+                ""
+            };
+            let summary = match (result, locale) {
+                (TranscriptToolSearch::Matches(_), crate::AgentLocale::En) => {
+                    format!("{total} matches{suffix}")
+                }
+                (TranscriptToolSearch::Matches(_), crate::AgentLocale::ZhHans) => {
+                    format!("{total} 处匹配{suffix}")
+                }
+                (TranscriptToolSearch::Paths(_), crate::AgentLocale::En) => {
+                    format!("{total} paths{suffix}")
+                }
+                (TranscriptToolSearch::Paths(_), crate::AgentLocale::ZhHans) => {
+                    format!("{total} 个路径{suffix}")
+                }
+            };
+            body_rows.push(Content::new(alloc(), caption_text(summary)));
+            let mut lines = Vec::new();
+            match result {
+                TranscriptToolSearch::Matches(files) => {
+                    for file in files.iter().take(6) {
+                        for m in file.matches.iter().take(3) {
+                            lines.push(format!(
+                                "{}:{}: {}",
+                                file.path,
+                                m.line_number,
+                                m.line.trim()
+                            ));
+                        }
+                    }
+                }
+                TranscriptToolSearch::Paths(paths) => {
+                    for path in paths.iter().take(10) {
+                        lines.push(path.clone());
+                    }
+                }
+            }
+            if !lines.is_empty() {
+                body_rows.push(read_only_tool_block(
+                    alloc(),
+                    locale.text("Search results", "搜索结果"),
+                    &truncate_tool_detail(&lines.join("\n"), 1600),
+                    140.0,
+                ));
+            }
+        }
+        TranscriptToolCardModel::Web { result, truncated } => {
+            let suffix = if *truncated {
+                locale.text(" (truncated)", "（已截断）")
+            } else {
+                ""
+            };
+            match result {
+                TranscriptToolWeb::Fetch { url, status_code } => {
+                    body_rows.push(Content::new(
+                        alloc(),
+                        caption_text(format!("{url} · HTTP {status_code}{suffix}")),
+                    ));
+                }
+                TranscriptToolWeb::Search { sources, answer } => {
+                    if let Some(ans) = answer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        body_rows.push(Content::new(
+                            alloc(),
+                            secondary_text(truncate_tool_detail(ans, 600)),
+                        ));
+                    }
+                    let mut source_lines = Vec::new();
+                    for src in sources.iter().take(5) {
+                        let title = src
+                            .title
+                            .as_deref()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or(&src.url);
+                        source_lines.push(format!("• {title} — {}", src.url));
+                    }
+                    if !source_lines.is_empty() {
+                        body_rows.push(Content::new(
+                            alloc(),
+                            caption_text(format!("{}{suffix}", source_lines.join("\n"))),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if body_rows.is_empty() {
+        return None;
+    }
+    let stack = Content::new(
+        alloc(),
+        StackContent::vertical(Spacing::Tight.value(), body_rows),
+    );
+    let card_panel_content = card_panel(alloc(), stack, Insets::new(8.0, 10.0, 8.0, 10.0));
+    Some(
+        StackContent::vertical(0.0, vec![card_panel_content])
+            .into_content_with_padding(alloc(), Insets::new(0.0, 0.0, 4.0, 16.0)),
+    )
 }
 
 fn tool_icon_name(tool_name: &str) -> &'static str {
@@ -1779,9 +2265,11 @@ fn collect_turn_models(
                         user_text: text.into_owned(),
                         attachments: history_attachments(item, locale),
                         reasoning_parts: Vec::new(),
+                        reasoning_duration: None,
                         tools: Vec::new(),
                         assistant_markdown: String::new(),
                         error_text: None,
+                        info_text: None,
                         show_thinking: false,
                         is_latest_settled: false,
                     });
@@ -1794,9 +2282,11 @@ fn collect_turn_models(
                             user_text: String::new(),
                             attachments: Vec::new(),
                             reasoning_parts: Vec::new(),
+                            reasoning_duration: None,
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
                             error_text: None,
+                            info_text: None,
                             show_thinking: false,
                             is_latest_settled: false,
                         }
@@ -1811,9 +2301,11 @@ fn collect_turn_models(
                             user_text: String::new(),
                             attachments: Vec::new(),
                             reasoning_parts: Vec::new(),
+                            reasoning_duration: None,
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
                             error_text: None,
+                            info_text: None,
                             show_thinking: false,
                             is_latest_settled: false,
                         }
@@ -1837,14 +2329,20 @@ fn collect_turn_models(
             fallback_turns.push(last);
         }
         if !query.is_empty() && fallback_turns.is_empty() {
+            let empty_msg = match locale {
+                crate::AgentLocale::En => format!("No messages matching \"{search_query}\"."),
+                crate::AgentLocale::ZhHans => format!("没有匹配“{search_query}”的消息。"),
+            };
             fallback_turns.push(TurnRenderModel {
                 turn_key: "__search-empty__".to_owned(),
                 user_text: String::new(),
                 attachments: Vec::new(),
                 reasoning_parts: Vec::new(),
+                reasoning_duration: None,
                 tools: Vec::new(),
                 assistant_markdown: String::new(),
-                error_text: Some(format!("No messages matching \"{search_query}\".")),
+                error_text: None,
+                info_text: Some(empty_msg),
                 show_thinking: false,
                 is_latest_settled: false,
             });
@@ -1862,9 +2360,11 @@ fn collect_turn_models(
             user_text: String::new(),
             attachments: Vec::new(),
             reasoning_parts: Vec::new(),
+            reasoning_duration: None,
             tools: Vec::new(),
             assistant_markdown: String::new(),
             error_text: Some(notice.item.text.clone()),
+            info_text: None,
             show_thinking: false,
             is_latest_settled: false,
         });
@@ -1894,10 +2394,11 @@ fn collect_turn_models(
         let mut tools = Vec::new();
         for tool in &section.tools {
             let header = tool.presentation_header(
-                tool_wording(&tool.name),
+                tool_wording(&tool.name, locale),
                 &TranscriptToolRowInputs::default(),
                 report_wording(),
             );
+            let card = tool.presentation_card();
             let details = tool.presentation_details(
                 tekes_agent_presentation::TranscriptToolDetailWording::default(),
             );
@@ -1913,15 +2414,49 @@ fn collect_turn_models(
                     }
                 })
                 .collect();
+            let failed = tool.phase == "error"
+                || card
+                    .as_ref()
+                    .is_some_and(TranscriptToolCardModel::exit_failed);
+            let summary = match &card {
+                Some(TranscriptToolCardModel::Read(read)) => {
+                    let file = read.path.rsplit('/').next().unwrap_or(&read.path);
+                    truncate_single_line(&format!("{} {file}", locale.text("Read", "读取")), 48)
+                }
+                Some(TranscriptToolCardModel::Diff { hunks }) if !hunks.is_empty() => {
+                    let file = hunks[0].path.rsplit('/').next().unwrap_or(&hunks[0].path);
+                    truncate_single_line(&format!("{} {file}", locale.text("Edit", "编辑")), 48)
+                }
+                Some(TranscriptToolCardModel::Terminal(term)) => {
+                    if let Some(desc) = term
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        truncate_single_line(desc, 48)
+                    } else {
+                        truncate_single_line(&format!("$ {}", term.command), 48)
+                    }
+                }
+                Some(TranscriptToolCardModel::Search { total, .. }) => {
+                    let base = truncate_single_line(&header.text, 34);
+                    format!("{base} ({total})")
+                }
+                _ => truncate_single_line(&header.text, 48),
+            };
             let artifact_path = tool.artifact_path();
             let is_subagent = matches!(tool.name.as_str(), "subagent" | "subagents");
             tools.push(TurnToolModel {
                 tool_id: tool.id.clone(),
                 icon_name: tool_icon_name(&tool.name).to_owned(),
                 header: header.text,
+                summary,
                 running: details.running,
+                failed,
                 artifact_path,
                 is_subagent,
+                card,
                 detail_sections,
             });
         }
@@ -1950,6 +2485,13 @@ fn collect_turn_models(
                 assistant_chunks.push(output.item.text.clone());
             }
         }
+        let reasoning_duration = if !reasoning_parts.is_empty() {
+            section
+                .turn
+                .and_then(|t| format_reasoning_duration(t.started_at, t.ended_at, locale))
+        } else {
+            None
+        };
         let assistant_markdown = assistant_chunks.join("\n\n");
         let error_text = if error_chunks.is_empty() {
             None
@@ -1963,6 +2505,7 @@ fn collect_turn_models(
                 || reasoning_parts.iter().any(|r| matches_query(r))
                 || tools.iter().any(|t| {
                     matches_query(&t.header)
+                        || matches_query(&t.summary)
                         || t.detail_sections
                             .iter()
                             .any(|(title, body)| matches_query(title) || matches_query(body))
@@ -1997,9 +2540,11 @@ fn collect_turn_models(
             user_text,
             attachments,
             reasoning_parts,
+            reasoning_duration,
             tools,
             assistant_markdown,
             error_text,
+            info_text: None,
             show_thinking,
             is_latest_settled: false,
         });
@@ -2014,14 +2559,20 @@ fn collect_turn_models(
     }
 
     if !query.is_empty() && models.is_empty() {
+        let empty_msg = match locale {
+            crate::AgentLocale::En => format!("No messages matching \"{search_query}\"."),
+            crate::AgentLocale::ZhHans => format!("没有匹配“{search_query}”的消息。"),
+        };
         models.push(TurnRenderModel {
             turn_key: "__search-empty__".to_owned(),
             user_text: String::new(),
             attachments: Vec::new(),
             reasoning_parts: Vec::new(),
+            reasoning_duration: None,
             tools: Vec::new(),
             assistant_markdown: String::new(),
-            error_text: Some(format!("No messages matching \"{search_query}\".")),
+            error_text: None,
+            info_text: Some(empty_msg),
             show_thinking: false,
             is_latest_settled: false,
         });
@@ -2045,4 +2596,396 @@ pub(crate) fn format_transcript_body(snapshot: &RunSnapshot) -> String {
         }
     }
     chunks.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AgentLocale;
+    use crate::test_support::{base_snapshot, render_host};
+    use crate::ui_helpers::CenteredColumn;
+    use tekes_agent_contract::ThreadActionDefinition;
+    use tekes_agent_presentation::{
+        TokenUsage, TranscriptItem, TranscriptItemKind, TranscriptToolCall, TranscriptTurn,
+    };
+    use tekes_ui_controls::ControlKey;
+    use tekes_ui_controls::composition::{ContentKeyEvent, InputModifiers, PanelContent};
+    use tekes_ui_controls::extended::NoticeTone;
+
+    fn make_turn(
+        id: &str,
+        status: &str,
+        started_at: Option<f64>,
+        ended_at: Option<f64>,
+    ) -> TranscriptTurn {
+        TranscriptTurn {
+            id: id.to_owned(),
+            status: status.to_owned(),
+            input: String::new(),
+            started_at,
+            ended_at,
+            usage: TokenUsage::default(),
+            fork_boundary: None,
+            footnote_actions: Vec::new(),
+            live_usage: None,
+            reported_usage: None,
+        }
+    }
+
+    fn make_item(id: &str, turn_id: &str, kind: TranscriptItemKind, text: &str) -> TranscriptItem {
+        TranscriptItem {
+            id: id.to_owned(),
+            record_id: None,
+            reconciliation_id: None,
+            turn_id: turn_id.to_owned(),
+            kind,
+            text: text.to_owned(),
+            reasoning: String::new(),
+            attachments: Vec::new(),
+            content_blocks: None,
+            is_visible: true,
+            is_final: true,
+            is_provisional: false,
+            reasoning_ended: false,
+            source_sequence: None,
+            source_position: None,
+            time: None,
+            metadata: Default::default(),
+        }
+    }
+
+    fn make_tool(id: &str, turn_id: &str, name: &str, phase: &str) -> TranscriptToolCall {
+        TranscriptToolCall {
+            id: id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            name: name.to_owned(),
+            arguments: Default::default(),
+            result: None,
+            result_meta: None,
+            result_error: None,
+            phase: phase.to_owned(),
+            call_view: None,
+            result_view: None,
+            source_position: None,
+            result_position: None,
+        }
+    }
+
+    fn collect_components(host: &ContentHost, id: ComponentId, out: &mut Vec<ComponentId>) {
+        let Some(node) = host.get(id) else {
+            return;
+        };
+        out.push(id);
+        if let Some(stack) = node.component::<StackContent>() {
+            for child in stack.children() {
+                collect_components(host, child.id(), out);
+            }
+        } else if let Some(panel) = node.component::<PanelContent>() {
+            collect_components(host, panel.child().id(), out);
+        } else if let Some(scroll) = node.component::<ScrollContent>() {
+            for child in scroll.children() {
+                collect_components(host, child.id(), out);
+            }
+        } else if let Some(column) = node.component::<CenteredColumn>() {
+            for child in column.children() {
+                collect_components(host, child.id(), out);
+            }
+        } else if let Some(accent) = node.component::<crate::ui_helpers::AccentPanel>() {
+            for child in accent.children() {
+                collect_components(host, child.id(), out);
+            }
+        }
+    }
+
+    #[test]
+    fn drain_link_actions_on_static_transcript_leaves_host_clean() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "completed", Some(1000.0), Some(2000.0)));
+        snapshot.transcript.items.push(make_item(
+            "u1",
+            "t1",
+            TranscriptItemKind::User,
+            "Open docs",
+        ));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "[Tekes](https://example.com)",
+        ));
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 920.0, 640.0);
+        assert!(!host.has_visual_changes());
+        assert!(!host.needs_render());
+
+        let intents = surface.drain_link_actions(&mut host);
+        assert!(intents.is_empty());
+        assert!(!host.has_visual_changes());
+        assert!(!host.needs_render());
+
+        let rich_id = *surface
+            .turn_rich_ids
+            .values()
+            .find(|id| {
+                host.get(**id)
+                    .and_then(|c| c.component::<RichContent>())
+                    .is_some_and(|r| {
+                        r.document()
+                            .links()
+                            .iter()
+                            .any(|link| link.target().contains("example.com"))
+                    })
+            })
+            .expect("assistant rich content mounted");
+        assert!(host.focus(Some(rich_id), true));
+        let key_resp = host.event(&ContentEvent::KeyInput(ContentKeyEvent {
+            key: Some(ControlKey::Enter),
+            down: true,
+            repeat: false,
+            modifiers: InputModifiers {
+                command: true,
+                shift: false,
+                control: false,
+                alt: false,
+                caps_lock: false,
+                function: false,
+            },
+            native_code: 0,
+            characters: String::new(),
+            characters_ignoring_modifiers: String::new(),
+        }));
+        assert!(key_resp.consumed);
+        let intents = surface.drain_link_actions(&mut host);
+        assert_eq!(
+            intents,
+            vec![TranscriptIntent::OpenLink("https://example.com".to_owned())]
+        );
+    }
+
+    #[test]
+    fn connection_and_nav_buttons_use_visible_variants_and_sanitize_unconfigured() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Failed;
+        snapshot.connection.message = Some("unconfigured".to_owned());
+        snapshot.transcript.has_more_before = true;
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "completed", None, None));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "Hello",
+        ));
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+
+        let reconnect = host
+            .get(TRANSCRIPT_RECONNECT_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("reconnect button");
+        assert_eq!(reconnect.variant(), ButtonVariant::Primary);
+
+        let mut all_ids = Vec::new();
+        collect_components(&host, TRANSCRIPT_ROOT_ID, &mut all_ids);
+        let texts: Vec<String> = all_ids
+            .iter()
+            .filter_map(|id| host.get(*id)?.component::<TextContent>())
+            .map(|t| t.text().to_owned())
+            .collect();
+        assert!(!texts.is_empty());
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.to_lowercase().contains("unconfigured")),
+            "raw 'unconfigured' must never be exposed in UI copy"
+        );
+
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        snapshot.connection.message = None;
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        TranscriptSurface::stop_following(&mut host);
+        surface.sync_jump_pill(&mut host);
+
+        let earlier = host
+            .get(TRANSCRIPT_EARLIER_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("load earlier button");
+        assert_eq!(earlier.variant(), ButtonVariant::Secondary);
+
+        let latest = host
+            .get(TRANSCRIPT_LATEST_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("jump to latest button");
+        assert_eq!(latest.variant(), ButtonVariant::Secondary);
+    }
+
+    #[test]
+    fn empty_header_unmounts_and_unconfigured_uses_empty_state() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let snapshot = base_snapshot();
+
+        surface.set_show_setup(false);
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        assert!(
+            host.get(TRANSCRIPT_HEADER_ID).is_none(),
+            "empty header must not mount a 34pt top slot"
+        );
+
+        surface.set_show_setup(true);
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        let empty = host
+            .get(TRANSCRIPT_EMPTY_STATE_ID)
+            .and_then(|c| c.component::<EmptyStateContent>())
+            .expect("unconfigured transcript uses EmptyStateContent");
+        assert!(empty.model().action.is_some());
+        assert!(
+            host.get(TRANSCRIPT_SETTINGS_BTN_ID).is_some(),
+            "ActionProxy keeps TRANSCRIPT_SETTINGS_BTN_ID"
+        );
+    }
+
+    #[test]
+    fn turns_render_reasoning_accent_tool_summary_error_notice_and_user_attachments() {
+        let mut surface = TranscriptSurface::new();
+        surface.set_default_expand_thinking(true);
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "error", Some(1_000.0), Some(3_500.0)));
+        let mut user = make_item("u1", "t1", TranscriptItemKind::User, "Inspect files");
+        user.attachments.push(Default::default());
+        snapshot.transcript.items.push(user);
+
+        let mut assistant = make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "Checked repository.",
+        );
+        assistant.reasoning = "Reading tool output first".to_owned();
+        assistant.reasoning_ended = true;
+        snapshot.transcript.items.push(assistant);
+        snapshot.transcript.items.push(make_item(
+            "e1",
+            "t1",
+            TranscriptItemKind::Error,
+            "Execution failed cleanly",
+        ));
+
+        snapshot.transcript.tools = vec![
+            make_tool("c1", "t1", "read", "completed"),
+            make_tool("c2", "t1", "edit", "completed"),
+            make_tool("c3", "t1", "bash", "completed"),
+            make_tool("c4", "t1", "grep", "completed"),
+            make_tool("c5", "t1", "web_search", "completed"),
+        ];
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 920.0, 900.0);
+
+        let mut all_ids = Vec::new();
+        collect_components(&host, TRANSCRIPT_ROOT_ID, &mut all_ids);
+
+        let accent_count = all_ids
+            .iter()
+            .filter(|id| {
+                host.get(**id)
+                    .and_then(|c| c.component::<crate::ui_helpers::AccentPanel>())
+                    .is_some()
+            })
+            .count();
+        assert!(
+            accent_count >= 1,
+            "reasoning block should render in AccentPanel"
+        );
+
+        let error_notices = all_ids
+            .iter()
+            .filter_map(|id| host.get(*id)?.component::<BannerContent>())
+            .filter(|b| b.model().tone == NoticeTone::Error)
+            .count();
+        assert!(
+            error_notices >= 1,
+            "turn error must render via BannerContent NoticeTone::Error"
+        );
+
+        let buttons: Vec<_> = all_ids
+            .iter()
+            .filter_map(|id| host.get(*id)?.component::<Button>())
+            .collect();
+        assert!(
+            buttons
+                .iter()
+                .all(|b| b.label() != "Used 1 tool" && b.label() != "Used 5 tools"),
+            "tool summary should describe structured activity, not generic 'Used N tool(s)'"
+        );
+    }
+
+    #[test]
+    fn localizes_footnote_tooltips_and_search_empty_in_zh_hans() {
+        let mut surface = TranscriptSurface::localized(AgentLocale::ZhHans);
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        let mut turn = make_turn("t1", "completed", Some(1000.0), Some(2000.0));
+        turn.footnote_actions.push(ThreadActionDefinition {
+            id: "copy".to_owned(),
+            label: "Copy".to_owned(),
+            icon: String::new(),
+            interaction: "copy".to_owned(),
+            enabled: true,
+            disabled_reason: None,
+            copy_text: Some("你好".to_owned()),
+        });
+        snapshot.transcript.turns.push(turn);
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "你好",
+        ));
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        let mut all_ids = Vec::new();
+        collect_components(&host, TRANSCRIPT_ROOT_ID, &mut all_ids);
+        let button_names: Vec<String> = all_ids
+            .iter()
+            .filter_map(|id| host.get(*id)?.component::<Button>())
+            .map(|b| b.accessible_name().to_owned())
+            .collect();
+        assert!(button_names.iter().any(|n| n == "复制"));
+        assert!(button_names.iter().any(|n| n == "赞成此回复"));
+        assert!(button_names.iter().any(|n| n == "不赞成此回复"));
+        assert!(button_names.iter().any(|n| n == "分叉对话"));
+
+        surface.search_query = "no-such-match-xyz".to_owned();
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        all_ids.clear();
+        collect_components(&host, TRANSCRIPT_ROOT_ID, &mut all_ids);
+        let info_notices: Vec<String> = all_ids
+            .iter()
+            .filter_map(|id| host.get(*id)?.component::<BannerContent>())
+            .filter(|b| b.model().tone == NoticeTone::Info)
+            .map(|b| b.model().message.clone())
+            .collect();
+        assert!(!info_notices.is_empty());
+        assert!(info_notices.iter().any(|m| m.contains("没有匹配")));
+    }
 }

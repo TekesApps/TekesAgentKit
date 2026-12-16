@@ -481,7 +481,7 @@ pub(crate) mod ui_helpers {
     use tekes_ui_scene::{Quad, Rect, Scene, Size};
     use tekes_ui_tokens::Spacing;
 
-    const CONVERSATION_COLUMN_MAX_WIDTH: f32 = 770.0;
+    pub(crate) const CONVERSATION_COLUMN_MAX_WIDTH: f32 = 770.0;
     // Reserve a symmetric gutter for focus bleed and the vertical scrollbar.
     pub(crate) const CONVERSATION_GUTTER: f32 = 20.0;
     const CONVERSATION_INSET: f32 = 50.0;
@@ -504,7 +504,7 @@ pub(crate) mod ui_helpers {
             )
         }
 
-        fn inner_width(available: f32) -> f32 {
+        pub(crate) fn inner_width(available: f32) -> f32 {
             // Keep the conversation at least 320 pt wide where possible, giving
             // the margins back to the content below a 420 pt viewport.
             (available - (CONVERSATION_INSET - CONVERSATION_GUTTER) * 2.0)
@@ -758,10 +758,10 @@ pub(crate) mod ui_helpers {
         icon_name: &str,
         accessible_name: &str,
     ) -> Button {
-        let mut btn =
-            Button::new(plain_icon(icon_id, icon_name)).with_accessible_name(accessible_name);
+        let mut btn = Button::new(plain_icon(icon_id, icon_name))
+            .with_accessible_name(accessible_name)
+            .with_help(accessible_name);
         btn.set_variant(ButtonVariant::Quiet);
-        btn.set_transparent_chrome(true);
         btn.set_toolbar_icon_slot(true);
         btn
     }
@@ -835,5 +835,393 @@ pub(crate) mod ui_helpers {
             PanelContent::new(child).expect("PanelContent children must satisfy curve rules");
         let _ = panel.set_padding(Some(padding));
         Content::new(id, panel)
+    }
+
+    /// Calm tonal container with a subtle vertical left accent rail (used for reasoning blocks).
+    #[derive(Debug)]
+    pub(crate) struct AccentPanel {
+        padding: Insets,
+        bar_width: f32,
+        gap: f32,
+        corner_radius: f32,
+        children: Vec<Content>,
+        arranged_child: Option<(ComponentId, u64)>,
+    }
+
+    impl AccentPanel {
+        pub(crate) fn content(id: ComponentId, child: Content) -> Content {
+            Content::new(
+                id,
+                Self {
+                    padding: Insets::new(8.0, 12.0, 8.0, 10.0),
+                    bar_width: 3.0,
+                    gap: 8.0,
+                    corner_radius: 8.0,
+                    children: vec![child],
+                    arranged_child: None,
+                },
+            )
+        }
+    }
+
+    impl Component for AccentPanel {
+        fn lifecycle(&mut self, event: Lifecycle) {
+            if event == Lifecycle::Unmounted {
+                self.arranged_child = None;
+            }
+        }
+
+        fn host_reveal_passthrough(&self) -> bool {
+            self.children.len() == 1
+                && self.arranged_child.is_some_and(|identity| {
+                    let child = &self.children[0];
+                    (child.id(), child.mount_identity()) == identity
+                })
+        }
+
+        fn fixed_slots(&self) -> bool {
+            true
+        }
+
+        fn validate(&self) -> Result<(), CompositionError> {
+            if self.children.len() != 1 {
+                Err(CompositionError::InvalidSlotCount)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn curve_subtree_capability(&self) -> CurveSubtreeCapability {
+            CurveSubtreeCapability::Recursive
+        }
+
+        fn has_stable_hooks(&self) -> bool {
+            true
+        }
+
+        fn supports_prepared_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn ignores_pointer_actions(&self) -> bool {
+            true
+        }
+
+        fn semantics(&self) -> ContentSemantics {
+            ContentSemantics::new(ContentRole::Group, "")
+        }
+
+        fn children(&self) -> &[Content] {
+            &self.children
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Content>> {
+            Some(&mut self.children)
+        }
+
+        fn measure(&mut self, text: &mut dyn ButtonTextRenderer, available: Size) -> MeasuredChild {
+            self.arranged_child = None;
+            let lead = self.padding.left + self.bar_width + self.gap;
+            let pad_h = lead + self.padding.right;
+            let pad_v = self.padding.top + self.padding.bottom;
+            let inner_w = (available.width - pad_h).max(0.0);
+            let child = self.children[0].measure(text, Size::new(inner_w, available.height));
+            let w = if available.width.is_finite() {
+                available.width.max(0.0)
+            } else {
+                child.size.width + pad_h
+            };
+            MeasuredChild::new(Size::new(w, child.size.height + pad_v))
+        }
+
+        fn arrange(&mut self, text: &mut dyn ButtonTextRenderer, frame: Rect, clip: Rect) {
+            let lead = self.padding.left + self.bar_width + self.gap;
+            let inner_w = (frame.size.width - lead - self.padding.right).max(0.0);
+            let inner_h = (frame.size.height - self.padding.top - self.padding.bottom).max(0.0);
+            let child_frame = Rect::new(
+                frame.min_x() + lead,
+                frame.min_y() + self.padding.top,
+                inner_w,
+                inner_h,
+            );
+            self.children[0].arrange(text, child_frame, clip);
+            self.arranged_child = self
+                .children
+                .first()
+                .filter(|child| !child.frame().is_empty())
+                .map(|child| (child.id(), child.mount_identity()));
+        }
+
+        fn paint(
+            &mut self,
+            scene: &mut Scene,
+            _: &mut dyn ButtonTextRenderer,
+            frame: Rect,
+            _: Rect,
+            theme: ContentTheme,
+        ) {
+            let palette = theme.palette();
+            let fill = palette
+                .color("surface-2")
+                .or_else(|| palette.color("surface-panel"))
+                .or_else(|| palette.color("surface-1"))
+                .unwrap_or_else(|| tekes_ui_tokens::Rgba::new(0.95, 0.95, 0.96, 1.0));
+            let border = palette
+                .color("separator")
+                .unwrap_or_else(|| tekes_ui_tokens::Rgba::new(0.82, 0.82, 0.84, 1.0));
+            let accent = palette
+                .color("secondary-text")
+                .map(|c| tekes_ui_tokens::Rgba::new(c.r, c.g, c.b, 0.35))
+                .unwrap_or(border);
+            scene.push_quad(
+                Quad::new(frame, fill)
+                    .with_corner_radius(self.corner_radius)
+                    .with_border(1.0, border),
+            );
+            let bar_h = (frame.size.height - self.padding.top - self.padding.bottom).max(4.0);
+            let bar = Rect::new(
+                frame.min_x() + self.padding.left,
+                frame.min_y() + self.padding.top,
+                self.bar_width,
+                bar_h,
+            );
+            scene.push_quad(Quad::new(bar, accent).with_corner_radius(self.bar_width * 0.5));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::rc::Rc;
+    use tekes_ui_controls::{
+        ButtonTextAlign, ButtonTextRenderer, TextSurfaceHost, TextSurfaceTextRenderer,
+        composition::{ContentHost, IconImage, IconRenderError},
+        layout_view::IconRenderer,
+    };
+    use tekes_ui_scene::{FontKey, ImageId, Point, Rect, Scene, Size};
+    use tekes_ui_text::{FontInfo, Line, Paragraph, ShapedGlyph, ShapedRun};
+    use tekes_ui_tokens::{Palette, Rgba, Theme, proposal};
+
+    #[derive(Default)]
+    pub(crate) struct StubTextRenderer {
+        pub drawn_texts: Vec<String>,
+        pub shaped_texts: Vec<String>,
+        pub drawn_icons: Vec<String>,
+    }
+
+    impl TextSurfaceTextRenderer for StubTextRenderer {
+        fn push_visible(&mut self, _: &mut Scene, _: &Paragraph, _: Point, _: Rgba, _: Rect) {}
+    }
+
+    impl TextSurfaceHost for StubTextRenderer {
+        fn shape_surface(
+            &mut self,
+            text: &str,
+            role: proposal::TextRole,
+            _width: Option<f32>,
+        ) -> Rc<Paragraph> {
+            self.shaped_texts.push(text.to_owned());
+            let line_height = f64::from(role.style().line_height.max(14.0));
+            let ascent = line_height * 0.8;
+            let descent = line_height - ascent;
+            let font_key = FontKey(1);
+            let mut lines = Vec::new();
+            let mut y = 0.0;
+            let mut utf16 = 0usize;
+            let mut byte = 0usize;
+            let mut max_w = 0.0_f64;
+
+            for segment in text.split_inclusive('\n') {
+                let has_nl = segment.ends_with('\n');
+                let len_utf16 = segment.encode_utf16().count();
+                let end_utf16 = utf16 + len_utf16;
+                let end_byte = byte + segment.len();
+                let mut glyphs = Vec::new();
+                let mut carets = Vec::new();
+                let mut x = 0.0;
+                let mut cur_u16 = utf16;
+                for ch in segment.chars() {
+                    carets.push((cur_u16, x));
+                    if ch != '\n' {
+                        glyphs.push(ShapedGlyph {
+                            id: ch as u16,
+                            x,
+                            y: 0.0,
+                            utf16_index: cur_u16,
+                            cluster_utf16: cur_u16..cur_u16 + ch.len_utf16(),
+                        });
+                        x += 8.0;
+                    }
+                    cur_u16 += ch.len_utf16();
+                }
+                carets.push((end_utf16, x));
+                max_w = max_w.max(x);
+                lines.push(Line {
+                    index: lines.len(),
+                    utf16: utf16..end_utf16,
+                    bytes: byte..end_byte,
+                    ascent,
+                    descent,
+                    leading: 0.0,
+                    height: line_height,
+                    top: y,
+                    baseline_y: y + ascent,
+                    width: x,
+                    width_trimmed: x,
+                    runs: if glyphs.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![ShapedRun {
+                            font: font_key,
+                            utf16: utf16..end_utf16,
+                            glyphs,
+                        }]
+                    },
+                    carets,
+                    graphemes: Vec::new(),
+                    has_newline: has_nl,
+                });
+                y += line_height;
+                utf16 = end_utf16;
+                byte = end_byte;
+            }
+            if lines.is_empty() || text.ends_with('\n') {
+                lines.push(Line {
+                    index: lines.len(),
+                    utf16: utf16..utf16,
+                    bytes: byte..byte,
+                    ascent,
+                    descent,
+                    leading: 0.0,
+                    height: line_height,
+                    top: y,
+                    baseline_y: y + ascent,
+                    width: 0.0,
+                    width_trimmed: 0.0,
+                    runs: Vec::new(),
+                    carets: vec![(utf16, 0.0)],
+                    graphemes: Vec::new(),
+                    has_newline: false,
+                });
+                y += line_height;
+            }
+
+            Rc::new(Paragraph {
+                lines,
+                height: y.max(line_height),
+                width: max_w,
+                default_line_height: line_height,
+                fonts: vec![FontInfo {
+                    key: font_key,
+                    post_script_name: "TestFont".into(),
+                    size: f64::from(role.style().size),
+                    is_color: false,
+                }],
+                utf16_len: text.encode_utf16().count(),
+            })
+        }
+    }
+
+    impl ButtonTextRenderer for StubTextRenderer {
+        fn measure(&mut self, text: &str, role: proposal::TextRole, width: f32) -> Size {
+            let p = self.shape_surface(text, role, Some(width));
+            Size::new((p.width as f32).min(width), p.height as f32)
+        }
+
+        fn draw(
+            &mut self,
+            _: &mut Scene,
+            text: &str,
+            _: proposal::TextRole,
+            _: Rect,
+            _: ButtonTextAlign,
+            _: Rgba,
+        ) {
+            self.drawn_texts.push(text.to_owned());
+        }
+
+        fn text_surface_host(&mut self) -> Option<&mut dyn TextSurfaceHost> {
+            Some(self)
+        }
+
+        fn icon_renderer(&mut self) -> Option<&mut dyn IconRenderer> {
+            Some(self)
+        }
+    }
+
+    impl IconRenderer for StubTextRenderer {
+        fn draw_icon(&mut self, _: &mut Scene, canonical_name: &str, _: Rect, _: Rgba) {
+            self.drawn_icons.push(canonical_name.to_owned());
+        }
+
+        fn prepare_icon(
+            &mut self,
+            canonical_name: &str,
+            _: f32,
+            _: f32,
+            _: Rgba,
+        ) -> Result<IconImage, IconRenderError> {
+            self.drawn_icons.push(canonical_name.to_owned());
+            Ok(IconImage::new(ImageId(1), Rc::new(())))
+        }
+    }
+
+    pub(crate) fn render_host(
+        host: &mut ContentHost,
+        width: f32,
+        height: f32,
+    ) -> (Scene, StubTextRenderer) {
+        let mut scene = Scene::new();
+        let mut text = StubTextRenderer::default();
+        let bounds = Rect::new(0.0, 0.0, width, height);
+        host.render(
+            &mut scene,
+            &mut text,
+            bounds,
+            bounds,
+            Palette::from(Theme::LIGHT),
+        )
+        .expect("host.render should succeed");
+        (scene, text)
+    }
+
+    pub(crate) fn base_snapshot() -> tekes_agent_presentation::RunSnapshot {
+        use std::collections::BTreeMap;
+        use tekes_agent_presentation::{
+            ComposerDestination, ComposerDraft, ConnectionPhase, ConnectionPresentation,
+            RunSnapshot, SelectionToken, TranscriptSnapshot,
+        };
+        RunSnapshot {
+            revision: 1,
+            connection_epoch: 1,
+            selection: Some(SelectionToken {
+                destination: ComposerDestination::NewThread {
+                    endpoint_id: "local".into(),
+                    workspace_id: "ws-1".into(),
+                },
+                generation: 1,
+            }),
+            connection: ConnectionPresentation {
+                phase: ConnectionPhase::Connected,
+                can_submit: true,
+                history_is_stale: false,
+                message: None,
+            },
+            run: None,
+            transcript: TranscriptSnapshot::default(),
+            summary: None,
+            goal: None,
+            draft: ComposerDraft {
+                text: String::new(),
+                artifacts: Vec::new(),
+                annotations: Vec::new(),
+                settings: BTreeMap::new(),
+            },
+            draft_context_revision: 1,
+            can_submit: true,
+            child_availability: None,
+            submissions: Vec::new(),
+            events: Vec::new(),
+        }
     }
 }
