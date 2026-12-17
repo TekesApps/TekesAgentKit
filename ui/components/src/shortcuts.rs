@@ -69,7 +69,7 @@ impl ShortcutLayer {
                 "Search commands, skills and references",
                 "搜索命令、技能和引用",
             );
-            let mut field = TextFieldContent::new(title, "");
+            let mut field = TextFieldContent::new(title, "").with_delegate_focus_ring(true);
             field.set_placeholder(Some(title.to_owned()));
             body.push(Content::new(SHORTCUT_SEARCH, field));
         }
@@ -85,7 +85,7 @@ impl ShortcutLayer {
             // Removing the focused search field first would clear focus and
             // invalidate the arranged geometry needed to reveal the editor.
             if restore_editor && host.focused() != Some(COMPOSER_EDITOR_ID) {
-                host.focus(Some(COMPOSER_EDITOR_ID), true);
+                host.focus_preserving_modality(Some(COMPOSER_EDITOR_ID));
             }
             host.remove(SHORTCUT_PANEL).expect("mounted shortcut panel");
             Self::take_key(host);
@@ -196,7 +196,8 @@ impl ShortcutLayer {
             let mut button = Button::icon_label(icon_name, label.clone())
                 .unwrap_or_else(|_| Button::new(label))
                 .with_accessible_name(row.title.clone())
-                .with_content_alignment(MainAxisDistribution::Start);
+                .with_content_alignment(MainAxisDistribution::Start)
+                .with_fill_width(true);
             if button.label() != text {
                 button.set_help(Some(text));
             }
@@ -461,5 +462,45 @@ mod tests {
             .and_then(|c| c.component::<TextContent>())
             .expect("keyboard hint bar should mount");
         assert!(hints.text().contains("Navigate"));
+    }
+
+    #[test]
+    fn shortcut_layer_close_preserves_pointer_vs_keyboard_focus_modality() {
+        let editor = TextFieldContent::multiline("Prompt", "");
+        let main = Content::new(
+            ComponentId(9000),
+            StackContent::vertical(0.0, vec![Content::new(COMPOSER_EDITOR_ID, editor)]),
+        );
+        let mut host = ContentHost::with_actions(ShortcutLayer::wrap(main)).expect("shortcut host");
+        host.set_window_active(true);
+
+        // Pointer flow: clicking search field sets Pointer modality -> close preserves false!
+        ShortcutLayer::open(&mut host, AgentLocale::En, true);
+        assert!(
+            host.get(SHORTCUT_SEARCH)
+                .and_then(|c| c.component::<TextFieldContent>())
+                .is_some_and(TextFieldContent::delegates_focus_ring)
+        );
+        assert!(host.focus(Some(SHORTCUT_SEARCH), false));
+        assert_eq!(host.focused(), Some(SHORTCUT_SEARCH));
+        assert!(!host.focus_visible_for_modality());
+        ShortcutLayer::close(&mut host, true);
+        assert_eq!(host.focused(), Some(COMPOSER_EDITOR_ID));
+        assert!(
+            !host.focus_visible_for_modality(),
+            "closing shortcut overlay after pointer interaction must not force keyboard focus ring"
+        );
+
+        // Keyboard flow: keyboard focus on search field -> Esc close preserves true!
+        ShortcutLayer::open(&mut host, AgentLocale::En, true);
+        assert!(host.focus(Some(SHORTCUT_SEARCH), true));
+        assert_eq!(host.focused(), Some(SHORTCUT_SEARCH));
+        assert!(host.focus_visible_for_modality());
+        ShortcutLayer::close(&mut host, true);
+        assert_eq!(host.focused(), Some(COMPOSER_EDITOR_ID));
+        assert!(
+            host.focus_visible_for_modality(),
+            "closing shortcut overlay after keyboard navigation preserves focus ring"
+        );
     }
 }

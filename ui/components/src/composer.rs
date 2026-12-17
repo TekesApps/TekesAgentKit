@@ -713,7 +713,7 @@ impl ComposerSurface {
         {
             self.restore_editor_focus = false;
             if host.focused().is_none() {
-                host.focus(Some(COMPOSER_EDITOR_ID), true);
+                host.focus_preserving_modality(Some(COMPOSER_EDITOR_ID));
             }
         }
     }
@@ -740,7 +740,8 @@ impl ComposerSurface {
                 .with_viewport(viewport)
                 .with_label(self.locale.composer_label())
                 .with_placeholder(placeholder)
-                .with_submit_policy(TextSubmitPolicy::Enter);
+                .with_submit_policy(TextSubmitPolicy::Enter)
+                .with_delegate_focus_ring(true);
             field.select_source_range(selection.0, selection.1);
             Content::new(COMPOSER_EDITOR_ID, field)
         } else {
@@ -1301,6 +1302,7 @@ impl ComposerSurface {
             if can_cancel {
                 if stop_changed {
                     let label = self.locale.text("Stop", "停止");
+                    send.set_variant(ButtonVariant::DestructiveSolid);
                     send.set_contents(plain_icon(COMPOSER_SEND_ICON_ID, "tekes-stop"));
                     send.set_accessible_name(Some(label.to_owned()));
                     send.set_help(Some(label.to_owned()));
@@ -1309,6 +1311,7 @@ impl ComposerSurface {
             } else {
                 if stop_changed {
                     let label = self.locale.text("Send", "发送");
+                    send.set_variant(ButtonVariant::Primary);
                     send.set_contents(plain_icon(COMPOSER_SEND_ICON_ID, "tekes-send"));
                     send.set_accessible_name(Some(label.to_owned()));
                     send.set_help(Some(label.to_owned()));
@@ -1787,7 +1790,7 @@ mod tests {
             .expect("composer editor");
         assert!(editor.delegates_focus_ring());
 
-        let mut running_snapshot = snapshot;
+        let mut running_snapshot = snapshot.clone();
         running_snapshot.run = Some(RunPresentation {
             scope: RunScope::main("local", "sess-1"),
             connection_epoch: 1,
@@ -1809,6 +1812,11 @@ mod tests {
             read_only_reason: None,
         });
         surface.sync(&mut host, &running_snapshot, ResponsiveWidthMode::Expanded);
+        let stop_btn = host
+            .get(COMPOSER_SEND_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("stop button");
+        assert_eq!(stop_btn.variant(), ButtonVariant::DestructiveSolid);
         let (_, running_text) = render_host(&mut host, 920.0, 320.0);
         assert!(
             running_text
@@ -1816,6 +1824,13 @@ mod tests {
                 .iter()
                 .any(|name| name == "tekes-stop")
         );
+
+        surface.sync(&mut host, &snapshot, ResponsiveWidthMode::Expanded);
+        let resumed_send_btn = host
+            .get(COMPOSER_SEND_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("resumed send button");
+        assert_eq!(resumed_send_btn.variant(), ButtonVariant::Primary);
     }
 
     #[test]

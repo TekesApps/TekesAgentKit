@@ -1586,6 +1586,8 @@ impl TranscriptSurface {
                 let mut btn = Button::new(choice.label.clone());
                 btn.set_variant(if choice.id == "allow" || choice.id == "option-0" {
                     ButtonVariant::Primary
+                } else if choice.id == "deny" || choice.id == "reject" {
+                    ButtonVariant::Destructive
                 } else {
                     ButtonVariant::Secondary
                 });
@@ -2999,5 +3001,51 @@ mod tests {
             .collect();
         assert!(!info_notices.is_empty());
         assert!(info_notices.iter().any(|m| m.contains("没有匹配")));
+    }
+
+    #[test]
+    fn approval_deny_and_reject_map_to_destructive_and_allow_to_primary() {
+        let snapshot = base_snapshot();
+        let scope = RunScope::main("local", "sess-1");
+        let mut prompt = ActionablePrompt::read(
+            scope.clone(),
+            serde_json::json!({
+                "id": "a1",
+                "sessionId": scope.session_id,
+                "revision": 1,
+                "kind": "approval",
+                "payload": {
+                    "approvalId": "ap-1",
+                    "toolName": "bash",
+                    "reason": "Run command"
+                }
+            }),
+        )
+        .unwrap();
+        let mut reject_prompt = prompt.clone();
+        reject_prompt.choices[0].id = "reject".to_owned();
+        reject_prompt.choices[0].label = "Reject".to_owned();
+        prompt.choices.push(reject_prompt.choices[0].clone());
+
+        let mut surface = TranscriptSurface::localized(AgentLocale::En);
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        surface.sync(
+            &mut host,
+            &snapshot,
+            &[prompt],
+            ResponsiveWidthMode::Expanded,
+        );
+
+        let mut all_ids = Vec::new();
+        collect_components(&host, TRANSCRIPT_ROOT_ID, &mut all_ids);
+        let variants: Vec<(String, ButtonVariant)> = all_ids
+            .iter()
+            .filter_map(|id| host.get(*id)?.component::<Button>())
+            .map(|b| (b.label().to_owned(), b.variant()))
+            .collect();
+        assert!(variants.contains(&("Deny".to_owned(), ButtonVariant::Destructive)));
+        assert!(variants.contains(&("Reject".to_owned(), ButtonVariant::Destructive)));
+        assert!(variants.contains(&("Allow once".to_owned(), ButtonVariant::Primary)));
     }
 }

@@ -726,7 +726,7 @@ pub(crate) mod ui_helpers {
                 .or_else(|| palette.color("surface-2"))
                 .or_else(|| palette.color("surface-1"))
                 .or_else(|| palette.color("surface-0"))
-                .unwrap_or_else(|| tekes_ui_tokens::Rgba::new(0.94, 0.94, 0.96, 1.0));
+                .unwrap_or_else(|| tekes_ui_tokens::Rgba::new(0.94, 0.94, 0.94, 1.0));
             scene.push_quad(Quad::new(frame, fill).with_corner_radius(self.corner_radius));
         }
     }
@@ -965,10 +965,10 @@ pub(crate) mod ui_helpers {
                 .color("surface-2")
                 .or_else(|| palette.color("surface-panel"))
                 .or_else(|| palette.color("surface-1"))
-                .unwrap_or_else(|| tekes_ui_tokens::Rgba::new(0.95, 0.95, 0.96, 1.0));
+                .unwrap_or_else(|| tekes_ui_tokens::Rgba::new(0.96, 0.96, 0.96, 1.0));
             let border = palette
                 .color("separator")
-                .unwrap_or_else(|| tekes_ui_tokens::Rgba::new(0.82, 0.82, 0.84, 1.0));
+                .unwrap_or_else(|| tekes_ui_tokens::Rgba::new(0.84, 0.84, 0.84, 1.0));
             let accent = palette
                 .color("secondary-text")
                 .map(|c| tekes_ui_tokens::Rgba::new(c.r, c.g, c.b, 0.35))

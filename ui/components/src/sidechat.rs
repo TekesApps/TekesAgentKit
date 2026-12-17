@@ -60,7 +60,7 @@ impl SideChatSurface {
         let error = Content::new(SIDECHAT_ERROR_ID, secondary_text(""));
 
         let mut create_btn = Button::new("New SideChat");
-        create_btn.set_variant(ButtonVariant::Panel);
+        create_btn.set_variant(ButtonVariant::Secondary);
         let create = Content::new(SIDECHAT_CREATE_BTN_ID, create_btn);
 
         let mut close_btn = Button::new("Close");
@@ -97,7 +97,8 @@ impl SideChatSurface {
             ScrollContent::new(ScrollArea::default(), rich),
         );
 
-        let mut field = TextFieldContent::new("SideChat 独立输入", "");
+        let mut field =
+            TextFieldContent::new("SideChat 独立输入", "").with_delegate_focus_ring(true);
         field.set_surface_presentation(TextSurfacePresentation::Content);
         field.show_metadata = false;
         field.viewport = TextViewport::Grow {
