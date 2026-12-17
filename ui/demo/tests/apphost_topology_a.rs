@@ -35,6 +35,13 @@ fn topology_a_assembles_nav_focus_others_list_swap_and_gpu_pngs() {
         state.navigation_toolbar_presenter_id(),
         Some("agent-sidebar")
     );
+    state.toggle_nav_bar().unwrap();
+    assert_eq!(state.navigation_toolbar_presenter_id(), Some("agent-run"));
+    state.toggle_nav_bar().unwrap();
+    assert_eq!(
+        state.navigation_toolbar_presenter_id(),
+        Some("agent-sidebar")
+    );
     assert!(
         state
             .tabs()
