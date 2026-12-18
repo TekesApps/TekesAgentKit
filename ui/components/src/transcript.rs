@@ -1330,7 +1330,7 @@ impl TranscriptSurface {
             btn.set_toolbar_icon_slot(true);
             let row =
                 StackContent::horizontal(0.0, vec![Content::new(TRANSCRIPT_LATEST_BTN_ID, btn)])
-                    .into_content_with_distribution(ComponentId(139), MainAxisDistribution::End);
+                    .into_content_with_distribution(ComponentId(139), MainAxisDistribution::Center);
             let aligned = CenteredColumn::content(TRANSCRIPT_LATEST_COLUMN_ID, row);
             replace_stack_children(host, TRANSCRIPT_LATEST_SLOT_ID, vec![aligned]);
         }
@@ -3047,5 +3047,93 @@ mod tests {
         assert!(variants.contains(&("Deny".to_owned(), ButtonVariant::Destructive)));
         assert!(variants.contains(&("Reject".to_owned(), ButtonVariant::Destructive)));
         assert!(variants.contains(&("Allow once".to_owned(), ButtonVariant::Primary)));
+    }
+
+    #[test]
+    fn jump_to_latest_button_is_horizontally_centered() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "completed", None, None));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "Hello",
+        ));
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 800.0, 600.0);
+        TranscriptSurface::stop_following(&mut host);
+        surface.sync_jump_pill(&mut host);
+        render_host(&mut host, 800.0, 600.0);
+
+        let btn_frame = host
+            .get(TRANSCRIPT_LATEST_BTN_ID)
+            .expect("jump to latest button mounted")
+            .frame();
+        assert!(
+            btn_frame.size.width > 0.0 && btn_frame.size.height > 0.0,
+            "jump to latest button should have non-zero size: {btn_frame:?}"
+        );
+        assert!(
+            (btn_frame.center().x - 400.0).abs() <= 1.0,
+            "jump to latest button center X should align with 400.0pt, got {}",
+            btn_frame.center().x
+        );
+    }
+
+    #[test]
+    fn transcript_strips_inline_markdown_including_cjk() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "completed", None, None));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "日本的首都是**东京**。\n\n- 常被混淆为首都的**纽约**是美国最大城市\n- *斜体*与~~删除~~",
+        ));
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        let rich_id = *surface
+            .turn_rich_ids
+            .values()
+            .next()
+            .expect("assistant rich content mounted");
+        let rich = host
+            .get(rich_id)
+            .and_then(|c| c.component::<RichContent>())
+            .expect("RichContent component");
+        let plain = rich.document().text();
+        assert!(
+            plain.contains("日本的首都是东京。"),
+            "expected stripped CJK bold, got: {plain:?}"
+        );
+        assert!(
+            plain.contains("常被混淆为首都的纽约是美国最大城市"),
+            "expected stripped CJK bold in bullet, got: {plain:?}"
+        );
+        assert!(
+            plain.contains("斜体与删除"),
+            "expected stripped CJK italic/strike, got: {plain:?}"
+        );
+        assert!(!plain.contains("**"), "unexpected raw ** in: {plain:?}");
+        assert!(
+            !plain.contains("*斜体*"),
+            "unexpected raw *斜体* in: {plain:?}"
+        );
+        assert!(!plain.contains("~~"), "unexpected raw ~~ in: {plain:?}");
     }
 }
