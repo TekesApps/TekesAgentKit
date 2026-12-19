@@ -26,9 +26,9 @@ use tekes_ui_controls::{
         AccessibilityAction, BannerContent, Button, Component, ComponentId, Content,
         ContentActionKind, ContentActionPayload, ContentActionRecord, ContentEvent, ContentHost,
         ContentResponse, ContentRole, ContentSemantics, ContentTheme, CurveSubtreeCapability,
-        EmptyStateContent, ImageContent, ImageSemantics, RichContent, RichDocument, ScrollContent,
-        SearchCommandKind, SearchFieldContent, StackContent, TextContent, TextFieldContent,
-        TextViewport,
+        EmptyStateContent, HoverRevealContent, ImageContent, ImageSemantics, RichContent,
+        RichDocument, ScrollContent, SearchCommandKind, SearchFieldContent, StackContent,
+        TextContent, TextFieldContent, TextViewport,
     },
     extended::{Banner, EmptyState, NoticeTone},
     layout::{Insets, MeasuredChild},
@@ -757,7 +757,6 @@ impl TranscriptSurface {
             );
             let row = StackContent::horizontal(0.0, vec![bubble])
                 .into_content_with_distribution(ComponentId(base + 1), MainAxisDistribution::End);
-            children.push(row);
 
             let mut input_actions = Vec::new();
             let time_label = if turn.is_input_pending {
@@ -802,7 +801,10 @@ impl TranscriptSurface {
                         ComponentId(base + 20),
                         MainAxisDistribution::End,
                     );
-            children.push(input_footnote_row);
+            children.push(Content::new(
+                ComponentId(base + 26),
+                HoverRevealContent::new(row, input_footnote_row, 2.0),
+            ));
         }
 
         if !turn.attachments.is_empty() {
@@ -1062,6 +1064,7 @@ impl TranscriptSurface {
             }
         }
 
+        let mut assistant_rich: Option<Content> = None;
         if !turn.assistant_markdown.is_empty() {
             self.rich_doc_revision = self.rich_doc_revision.saturating_add(1).max(1);
             let rich_id = ComponentId(base + 16);
@@ -1074,7 +1077,11 @@ impl TranscriptSurface {
             .expect("valid turn RichContent")
             .with_markdown_preferences();
             self.turn_rich_ids.insert(turn.turn_key.clone(), rich_id);
-            children.push(Content::new(rich_id, rich));
+            if turn.is_settled_output {
+                assistant_rich = Some(Content::new(rich_id, rich));
+            } else {
+                children.push(Content::new(rich_id, rich));
+            }
         }
 
         if let Some(err) = &turn.error_text {
@@ -1199,7 +1206,27 @@ impl TranscriptSurface {
                 row_id,
                 StackContent::horizontal(Spacing::Tight.value(), row_items),
             );
-            children.push(footnote_row);
+            if let Some(rich_node) = assistant_rich {
+                let wrap = Content::new(
+                    ComponentId(base + 40),
+                    HoverRevealContent::new(rich_node, footnote_row, 2.0),
+                );
+                let insert_at = if turn.error_text.is_some() || turn.info_text.is_some() {
+                    children.len().saturating_sub(1)
+                } else {
+                    children.len()
+                };
+                children.insert(insert_at, wrap);
+            } else {
+                let placeholder = Content::new(
+                    ComponentId(base + 41),
+                    StackContent::vertical(0.0, Vec::new()),
+                );
+                children.push(Content::new(
+                    ComponentId(base + 40),
+                    HoverRevealContent::new(placeholder, footnote_row, 0.0),
+                ));
+            }
         }
 
         if !footnote_ids.is_empty() {
@@ -3018,6 +3045,10 @@ mod tests {
             for child in accent.children() {
                 collect_components(host, child.id(), out);
             }
+        } else if let Some(hover) = node.component::<HoverRevealContent>() {
+            for child in hover.children() {
+                collect_components(host, child.id(), out);
+            }
         }
     }
 
@@ -3631,5 +3662,130 @@ mod tests {
             .and_then(|n| n.component::<TextContent>())
             .expect("pending input caption");
         assert_eq!(pending_time.text(), "Unread");
+    }
+
+    #[test]
+    fn hover_only_footnotes_use_tight_gap_and_expose_text_and_link_cursors() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        let ts = 1_797_648_000_000.0;
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "completed", Some(ts), Some(ts + 4_000.0)));
+        snapshot.transcript.items.push(make_item(
+            "u1",
+            "t1",
+            TranscriptItemKind::User,
+            "check hotel sites",
+        ));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "Try jalan.net and Booking.com",
+        ));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+
+        let mut text = crate::test_support::StubTextRenderer::default();
+        let bounds = Rect::new(0.0, 0.0, 720.0, 500.0);
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            bounds,
+            bounds,
+            tekes_ui_tokens::Theme::LIGHT.into(),
+        )
+        .expect("render transcript");
+
+        let slot = surface.turn_key_to_slot["t1"];
+        let base = TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE;
+        let input_wrap_id = ComponentId(base + 26);
+        let output_wrap_id = ComponentId(base + 40);
+
+        // Footnotes start hidden with tight 2pt spacing.
+        let input_wrap = host
+            .get(input_wrap_id)
+            .and_then(|n| n.component::<HoverRevealContent>())
+            .expect("input HoverRevealContent");
+        assert!(!input_wrap.is_hovered());
+        assert_eq!(input_wrap.gap(), 2.0);
+        let output_wrap = host
+            .get(output_wrap_id)
+            .and_then(|n| n.component::<HoverRevealContent>())
+            .expect("output HoverRevealContent");
+        assert!(!output_wrap.is_hovered());
+        assert_eq!(output_wrap.gap(), 2.0);
+        let output_frame_before = host.get(output_wrap_id).unwrap().frame();
+
+        // Hovering user bubble reveals input footnote; hovering assistant text reveals output footnote.
+        let bubble_center = host.get(ComponentId(base + 2)).unwrap().frame().center();
+        let _ = host.event(&ContentEvent::PointerMove(bubble_center));
+        assert!(
+            host.get(input_wrap_id)
+                .unwrap()
+                .component::<HoverRevealContent>()
+                .unwrap()
+                .is_hovered()
+        );
+        assert!(
+            !host
+                .get(output_wrap_id)
+                .unwrap()
+                .component::<HoverRevealContent>()
+                .unwrap()
+                .is_hovered()
+        );
+
+        let rich_center = host.get(ComponentId(base + 16)).unwrap().frame().center();
+        let _ = host.event(&ContentEvent::PointerMove(rich_center));
+        assert!(
+            host.get(output_wrap_id)
+                .unwrap()
+                .component::<HoverRevealContent>()
+                .unwrap()
+                .is_hovered()
+        );
+        assert_eq!(
+            host.get(output_wrap_id).unwrap().frame(),
+            output_frame_before,
+            "hover reveal must not shift layout height"
+        );
+
+        // Moving away hides both footnotes.
+        let _ = host.event(&ContentEvent::PointerMove(tekes_ui_scene::Point::new(
+            710.0, 490.0,
+        )));
+        assert!(
+            !host
+                .get(input_wrap_id)
+                .unwrap()
+                .component::<HoverRevealContent>()
+                .unwrap()
+                .is_hovered()
+        );
+        assert!(
+            !host
+                .get(output_wrap_id)
+                .unwrap()
+                .component::<HoverRevealContent>()
+                .unwrap()
+                .is_hovered()
+        );
+
+        // Text and link cursor regions are exposed from Transcript RichContent.
+        let text_regions = host.text_cursor_regions();
+        assert!(
+            !text_regions.is_empty(),
+            "Transcript RichContent must expose IBeam regions"
+        );
+        let hand_regions = host.pointer_hand_cursor_regions();
+        assert!(
+            !hand_regions.is_empty(),
+            "Transcript autolinks must expose PointingHand regions"
+        );
     }
 }
