@@ -12,6 +12,8 @@ use crate::ui_helpers::{
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+use tekes_agent_contract::SessionMessageFeedbackRating;
 use tekes_agent_presentation::{
     ActionablePrompt, ConnectionPhase, RunPhase, RunScope, RunSnapshot,
     TranscriptAttachmentDisplayItem, TranscriptBlockContent, TranscriptDocument, TranscriptItem,
@@ -26,9 +28,10 @@ use tekes_ui_controls::{
         AccessibilityAction, BannerContent, Button, Component, ComponentId, Content,
         ContentActionKind, ContentActionPayload, ContentActionRecord, ContentEvent, ContentHost,
         ContentResponse, ContentRole, ContentSemantics, ContentTheme, CurveSubtreeCapability,
-        EmptyStateContent, HoverRevealContent, ImageContent, ImageSemantics, RichContent,
-        RichDocument, ScrollContent, SearchCommandKind, SearchFieldContent, StackContent,
-        TextContent, TextFieldContent, TextViewport,
+        EmptyStateContent, FloatingOverlayContent, FloatingSurface, HoverRevealContent,
+        IconContent, ImageContent, ImageSemantics, OverlayAnchor, RichContent, RichDocument,
+        ScrollContent, SearchCommandKind, SearchFieldContent, StackContent, TextContent,
+        TextFieldContent, TextViewport,
     },
     extended::{Banner, EmptyState, NoticeTone},
     layout::{Insets, MeasuredChild},
@@ -412,6 +415,8 @@ struct TurnRenderModel {
     show_thinking: bool,
     is_settled_output: bool,
     is_latest_settled: bool,
+    can_feedback: bool,
+    can_fork: bool,
 }
 
 impl TurnRenderModel {
@@ -497,6 +502,13 @@ pub struct TranscriptSurface {
     turn_tool_action_ids: BTreeMap<String, Vec<ComponentId>>,
     footnote_actions: BTreeMap<ComponentId, FootnoteAction>,
     turn_footnote_ids: BTreeMap<String, Vec<ComponentId>>,
+    copy_button_icons: BTreeMap<ComponentId, ComponentId>,
+    copied_button: Option<(ComponentId, Instant)>,
+    turn_feedback_controls: BTreeMap<String, (ComponentId, ComponentId, ComponentId, ComponentId)>,
+    turn_feedback_ratings: BTreeMap<String, SessionMessageFeedbackRating>,
+    can_feedback: bool,
+    can_fork: bool,
+    feedback_eligible_turns: Option<BTreeSet<String>>,
     expanded_activity_turns: BTreeSet<String>,
     default_expand_thinking: bool,
     show_reasoning: bool,
@@ -551,6 +563,13 @@ impl TranscriptSurface {
             turn_tool_action_ids: BTreeMap::new(),
             footnote_actions: BTreeMap::new(),
             turn_footnote_ids: BTreeMap::new(),
+            copy_button_icons: BTreeMap::new(),
+            copied_button: None,
+            turn_feedback_controls: BTreeMap::new(),
+            turn_feedback_ratings: BTreeMap::new(),
+            can_feedback: true,
+            can_fork: true,
+            feedback_eligible_turns: None,
             expanded_activity_turns: BTreeSet::new(),
             default_expand_thinking: false,
             show_reasoning: true,
@@ -589,6 +608,137 @@ impl TranscriptSurface {
 
     pub fn set_can_reconnect(&mut self, can: bool) {
         self.can_reconnect = can;
+    }
+
+    pub fn set_can_feedback(&mut self, can: bool) {
+        self.can_feedback = can;
+    }
+
+    pub fn set_can_fork(&mut self, can: bool) {
+        self.can_fork = can;
+    }
+
+    pub fn set_feedback_eligible_turns(&mut self, eligible: Option<BTreeSet<String>>) {
+        self.feedback_eligible_turns = eligible;
+    }
+
+    fn apply_turn_feedback_rating(
+        &self,
+        host: &mut ContentHost,
+        turn_key: &str,
+        rating: Option<SessionMessageFeedbackRating>,
+    ) {
+        let Some(&(up_btn_id, up_icon_id, down_btn_id, down_icon_id)) =
+            self.turn_feedback_controls.get(turn_key)
+        else {
+            return;
+        };
+        let up_selected = rating == Some(SessionMessageFeedbackRating::Positive);
+        let down_selected = rating == Some(SessionMessageFeedbackRating::Negative);
+        if let Some(btn) = host
+            .get_mut(up_btn_id)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            btn.set_selected(up_selected);
+        }
+        if let Some(icon) = host
+            .get_mut(up_icon_id)
+            .and_then(|c| c.component_mut::<IconContent>())
+        {
+            let _ = icon.set_glyph(if up_selected {
+                "tekes-thumbs-up-fill"
+            } else {
+                "tekes-thumbs-up"
+            });
+        }
+        if let Some(btn) = host
+            .get_mut(down_btn_id)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            btn.set_selected(down_selected);
+        }
+        if let Some(icon) = host
+            .get_mut(down_icon_id)
+            .and_then(|c| c.component_mut::<IconContent>())
+        {
+            let _ = icon.set_glyph(if down_selected {
+                "tekes-thumbs-down-fill"
+            } else {
+                "tekes-thumbs-down"
+            });
+        }
+    }
+
+    pub fn sync_feedback_ratings(
+        &mut self,
+        host: &mut ContentHost,
+        ratings: BTreeMap<String, SessionMessageFeedbackRating>,
+    ) {
+        let mut changed_keys = Vec::new();
+        for (key, next) in &ratings {
+            if self.turn_feedback_ratings.get(key) != Some(next) {
+                changed_keys.push((key.clone(), Some(*next)));
+            }
+        }
+        for key in self.turn_feedback_ratings.keys() {
+            if !ratings.contains_key(key) {
+                changed_keys.push((key.clone(), None));
+            }
+        }
+        self.turn_feedback_ratings = ratings;
+        for (key, rating) in changed_keys {
+            self.apply_turn_feedback_rating(host, &key, rating);
+        }
+    }
+
+    fn set_copy_button_visual(
+        &self,
+        host: &mut ContentHost,
+        button_id: ComponentId,
+        confirmed: bool,
+    ) {
+        let icon_id = self.copy_button_icons.get(&button_id).copied();
+        let help = if confirmed {
+            self.locale.text("Copied", "已复制")
+        } else {
+            self.locale.text("Copy", "复制")
+        };
+        if let Some(btn) = host
+            .get_mut(button_id)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            btn.set_help(Some(help.to_owned()));
+        }
+        if let Some(icon_id) = icon_id
+            && let Some(icon) = host
+                .get_mut(icon_id)
+                .and_then(|c| c.component_mut::<IconContent>())
+        {
+            let _ = icon.set_glyph(if confirmed {
+                "tekes-confirm"
+            } else {
+                "tekes-copy"
+            });
+        }
+    }
+
+    pub fn mark_copy_confirmed(&mut self, host: &mut ContentHost, button_id: ComponentId) {
+        if let Some((prev_id, _)) = self.copied_button.take()
+            && prev_id != button_id
+        {
+            self.set_copy_button_visual(host, prev_id, false);
+        }
+        self.set_copy_button_visual(host, button_id, true);
+        self.copied_button = Some((button_id, Instant::now()));
+    }
+
+    pub fn clear_expired_copy_confirmation(&mut self, host: &mut ContentHost) {
+        if let Some((button_id, at)) = self.copied_button
+            && at.elapsed() >= Duration::from_millis(1500)
+        {
+            self.set_copy_button_visual(host, button_id, false);
+            self.copied_button = None;
+        }
     }
 
     pub fn set_show_reasoning(&mut self, show: bool) {
@@ -645,18 +795,25 @@ impl TranscriptSurface {
                 )),
         );
 
-        let latest_slot = StackContent::horizontal(0.0, Vec::new()).into_content_with_padding(
+        let latest_slot = Content::new(
             TRANSCRIPT_LATEST_SLOT_ID,
-            Insets::new(0.0, CONVERSATION_GUTTER, 0.0, CONVERSATION_GUTTER),
+            StackContent::horizontal(0.0, Vec::new()),
+        );
+
+        let scroll_overlay = Content::new(
+            TRANSCRIPT_SCROLL_OVERLAY_ID,
+            FloatingOverlayContent::new(
+                scroll_content,
+                latest_slot,
+                OverlayAnchor::BottomCenter,
+                Insets::new(0.0, 0.0, Spacing::Regular.value(), 0.0),
+            ),
         );
 
         Content::new(
             TRANSCRIPT_ROOT_ID,
-            StackContent::vertical(
-                Spacing::Tight.value(),
-                vec![search_row, scroll_content, latest_slot],
-            )
-            .with_flexible_child(TRANSCRIPT_SCROLL_ID),
+            StackContent::vertical(Spacing::Tight.value(), vec![search_row, scroll_overlay])
+                .with_flexible_child(TRANSCRIPT_SCROLL_OVERLAY_ID),
         )
         .with_surface("canvas")
         .expect("canvas surface is declared")
@@ -730,8 +887,13 @@ impl TranscriptSurface {
         if let Some(footnote_ids) = self.turn_footnote_ids.remove(turn_key) {
             for id in footnote_ids {
                 self.footnote_actions.remove(&id);
+                self.copy_button_icons.remove(&id);
+                if self.copied_button.is_some_and(|(cid, _)| cid == id) {
+                    self.copied_button = None;
+                }
             }
         }
+        self.turn_feedback_controls.remove(turn_key);
         self.turn_rich_ids.remove(turn_key);
     }
 
@@ -782,18 +944,32 @@ impl TranscriptSurface {
                 },
             );
             footnote_ids.push(edit_id);
-            input_actions.push(Content::new(edit_id, edit_btn));
+            input_actions.push(Content::new(edit_id, edit_btn).preserving_focus());
 
             let copy_input_id = ComponentId(base + 24);
+            let copy_input_icon_id = ComponentId(base + 25);
+            let copy_input_confirmed = self.copied_button.is_some_and(|(id, at)| {
+                id == copy_input_id && at.elapsed() < Duration::from_millis(1500)
+            });
             let copy_input_btn = icon_button(
-                ComponentId(base + 25),
-                "tekes-copy",
-                self.locale.text("Copy", "复制"),
+                copy_input_icon_id,
+                if copy_input_confirmed {
+                    "tekes-confirm"
+                } else {
+                    "tekes-copy"
+                },
+                if copy_input_confirmed {
+                    self.locale.text("Copied", "已复制")
+                } else {
+                    self.locale.text("Copy", "复制")
+                },
             );
+            self.copy_button_icons
+                .insert(copy_input_id, copy_input_icon_id);
             self.footnote_actions
                 .insert(copy_input_id, FootnoteAction::Copy(turn.user_text.clone()));
             footnote_ids.push(copy_input_id);
-            input_actions.push(Content::new(copy_input_id, copy_input_btn));
+            input_actions.push(Content::new(copy_input_id, copy_input_btn).preserving_focus());
 
             let input_footnote_row =
                 StackContent::horizontal(Spacing::Tight.value(), input_actions)
@@ -1148,55 +1324,93 @@ impl TranscriptSurface {
                     ComponentId(base + 38),
                 )
             };
-            let copy_btn =
-                icon_button(copy_icon_id, "tekes-copy", self.locale.text("Copy", "复制"));
-            let up_btn = icon_button(
-                up_icon_id,
-                "tekes-thumbs-up",
-                self.locale.text("Good response", "赞成此回复"),
+            let copy_confirmed = self.copied_button.is_some_and(|(id, at)| {
+                id == copy_btn_id && at.elapsed() < Duration::from_millis(1500)
+            });
+            let copy_btn = icon_button(
+                copy_icon_id,
+                if copy_confirmed {
+                    "tekes-confirm"
+                } else {
+                    "tekes-copy"
+                },
+                if copy_confirmed {
+                    self.locale.text("Copied", "已复制")
+                } else {
+                    self.locale.text("Copy", "复制")
+                },
             );
-            let down_btn = icon_button(
-                down_icon_id,
-                "tekes-thumbs-down",
-                self.locale.text("Bad response", "不赞成此回复"),
-            );
-            let fork_btn = icon_button(
-                fork_icon_id,
-                "tekes-fork",
-                self.locale.text("Fork thread", "分叉对话"),
-            );
+            self.copy_button_icons.insert(copy_btn_id, copy_icon_id);
             self.footnote_actions.insert(
                 copy_btn_id,
                 FootnoteAction::Copy(turn.assistant_markdown.clone()),
             );
-            self.footnote_actions.insert(
-                up_btn_id,
-                FootnoteAction::Feedback {
-                    turn_key: turn.turn_key.clone(),
-                    positive: true,
-                },
-            );
-            self.footnote_actions.insert(
-                down_btn_id,
-                FootnoteAction::Feedback {
-                    turn_key: turn.turn_key.clone(),
-                    positive: false,
-                },
-            );
-            self.footnote_actions.insert(
-                fork_btn_id,
-                FootnoteAction::Fork {
-                    turn_key: turn.turn_key.clone(),
-                },
-            );
-            footnote_ids.extend([copy_btn_id, up_btn_id, down_btn_id, fork_btn_id]);
+            footnote_ids.push(copy_btn_id);
 
-            let mut row_items = vec![
-                Content::new(copy_btn_id, copy_btn),
-                Content::new(up_btn_id, up_btn),
-                Content::new(down_btn_id, down_btn),
-                Content::new(fork_btn_id, fork_btn),
-            ];
+            let mut row_items = vec![Content::new(copy_btn_id, copy_btn).preserving_focus()];
+
+            if turn.can_feedback {
+                let rating = self.turn_feedback_ratings.get(&turn.turn_key).copied();
+                let up_selected = rating == Some(SessionMessageFeedbackRating::Positive);
+                let down_selected = rating == Some(SessionMessageFeedbackRating::Negative);
+                let mut up_btn = icon_button(
+                    up_icon_id,
+                    if up_selected {
+                        "tekes-thumbs-up-fill"
+                    } else {
+                        "tekes-thumbs-up"
+                    },
+                    self.locale.text("Good response", "赞成此回复"),
+                );
+                up_btn.set_selected(up_selected);
+                let mut down_btn = icon_button(
+                    down_icon_id,
+                    if down_selected {
+                        "tekes-thumbs-down-fill"
+                    } else {
+                        "tekes-thumbs-down"
+                    },
+                    self.locale.text("Bad response", "不赞成此回复"),
+                );
+                down_btn.set_selected(down_selected);
+                self.footnote_actions.insert(
+                    up_btn_id,
+                    FootnoteAction::Feedback {
+                        turn_key: turn.turn_key.clone(),
+                        positive: true,
+                    },
+                );
+                self.footnote_actions.insert(
+                    down_btn_id,
+                    FootnoteAction::Feedback {
+                        turn_key: turn.turn_key.clone(),
+                        positive: false,
+                    },
+                );
+                self.turn_feedback_controls.insert(
+                    turn.turn_key.clone(),
+                    (up_btn_id, up_icon_id, down_btn_id, down_icon_id),
+                );
+                footnote_ids.extend([up_btn_id, down_btn_id]);
+                row_items.push(Content::new(up_btn_id, up_btn).preserving_focus());
+                row_items.push(Content::new(down_btn_id, down_btn).preserving_focus());
+            }
+
+            if turn.can_fork {
+                let fork_btn = icon_button(
+                    fork_icon_id,
+                    "tekes-fork",
+                    self.locale.text("Fork thread", "分叉对话"),
+                );
+                self.footnote_actions.insert(
+                    fork_btn_id,
+                    FootnoteAction::Fork {
+                        turn_key: turn.turn_key.clone(),
+                    },
+                );
+                footnote_ids.push(fork_btn_id);
+                row_items.push(Content::new(fork_btn_id, fork_btn).preserving_focus());
+            }
             if let Some(ended_at_ms) = turn.output_ended_at_ms
                 && let Some(ts) = format_day_clock_time(ended_at_ms, self.locale)
             {
@@ -1490,7 +1704,7 @@ impl TranscriptSurface {
         }
     }
 
-    fn sync_jump_pill(&mut self, host: &mut ContentHost) {
+    pub fn sync_jump_pill(&mut self, host: &mut ContentHost) {
         let following = Self::is_following_latest(host).unwrap_or(true);
         if following == self.last_following {
             return;
@@ -1502,14 +1716,20 @@ impl TranscriptSurface {
             let label = self.locale.text("Jump to latest", "跳至最新消息");
             let mut btn = Button::new(plain_icon(TRANSCRIPT_LATEST_ICON_ID, "tekes-jump-bottom"))
                 .with_accessible_name(label)
-                .with_help(label);
-            btn.set_variant(ButtonVariant::Secondary);
+                .with_help(label)
+                .with_circular(true);
+            btn.set_variant(ButtonVariant::Quiet);
             btn.set_toolbar_icon_slot(true);
-            let row =
-                StackContent::horizontal(0.0, vec![Content::new(TRANSCRIPT_LATEST_BTN_ID, btn)])
-                    .into_content_with_distribution(ComponentId(139), MainAxisDistribution::Center);
-            let aligned = CenteredColumn::content(TRANSCRIPT_LATEST_COLUMN_ID, row);
-            replace_stack_children(host, TRANSCRIPT_LATEST_SLOT_ID, vec![aligned]);
+            let surface = Content::new(
+                TRANSCRIPT_LATEST_SURFACE_ID,
+                FloatingSurface::new(
+                    Content::new(TRANSCRIPT_LATEST_BTN_ID, btn).preserving_focus(),
+                )
+                .with_padding(Insets::ZERO)
+                .with_viewport_margin(0.0)
+                .with_circular(true),
+            );
+            replace_stack_children(host, TRANSCRIPT_LATEST_SLOT_ID, vec![surface]);
         }
     }
 
@@ -1579,6 +1799,12 @@ impl TranscriptSurface {
             {
                 a.preview = Some(preview.clone());
             }
+            turn.can_feedback = self.can_feedback
+                && self
+                    .feedback_eligible_turns
+                    .as_ref()
+                    .is_none_or(|eligible| eligible.contains(&turn.turn_key));
+            turn.can_fork = self.can_fork;
             let slot = self.slot_for_turn(&turn.turn_key);
             let expanded = self.default_expand_thinking
                 ^ self.expanded_activity_turns.contains(&turn.turn_key);
@@ -1662,9 +1888,8 @@ impl TranscriptSurface {
                 ));
             }
         }
-        let mut insert_contents = Vec::with_capacity(changed_indices.len());
         for &idx in &changed_indices {
-            let (turn, expanded) = &desired_sigs[&desired_keys[idx]];
+            let (turn, _) = &desired_sigs[&desired_keys[idx]];
             if self.mounted_turn_sigs.contains_key(&turn.turn_key) {
                 self.release_turn_metadata(&turn.turn_key);
                 let slot = self.slot_for_turn(&turn.turn_key);
@@ -1672,6 +1897,10 @@ impl TranscriptSurface {
                     TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE,
                 ));
             }
+        }
+        let mut insert_contents = Vec::with_capacity(changed_indices.len());
+        for &idx in &changed_indices {
+            let (turn, expanded) = &desired_sigs[&desired_keys[idx]];
             insert_contents.push(self.build_turn_content(dest_key, turn, *expanded));
         }
 
@@ -1859,27 +2088,36 @@ impl TranscriptSurface {
                     }
                     continue;
                 }
-                if let Some(action) = self.footnote_actions.get(&record.action.target) {
+                if let Some(action) = self.footnote_actions.get(&record.action.target).cloned() {
                     match action {
                         FootnoteAction::Copy(text) => {
-                            out.push(TranscriptIntent::CopyText(text.clone()));
+                            self.mark_copy_confirmed(host, record.action.target);
+                            out.push(TranscriptIntent::CopyText(text));
                         }
                         FootnoteAction::EditInput { turn_key, text } => {
-                            out.push(TranscriptIntent::EditInput {
-                                turn_key: turn_key.clone(),
-                                text: text.clone(),
-                            });
+                            out.push(TranscriptIntent::EditInput { turn_key, text });
                         }
                         FootnoteAction::Feedback { turn_key, positive } => {
-                            out.push(TranscriptIntent::FeedbackTurn {
-                                turn_key: turn_key.clone(),
-                                positive: *positive,
-                            });
+                            let target_rating = if positive {
+                                SessionMessageFeedbackRating::Positive
+                            } else {
+                                SessionMessageFeedbackRating::Negative
+                            };
+                            let next = if self.turn_feedback_ratings.get(&turn_key)
+                                == Some(&target_rating)
+                            {
+                                self.turn_feedback_ratings.remove(&turn_key);
+                                None
+                            } else {
+                                self.turn_feedback_ratings
+                                    .insert(turn_key.clone(), target_rating);
+                                Some(target_rating)
+                            };
+                            self.apply_turn_feedback_rating(host, &turn_key, next);
+                            out.push(TranscriptIntent::FeedbackTurn { turn_key, positive });
                         }
                         FootnoteAction::Fork { turn_key } => {
-                            out.push(TranscriptIntent::ForkTurn {
-                                turn_key: turn_key.clone(),
-                            });
+                            out.push(TranscriptIntent::ForkTurn { turn_key });
                         }
                     }
                     continue;
@@ -1902,7 +2140,10 @@ impl TranscriptSurface {
                     id if id == TRANSCRIPT_RECONNECT_BTN_ID => {
                         out.push(TranscriptIntent::Reconnect)
                     }
-                    id if id == TRANSCRIPT_COPY_BTN_ID => out.push(TranscriptIntent::CopyLatest),
+                    id if id == TRANSCRIPT_COPY_BTN_ID => {
+                        self.mark_copy_confirmed(host, TRANSCRIPT_COPY_BTN_ID);
+                        out.push(TranscriptIntent::CopyLatest);
+                    }
                     id if id == TRANSCRIPT_UP_BTN_ID => {
                         out.push(TranscriptIntent::FeedbackLatest { positive: true });
                     }
@@ -2576,6 +2817,8 @@ fn collect_turn_models(
                         show_thinking: false,
                         is_settled_output: false,
                         is_latest_settled: false,
+                        can_feedback: false,
+                        can_fork: false,
                     });
                 }
                 TranscriptItemKind::Error => {
@@ -2597,6 +2840,8 @@ fn collect_turn_models(
                             show_thinking: false,
                             is_settled_output: false,
                             is_latest_settled: false,
+                            can_feedback: false,
+                            can_fork: false,
                         }
                     });
                     entry.error_text = Some(item.text.clone());
@@ -2620,6 +2865,8 @@ fn collect_turn_models(
                             show_thinking: false,
                             is_settled_output: false,
                             is_latest_settled: false,
+                            can_feedback: false,
+                            can_fork: false,
                         }
                     });
                     if show_reasoning {
@@ -2665,6 +2912,8 @@ fn collect_turn_models(
                 show_thinking: false,
                 is_settled_output: false,
                 is_latest_settled: false,
+                can_feedback: false,
+                can_fork: false,
             });
         }
         return fallback_turns;
@@ -2691,6 +2940,8 @@ fn collect_turn_models(
             show_thinking: false,
             is_settled_output: false,
             is_latest_settled: false,
+            can_feedback: false,
+            can_fork: false,
         });
     }
 
@@ -2894,6 +3145,8 @@ fn collect_turn_models(
             show_thinking,
             is_settled_output,
             is_latest_settled: false,
+            can_feedback: false,
+            can_fork: false,
         });
     }
 
@@ -2926,6 +3179,8 @@ fn collect_turn_models(
             show_thinking: false,
             is_settled_output: false,
             is_latest_settled: false,
+            can_feedback: false,
+            can_fork: false,
         });
     }
 
@@ -3049,6 +3304,12 @@ mod tests {
             for child in hover.children() {
                 collect_components(host, child.id(), out);
             }
+        } else if let Some(overlay) = node.component::<FloatingOverlayContent>() {
+            for child in overlay.children() {
+                collect_components(host, child.id(), out);
+            }
+        } else if let Some(surface) = node.component::<FloatingSurface>() {
+            collect_components(host, surface.child().id(), out);
         }
     }
 
@@ -3183,7 +3444,13 @@ mod tests {
             .get(TRANSCRIPT_LATEST_BTN_ID)
             .and_then(|c| c.component::<Button>())
             .expect("jump to latest button");
-        assert_eq!(latest.variant(), ButtonVariant::Secondary);
+        assert_eq!(latest.variant(), ButtonVariant::Quiet);
+        assert!(latest.is_circular());
+        let surface = host
+            .get(TRANSCRIPT_LATEST_SURFACE_ID)
+            .and_then(|c| c.component::<FloatingSurface>())
+            .expect("floating jump surface");
+        assert!(surface.is_circular());
     }
 
     #[test]
@@ -3786,6 +4053,297 @@ mod tests {
         assert!(
             !hand_regions.is_empty(),
             "Transcript autolinks must expose PointingHand regions"
+        );
+    }
+
+    fn pointer_click(host: &mut ContentHost, point: tekes_ui_scene::Point) {
+        use tekes_ui_controls::composition::{PointerButton, PointerEvent, PointerPhase};
+        let _ = host.event(&ContentEvent::PointerMove(point));
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: point,
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: point,
+            phase: PointerPhase::Up,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+    }
+
+    #[test]
+    fn jump_to_latest_floats_circular_overlay_without_shrinking_scroll_and_forwards_wheel() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        let ts = 1_797_648_000_000.0;
+        for i in 0..20 {
+            let tid = format!("t{i}");
+            snapshot.transcript.turns.push(make_turn(
+                &tid,
+                "completed",
+                Some(ts),
+                Some(ts + 1_000.0),
+            ));
+            snapshot.transcript.items.push(make_item(
+                &format!("u{i}"),
+                &tid,
+                TranscriptItemKind::User,
+                &format!("prompt {i}"),
+            ));
+            snapshot.transcript.items.push(make_item(
+                &format!("a{i}"),
+                &tid,
+                TranscriptItemKind::Assistant,
+                &format!("reply line {i}\n\nmore detail {i}\n\neven more text {i}"),
+            ));
+        }
+
+        let bounds = Rect::new(0.0, 0.0, 720.0, 320.0);
+        let mut text = crate::test_support::StubTextRenderer::default();
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            bounds,
+            bounds,
+            tekes_ui_tokens::Theme::LIGHT.into(),
+        )
+        .expect("render following");
+        let scroll_frame_hidden = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame();
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_none());
+
+        // Scroll up to reveal the floating Jump-to-Latest disc.
+        TranscriptSurface::stop_following(&mut host);
+        let _ = host.event(&ContentEvent::Scroll {
+            position: scroll_frame_hidden.center(),
+            delta: tekes_ui_scene::Point::new(0.0, -240.0),
+            precise: true,
+            begin: false,
+            end: false,
+            momentum: false,
+            time: 0.0,
+        });
+        surface.sync_jump_pill(&mut host);
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            bounds,
+            bounds,
+            tekes_ui_tokens::Theme::LIGHT.into(),
+        )
+        .expect("render floating jump button");
+
+        let scroll_frame_shown = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame();
+        assert_eq!(
+            scroll_frame_shown, scroll_frame_hidden,
+            "floating Jump-to-Latest must not shrink transcript scroll viewport"
+        );
+        let btn_frame = host.get(TRANSCRIPT_LATEST_BTN_ID).unwrap().frame();
+        assert!(
+            (btn_frame.center().x - scroll_frame_shown.center().x).abs() <= 1.0,
+            "jump button must be centered horizontally: {btn_frame:?} vs {scroll_frame_shown:?}"
+        );
+        assert!(
+            (scroll_frame_shown.max_y() - btn_frame.max_y() - Spacing::Regular.value()).abs()
+                <= 1.0,
+            "jump button must sit 12pt above bottom edge: {btn_frame:?} vs {scroll_frame_shown:?}"
+        );
+        assert!(
+            host.get(TRANSCRIPT_LATEST_SURFACE_ID)
+                .and_then(|n| n.component::<FloatingSurface>())
+                .is_some_and(FloatingSurface::is_circular)
+        );
+        assert!(
+            host.get(TRANSCRIPT_LATEST_BTN_ID)
+                .and_then(|n| n.component::<Button>())
+                .is_some_and(Button::is_circular)
+        );
+
+        // Scroll wheel over the floating button passes through to ScrollContent.
+        let before_scroll = host
+            .get(TRANSCRIPT_SCROLL_ID)
+            .unwrap()
+            .component::<ScrollContent>()
+            .unwrap()
+            .offset()
+            .y;
+        let wheel = host.event(&ContentEvent::Scroll {
+            position: btn_frame.center(),
+            delta: tekes_ui_scene::Point::new(0.0, 48.0),
+            precise: true,
+            begin: false,
+            end: false,
+            momentum: false,
+            time: 0.0,
+        });
+        assert!(wheel.consumed);
+        let after_scroll = host
+            .get(TRANSCRIPT_SCROLL_ID)
+            .unwrap()
+            .component::<ScrollContent>()
+            .unwrap()
+            .offset()
+            .y;
+        assert!(after_scroll > before_scroll);
+
+        // Real pointer click follows latest and hides the floating overlay.
+        pointer_click(&mut host, btn_frame.center());
+        let records = host.drain_action_records();
+        let _ = surface.handle_actions(&mut host, &snapshot, &records);
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_none());
+    }
+
+    #[test]
+    fn footnote_buttons_activate_on_real_pointer_clicks_with_in_place_feedback_preserving_hover() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        let ts = 1_797_648_000_000.0;
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "completed", Some(ts), Some(ts + 2_000.0)));
+        snapshot
+            .transcript
+            .items
+            .push(make_item("u1", "t1", TranscriptItemKind::User, "hello"));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "first reply",
+        ));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+
+        let bounds = Rect::new(0.0, 0.0, 720.0, 500.0);
+        let mut text = crate::test_support::StubTextRenderer::default();
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            bounds,
+            bounds,
+            tekes_ui_tokens::Theme::LIGHT.into(),
+        )
+        .expect("render transcript");
+
+        let slot1 = surface.turn_key_to_slot["t1"];
+        let base1 = TRANSCRIPT_TURN_BASE + slot1 * TRANSCRIPT_TURN_STRIDE;
+        let output_wrap_id = ComponentId(base1 + 40);
+
+        // Hover output so footnote becomes visible, then click Copy.
+        let rich_center = host.get(ComponentId(base1 + 16)).unwrap().frame().center();
+        let _ = host.event(&ContentEvent::PointerMove(rich_center));
+        assert!(
+            host.get(output_wrap_id)
+                .unwrap()
+                .component::<HoverRevealContent>()
+                .unwrap()
+                .is_hovered()
+        );
+
+        let copy_center = host.get(TRANSCRIPT_COPY_BTN_ID).unwrap().frame().center();
+        pointer_click(&mut host, copy_center);
+        let records = host.drain_action_records();
+        let intents = surface.handle_actions(&mut host, &snapshot, &records);
+        assert_eq!(
+            intents,
+            vec![TranscriptIntent::CopyText("first reply".to_owned())]
+        );
+        assert_eq!(
+            host.get(TRANSCRIPT_COPY_ICON_ID)
+                .and_then(|n| n.component::<IconContent>())
+                .expect("copy icon")
+                .glyph()
+                .name,
+            "tekes-confirm"
+        );
+        assert!(
+            host.get(output_wrap_id)
+                .unwrap()
+                .component::<HoverRevealContent>()
+                .unwrap()
+                .is_hovered(),
+            "in-place copy confirmation must preserve hover state"
+        );
+
+        // Real pointer click on Thumbs Up switches icon and selected state in-place.
+        let up_center = host.get(TRANSCRIPT_UP_BTN_ID).unwrap().frame().center();
+        pointer_click(&mut host, up_center);
+        let records = host.drain_action_records();
+        let intents = surface.handle_actions(&mut host, &snapshot, &records);
+        assert_eq!(
+            intents,
+            vec![TranscriptIntent::FeedbackTurn {
+                turn_key: "t1".to_owned(),
+                positive: true,
+            }]
+        );
+        assert_eq!(
+            host.get(TRANSCRIPT_UP_ICON_ID)
+                .and_then(|n| n.component::<IconContent>())
+                .expect("up icon")
+                .glyph()
+                .name,
+            "tekes-thumbs-up-fill"
+        );
+        assert!(
+            host.get(TRANSCRIPT_UP_BTN_ID)
+                .and_then(|n| n.component::<Button>())
+                .expect("up button")
+                .is_selected()
+        );
+        assert!(
+            host.get(output_wrap_id)
+                .unwrap()
+                .component::<HoverRevealContent>()
+                .unwrap()
+                .is_hovered(),
+            "in-place feedback toggle must preserve hover state"
+        );
+
+        // Settling a second turn must release t1's singleton metadata before building t2
+        // so TRANSCRIPT_COPY_BTN_ID maps to t2's CopyText (not CopyLatest fallback).
+        snapshot.transcript.turns.push(make_turn(
+            "t2",
+            "completed",
+            Some(ts + 5_000.0),
+            Some(ts + 7_000.0),
+        ));
+        snapshot
+            .transcript
+            .items
+            .push(make_item("u2", "t2", TranscriptItemKind::User, "second"));
+        snapshot.transcript.items.push(make_item(
+            "a2",
+            "t2",
+            TranscriptItemKind::Assistant,
+            "second reply",
+        ));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        host.render(
+            &mut Scene::new(),
+            &mut text,
+            bounds,
+            bounds,
+            tekes_ui_tokens::Theme::LIGHT.into(),
+        )
+        .expect("render second turn");
+        let copy2_center = host.get(TRANSCRIPT_COPY_BTN_ID).unwrap().frame().center();
+        pointer_click(&mut host, copy2_center);
+        let records2 = host.drain_action_records();
+        let intents2 = surface.handle_actions(&mut host, &snapshot, &records2);
+        assert_eq!(
+            intents2,
+            vec![TranscriptIntent::CopyText("second reply".to_owned())]
         );
     }
 }

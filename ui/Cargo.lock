@@ -2365,8 +2365,8 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-app-host"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "anyhow",
  "resvg",
@@ -2389,8 +2389,8 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-app-protocol"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "serde",
  "serde_json",
@@ -2398,8 +2398,8 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-controls"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "resvg",
  "serde_json",
@@ -2416,8 +2416,8 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-design-export"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "serde_json",
  "sha2 0.11.3",
@@ -2425,13 +2425,13 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-icons"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 
 [[package]]
 name = "tekes-ui-macos-bridge"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "tekes-ui-controls",
  "tekes-ui-platform-macos",
@@ -2442,8 +2442,8 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-module-runtime"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "anyhow",
  "mach2",
@@ -2461,13 +2461,13 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-motion"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 
 [[package]]
 name = "tekes-ui-platform-macos"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "block2",
  "objc2",
@@ -2481,8 +2481,8 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-render"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2501,16 +2501,16 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-scene"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "tekes-ui-tokens",
 ]
 
 [[package]]
 name = "tekes-ui-settings"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "serde",
  "tekes-ui-controls",
@@ -2521,8 +2521,8 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-text"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -2534,8 +2534,8 @@ dependencies = [
 
 [[package]]
 name = "tekes-ui-tokens"
-version = "0.5.16"
-source = "git+https://github.com/TekesApps/TekesUI.git?rev=9c124057b372400683753ccc1347c1444990bb15#9c124057b372400683753ccc1347c1444990bb15"
+version = "0.5.17"
+source = "git+https://github.com/TekesApps/TekesUI.git?rev=e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a#e4e9b0acf27d0218946a5d27bfa15ac29c34eb3a"
 dependencies = [
  "serde_json",
  "tekes-ui-design-export",
