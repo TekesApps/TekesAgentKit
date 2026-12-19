@@ -19,10 +19,10 @@ use tekes_agent_presentation::{
 use tekes_ui_controls::{
     ButtonVariant, DraftRevision, ExternalSelection, ExternalUndo, ScrollArea,
     composition::{
-        BadgeContent, Button, Component, ComponentId, Content, ContentActionKind,
-        ContentActionPayload, ContentActionRecord, ContentActionSource, ContentHost, ContentRole,
-        DisclosureContent, KeyedSelectableListContent, ListDisplayUpdate, ListIntentKind,
-        ListRowDisplay, MenuContent, MenuEntry, MenuSelection, ScrollContent, SearchCommandKind,
+        Button, Component, ComponentId, Content, ContentActionKind, ContentActionPayload,
+        ContentActionRecord, ContentActionSource, ContentHost, ContentRole, DisclosureContent,
+        IconContent, KeyedSelectableListContent, ListDisplayUpdate, ListIntentKind, ListRowDisplay,
+        MenuContent, MenuEntry, MenuSelection, ScrollContent, SearchCommandKind,
         SearchFieldContent, SelectableListContent, StackContent, TextContent, TextFieldContent,
         TextSubmitPolicy,
     },
@@ -110,9 +110,11 @@ struct MountedGroup {
     group_stack_id: ComponentId,
     disc_id: ComponentId,
     trigger_id: ComponentId,
-    header_id: ComponentId,
     title_id: ComponentId,
-    count_id: ComponentId,
+    folder_icon_id: ComponentId,
+    is_folder: bool,
+    create_btn_id: ComponentId,
+    empty_btn_base: u64,
     list_id: ComponentId,
     empty_btn_id: ComponentId,
     list_menu_id: ComponentId,
@@ -460,18 +462,19 @@ impl SidebarSurface {
 
         let groups_stack = Content::new(
             SIDEBAR_GROUPS_STACK_ID,
-            StackContent::vertical(Spacing::Tight.value(), Vec::new()),
+            StackContent::vertical(Spacing::Relaxed.value(), Vec::new()),
         );
 
         let list_scroll = ScrollContent::new(ScrollArea::default(), groups_stack).scrollbar(true);
 
-        let settings_btn = icon_text_button(
+        let mut settings_btn = icon_text_button(
             ComponentId(624),
             SIDEBAR_SETTINGS_ICON_ID,
             ComponentId(625),
             "tekes-settings",
             self.locale.text("Settings", "设置"),
         );
+        settings_btn.set_fill_width(true);
 
         let context_menu = Content::new(
             SIDEBAR_CONTEXT_MENU_ID,
@@ -497,7 +500,9 @@ impl SidebarSurface {
             ],
         )
         .with_flexible_child(SIDEBAR_LIST_SCROLL_ID)
-        .into_content_with_padding(SIDEBAR_ROOT_ID, Insets::new(12.0, 12.0, 12.0, 12.0))
+        .into_content_with_padding(SIDEBAR_ROOT_ID, Insets::new(12.0, 10.0, 12.0, 10.0))
+        .with_surface("sidebar")
+        .expect("valid sidebar surface")
     }
 
     fn reorder_root_slots(host: &mut ContentHost) {
@@ -640,20 +645,45 @@ impl SidebarSurface {
         key
     }
 
-    fn icon_for(item: &SidebarSessionItem) -> &'static str {
-        if item.activity.status == "running" {
-            "tekes-progress"
-        } else if item.activity.status == "waitingForInput" {
-            "tekes-warning-fill"
-        } else if item.pinned {
-            "tekes-pinned"
+    fn leading_icon_for(
+        item: &SidebarSessionItem,
+        group_key: &SidebarGroupKey,
+    ) -> Option<&'static str> {
+        if item.kind == SidebarSessionKind::DurableFork {
+            Some("tekes-fork")
         } else if item.archived {
-            "tekes-archive"
-        } else if item.kind == SidebarSessionKind::DurableFork {
-            "tekes-fork"
+            Some("tekes-archive")
+        } else if item.pinned && *group_key != SidebarGroupKey::Pinned {
+            Some("tekes-pinned")
         } else {
-            "tekes-side-chat"
+            None
         }
+    }
+
+    fn status_icon_for(item: &SidebarSessionItem) -> Option<&'static str> {
+        match item.activity.status.as_str() {
+            "running" => Some("tekes-progress"),
+            "waitingForInput" => Some("tekes-warning-fill"),
+            "failed" | "error" => Some("tekes-error"),
+            _ => None,
+        }
+    }
+
+    fn build_empty_folder_cta(&self, group_label: &str, base: u64) -> Content {
+        let empty_btn_id = ComponentId(base + 9);
+        let empty_btn_stack_id = ComponentId(base + 13);
+        let empty_btn_icon_id = ComponentId(base + 14);
+        let empty_btn_text_id = ComponentId(base + 15);
+        let cta_label = self.locale.new_thread_in(group_label);
+        let mut cta_btn = icon_text_button(
+            empty_btn_stack_id,
+            empty_btn_icon_id,
+            empty_btn_text_id,
+            "tekes-new",
+            cta_label,
+        );
+        cta_btn.set_fill_width(true);
+        Content::new(empty_btn_id, cta_btn)
     }
 
     fn session_id_suffix(session_id: &str, len: usize) -> String {
@@ -846,9 +876,12 @@ impl SidebarSurface {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn row_content(
         key: ListItemKey,
-        icon_name: &str,
+        leading_icon: Option<&str>,
+        status_icon: Option<&str>,
+        is_folder_child: bool,
         title: String,
         endpoint_badge: Option<&str>,
         meta_line: Option<&str>,
@@ -862,19 +895,29 @@ impl SidebarSurface {
         let top_row_id = ComponentId(decor_base + 4);
         let meta_id = ComponentId(decor_base + 5);
         let snippet_id = ComponentId(decor_base + 6);
+        let status_icon_id = ComponentId(decor_base + 7);
 
         let display_title = Self::ellipsize_title(&title, if snippet.is_some() { 48 } else { 64 });
-        let mut top_children = vec![
-            plain_icon(icon_id, icon_name),
-            Content::new(title_id, TextContent::new(display_title)),
-        ];
+        let mut top_children = Vec::with_capacity(4);
+        if let Some(icon_name) = leading_icon {
+            top_children.push(plain_icon(icon_id, icon_name));
+        }
+        top_children.push(Content::new(title_id, TextContent::new(display_title)));
         if snippet.is_none()
             && let Some(badge) = endpoint_badge
         {
             top_children.push(Content::new(badge_id, caption_text(badge)));
         }
+        if let Some(status_name) = status_icon {
+            top_children.push(plain_icon(status_icon_id, status_name));
+        }
         let top_row = StackContent::horizontal(Spacing::Tight.value(), top_children)
             .with_flexible_child(title_id);
+        let left_indent = if is_folder_child && leading_icon.is_none() {
+            Insets::new(0.0, 0.0, 0.0, 22.0)
+        } else {
+            Insets::ZERO
+        };
 
         if let Some(snippet_text) = snippet {
             let mut lines = vec![Content::new(top_row_id, top_row)];
@@ -887,12 +930,10 @@ impl SidebarSurface {
                 snippet_id,
                 caption_text(snippet_text.to_owned()),
             ));
-            Content::new(
-                row_id,
-                StackContent::vertical(Spacing::Micro.value(), lines),
-            )
+            StackContent::vertical(Spacing::Micro.value(), lines)
+                .into_content_with_padding(row_id, left_indent)
         } else {
-            Content::new(row_id, top_row)
+            top_row.into_content_with_padding(row_id, left_indent)
         }
     }
 
@@ -1597,12 +1638,13 @@ impl SidebarSurface {
                     groups.iter().zip(group_display_titles.iter()).enumerate()
                 {
                     let group_label = self.locale.group_label(group);
+                    let is_folder = matches!(group.key, SidebarGroupKey::Folder(_));
                     let base = SIDEBAR_GROUP_DISC_BASE + (idx as u64) * 16;
                     let disc_id = ComponentId(base);
                     let trigger_id = ComponentId(base + 1);
                     let header_id = ComponentId(base + 2);
                     let title_id = ComponentId(base + 3);
-                    let count_id = ComponentId(base + 4);
+                    let folder_icon_id = ComponentId(base + 4);
                     let list_id = ComponentId(base + 5);
                     let list_menu_id = if idx == 0 {
                         SIDEBAR_CONTEXT_MENU_ID
@@ -1612,6 +1654,9 @@ impl SidebarSurface {
                     let group_stack_id = ComponentId(base + 7);
                     let disc_empty_body_id = ComponentId(base + 8);
                     let empty_btn_id = ComponentId(base + 9);
+                    let create_btn_id = ComponentId(base + 10);
+                    let create_icon_id = ComponentId(base + 11);
+                    let header_row_id = ComponentId(base + 12);
 
                     let default_archived = Self::default_group_archived(group);
                     if list_menu_id != SIDEBAR_CONTEXT_MENU_ID
@@ -1627,29 +1672,72 @@ impl SidebarSurface {
                             .insert(list_menu_id, default_archived);
                     }
 
-                    let mut header_children =
-                        vec![Content::new(title_id, caption_text(group_label))];
-                    if !group.items.is_empty() {
-                        header_children.push(Content::new(
-                            count_id,
-                            BadgeContent::decorative(group.items.len().to_string()),
-                        ));
-                    }
-                    let header = StackContent::horizontal(Spacing::Tight.value(), header_children)
+                    let disc_content = if is_folder {
+                        let folder_glyph = if group.collapsed {
+                            "tekes-folder"
+                        } else {
+                            "tekes-folder-open"
+                        };
+                        let header = StackContent::horizontal(
+                            Spacing::Tight.value(),
+                            vec![
+                                plain_icon(folder_icon_id, folder_glyph),
+                                Content::new(title_id, TextContent::new(group_label)),
+                            ],
+                        )
                         .with_flexible_child(title_id)
-                        .into_content_with_distribution(
-                            header_id,
-                            MainAxisDistribution::SpaceBetween,
-                        );
-
-                    let disc = DisclosureContent::new(
-                        trigger_id,
-                        header,
-                        Content::new(disc_empty_body_id, StackContent::vertical(0.0, Vec::new())),
-                        !group.collapsed,
-                    )
-                    .with_section_header_layout()
-                    .with_trigger_focusable(false);
+                        .into_content_with_distribution(header_id, MainAxisDistribution::Start);
+                        let disc = DisclosureContent::new(
+                            trigger_id,
+                            header,
+                            Content::new(
+                                disc_empty_body_id,
+                                StackContent::vertical(0.0, Vec::new()),
+                            ),
+                            !group.collapsed,
+                        )
+                        .with_group_row_layout()
+                        .with_trigger_focusable(false);
+                        if group.workspace_path.is_some() {
+                            let create_btn = icon_button(
+                                create_icon_id,
+                                "tekes-new",
+                                &self.locale.new_thread_in(group_label),
+                            );
+                            Content::new(
+                                header_row_id,
+                                StackContent::horizontal(
+                                    Spacing::Micro.value(),
+                                    vec![
+                                        Content::new(disc_id, disc),
+                                        Content::new(create_btn_id, create_btn),
+                                    ],
+                                )
+                                .with_flexible_child(disc_id),
+                            )
+                        } else {
+                            Content::new(disc_id, disc)
+                        }
+                    } else {
+                        let header = StackContent::horizontal(
+                            Spacing::Tight.value(),
+                            vec![Content::new(title_id, caption_text(group_label))],
+                        )
+                        .with_flexible_child(title_id)
+                        .into_content_with_distribution(header_id, MainAxisDistribution::Start);
+                        let disc = DisclosureContent::new(
+                            trigger_id,
+                            header,
+                            Content::new(
+                                disc_empty_body_id,
+                                StackContent::vertical(0.0, Vec::new()),
+                            ),
+                            !group.collapsed,
+                        )
+                        .with_section_header_layout()
+                        .with_trigger_focusable(false);
+                        Content::new(disc_id, disc)
+                    };
 
                     let mut list_sig = String::new();
                     let mut item_keys = Vec::with_capacity(group.items.len());
@@ -1657,7 +1745,8 @@ impl SidebarSurface {
                     let mut display_rows = Vec::with_capacity(group.items.len());
                     for (item, title) in group.items.iter().zip(titles.iter()) {
                         let key = self.key_for(&item.address);
-                        let icon_name = Self::icon_for(item);
+                        let leading_icon = Self::leading_icon_for(item, &group.key);
+                        let status_icon = Self::status_icon_for(item);
                         let title = title.clone();
                         let badge = Self::badge_for(item, view_model);
                         let snippet = item.search_snippet.as_deref().map(Self::compact_snippet);
@@ -1665,8 +1754,10 @@ impl SidebarSurface {
                             .as_ref()
                             .map(|_| Self::search_meta_line(self.locale, item));
                         let row_sig = format!(
-                            "{}:{icon_name}:{title}:{}:{}:{}",
+                            "{}:{is_folder}:{}:{}:{title}:{}:{}:{}",
                             key.0,
+                            leading_icon.unwrap_or(""),
+                            status_icon.unwrap_or(""),
                             badge.as_deref().unwrap_or(""),
                             meta_line.as_deref().unwrap_or(""),
                             snippet.as_deref().unwrap_or(""),
@@ -1686,7 +1777,9 @@ impl SidebarSurface {
                             row_id: ComponentId(SIDEBAR_ROW_BASE + key.0),
                             display: ListDisplayUpdate::Replace(Self::row_content(
                                 key,
-                                icon_name,
+                                leading_icon,
+                                status_icon,
+                                is_folder,
                                 title,
                                 badge.as_deref(),
                                 meta_line.as_deref(),
@@ -1695,14 +1788,10 @@ impl SidebarSurface {
                         });
                     }
 
-                    let mut group_children = vec![Content::new(disc_id, disc)];
+                    let mut group_children = vec![disc_content];
                     if !group.collapsed {
                         if group.items.is_empty() {
-                            let cta_label = self.locale.new_thread_in(group_label);
-                            let mut cta_btn =
-                                Button::new(cta_label.clone()).with_accessible_name(cta_label);
-                            cta_btn.set_variant(ButtonVariant::Secondary);
-                            group_children.push(Content::new(empty_btn_id, cta_btn));
+                            group_children.push(self.build_empty_folder_cta(group_label, base));
                         } else {
                             let snap = KeyedListSnapshot {
                                 dataset: ListDatasetKey((idx as u64) + 1),
@@ -1734,9 +1823,11 @@ impl SidebarSurface {
                         group_stack_id,
                         disc_id,
                         trigger_id,
-                        header_id,
                         title_id,
-                        count_id,
+                        folder_icon_id,
+                        is_folder,
+                        create_btn_id,
+                        empty_btn_base: base,
                         list_id,
                         empty_btn_id,
                         list_menu_id,
@@ -1767,24 +1858,17 @@ impl SidebarSurface {
                     text.set_text(group_label.to_owned());
                     mounted.label = group_label.to_owned();
                 }
-                if group.items.is_empty() {
-                    if host.get(mounted.count_id).is_some() {
-                        let _ = host.remove(mounted.count_id);
-                    }
-                } else {
-                    let count_str = group.items.len().to_string();
-                    if let Some(badge) = host
-                        .get_mut(mounted.count_id)
-                        .and_then(|c| c.component_mut::<BadgeContent>())
-                    {
-                        if badge.label() != count_str {
-                            let _ = badge.update(count_str, None, None, true);
-                        }
+                if mounted.is_folder {
+                    let desired_glyph = if group.collapsed {
+                        "tekes-folder"
                     } else {
-                        let _ = host.insert(
-                            mounted.header_id,
-                            Content::new(mounted.count_id, BadgeContent::decorative(count_str)),
-                        );
+                        "tekes-folder-open"
+                    };
+                    if let Some(icon) = host
+                        .get_mut(mounted.folder_icon_id)
+                        .and_then(|c| c.component_mut::<IconContent>())
+                    {
+                        let _ = icon.set_glyph(desired_glyph);
                     }
                 }
 
@@ -1819,21 +1903,25 @@ impl SidebarSurface {
                     }
                     self.last_list_sigs.remove(&mounted.list_id);
                     let cta_label = self.locale.new_thread_in(group_label);
-                    if let Some(btn) = host
-                        .get_mut(mounted.empty_btn_id)
-                        .and_then(|c| c.component_mut::<Button>())
-                    {
-                        if btn.label() != cta_label {
-                            btn.set_contents(cta_label.clone());
+                    let empty_btn_text_id = ComponentId(mounted.empty_btn_base + 15);
+                    if host.get(mounted.empty_btn_id).is_some() {
+                        if let Some(text) = host
+                            .get_mut(empty_btn_text_id)
+                            .and_then(|c| c.component_mut::<TextContent>())
+                            && text.text() != cta_label
+                        {
+                            text.set_text(cta_label.clone());
+                        }
+                        if let Some(btn) = host
+                            .get_mut(mounted.empty_btn_id)
+                            .and_then(|c| c.component_mut::<Button>())
+                        {
                             btn.set_accessible_name(Some(cta_label));
                         }
                     } else {
-                        let mut cta_btn =
-                            Button::new(cta_label.clone()).with_accessible_name(cta_label);
-                        cta_btn.set_variant(ButtonVariant::Secondary);
                         let _ = host.insert(
                             mounted.group_stack_id,
-                            Content::new(mounted.empty_btn_id, cta_btn),
+                            self.build_empty_folder_cta(group_label, mounted.empty_btn_base),
                         );
                     }
                     mounted.item_keys.clear();
@@ -1860,7 +1948,8 @@ impl SidebarSurface {
                         self.key_to_id.insert(key, item.address.clone());
                         key
                     };
-                    let icon_name = Self::icon_for(item);
+                    let leading_icon = Self::leading_icon_for(item, &group.key);
+                    let status_icon = Self::status_icon_for(item);
                     let title = title.clone();
                     let badge = Self::badge_for(item, view_model);
                     let snippet = item.search_snippet.as_deref().map(Self::compact_snippet);
@@ -1868,8 +1957,11 @@ impl SidebarSurface {
                         .as_ref()
                         .map(|_| Self::search_meta_line(self.locale, item));
                     let row_sig = format!(
-                        "{}:{icon_name}:{title}:{}:{}:{}",
+                        "{}:{}:{}:{}:{title}:{}:{}:{}",
                         key.0,
+                        mounted.is_folder,
+                        leading_icon.unwrap_or(""),
+                        status_icon.unwrap_or(""),
                         badge.as_deref().unwrap_or(""),
                         meta_line.as_deref().unwrap_or(""),
                         snippet.as_deref().unwrap_or(""),
@@ -1887,7 +1979,9 @@ impl SidebarSurface {
                     } else {
                         ListDisplayUpdate::Replace(Self::row_content(
                             key,
-                            icon_name,
+                            leading_icon,
+                            status_icon,
+                            mounted.is_folder,
                             title,
                             badge.as_deref(),
                             meta_line.as_deref(),
@@ -2458,11 +2552,10 @@ impl SidebarSurface {
                 continue;
             }
             if matches!(record.action.kind, ContentActionKind::Activate) {
-                if let Some(mounted) = self
-                    .mounted_groups
-                    .iter()
-                    .find(|g| g.empty_btn_id == record.action.target)
-                {
+                if let Some(mounted) = self.mounted_groups.iter().find(|g| {
+                    g.empty_btn_id == record.action.target
+                        || g.create_btn_id == record.action.target
+                }) {
                     let endpoint_id = match &mounted.key {
                         SidebarGroupKey::Folder(folder) => folder.endpoint_id.clone(),
                         _ => String::new(),
@@ -2701,11 +2794,13 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_group_badges_ellipsis_and_secondary_empty_action() {
+    fn sidebar_folder_group_chrome_trailing_status_and_quiet_empty_action() {
         let mut surface = SidebarSurface::new();
         let mut host = ContentHost::with_actions(surface.content()).expect("sidebar host");
         let mut proj = empty_projection();
         let long_title = "Very long session title that keeps going well past sixty four characters so it must be ellipsized cleanly";
+        let mut running = make_session("s1", long_title);
+        running.activity.status = "running".to_owned();
         proj.groups.push(SidebarGroup {
             key: SidebarGroupKey::Folder(SidebarFolderKey {
                 endpoint_id: "local".to_owned(),
@@ -2715,7 +2810,7 @@ mod tests {
             workspace_path: Some("/work/app".to_owned()),
             workspace_id: Some("ws-app".to_owned()),
             collapsed: false,
-            items: vec![make_session("s1", long_title)],
+            items: vec![running],
         });
         proj.groups.push(SidebarGroup {
             key: SidebarGroupKey::Folder(SidebarFolderKey {
@@ -2729,7 +2824,7 @@ mod tests {
             items: Vec::new(),
         });
 
-        let model = SidebarViewModel {
+        let mut model = SidebarViewModel {
             projection: proj,
             selected_session: None,
             show_endpoint_badges: false,
@@ -2738,30 +2833,63 @@ mod tests {
         let (_, rendered) = render_host(&mut host, 260.0, 720.0);
 
         let g0 = &surface.mounted_groups[0];
-        let g0_header_frame = host
-            .get(g0.header_id)
-            .expect("group 0 header mounted")
-            .frame();
-        let g0_title_frame = host
-            .get(g0.title_id)
-            .expect("group 0 title mounted")
-            .frame();
-        let g0_badge_frame = host
-            .get(g0.count_id)
-            .expect("group 0 badge mounted")
-            .frame();
+        assert!(g0.is_folder);
+        let folder_icon = host
+            .get(g0.folder_icon_id)
+            .and_then(|c| c.component::<IconContent>())
+            .expect("expanded folder icon");
+        assert_eq!(folder_icon.glyph().name, "tekes-folder-open");
+
+        let create_btn = host
+            .get(g0.create_btn_id)
+            .and_then(|c| c.component::<Button>())
+            .expect("folder trailing + button");
+        assert_eq!(create_btn.variant(), ButtonVariant::Quiet);
+
+        // No redundant leading tekes-side-chat on ordinary thread; status icon trails title.
+        let s1_key = surface.id_to_key[&SessionAddress {
+            endpoint_id: "local".to_owned(),
+            session_id: "s1".to_owned(),
+        }];
+        let decor_base = SIDEBAR_ROW_DECOR_BASE + s1_key.0 * 8;
         assert!(
-            g0_badge_frame.min_x() > g0_title_frame.max_x()
-                && (g0_header_frame.max_x() - g0_badge_frame.max_x()).abs() < 24.0,
-            "count badge should be right-aligned on header (header={:?}, badge={:?})",
-            g0_header_frame,
-            g0_badge_frame
+            host.get(ComponentId(decor_base + 1)).is_none(),
+            "ordinary thread must not render redundant leading side-chat icon"
         );
-        let badge = host
-            .get(g0.count_id)
-            .and_then(|c| c.component::<BadgeContent>())
-            .expect("non-empty group count uses BadgeContent");
-        assert_eq!(badge.label(), "1");
+        let status_icon = host
+            .get(ComponentId(decor_base + 7))
+            .and_then(|c| c.component::<IconContent>())
+            .expect("running status icon at trailing edge");
+        assert_eq!(status_icon.glyph().name, "tekes-progress");
+
+        // Clicking trailing + emits CreateThreadInWorkspace.
+        let create_mount = host.get(g0.create_btn_id).unwrap().mount_identity();
+        let intents = surface.handle_actions(
+            &mut host,
+            None,
+            &[ContentActionRecord {
+                action: tekes_ui_controls::composition::ContentAction {
+                    target: g0.create_btn_id,
+                    kind: ContentActionKind::Activate,
+                    source: ContentActionSource::Pointer,
+                },
+                mount: create_mount,
+                payload: None,
+            }],
+        );
+        assert!(matches!(
+            intents.as_slice(),
+            [SidebarIntent::CreateThreadInWorkspace { path, .. }] if path == "/work/app"
+        ));
+
+        // Collapsing folder toggles folder icon from open to closed.
+        model.projection.groups[0].collapsed = true;
+        surface.sync(&mut host, &model, ResponsiveWidthMode::Expanded);
+        let folder_icon = host
+            .get(surface.mounted_groups[0].folder_icon_id)
+            .and_then(|c| c.component::<IconContent>())
+            .expect("collapsed folder icon");
+        assert_eq!(folder_icon.glyph().name, "tekes-folder");
 
         assert!(
             rendered
@@ -2773,14 +2901,10 @@ mod tests {
         );
 
         let g1 = &surface.mounted_groups[1];
-        assert!(
-            host.get(g1.count_id).is_none(),
-            "zero-count group must omit count badge (never 'Project 0')"
-        );
         let empty_btn = host
             .get(g1.empty_btn_id)
             .and_then(|c| c.component::<Button>())
             .expect("empty group button");
-        assert_eq!(empty_btn.variant(), ButtonVariant::Secondary);
+        assert_eq!(empty_btn.variant(), ButtonVariant::Quiet);
     }
 }

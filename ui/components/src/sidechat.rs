@@ -65,7 +65,6 @@ impl SideChatSurface {
 
         let mut close_btn = Button::new("Close");
         close_btn.set_variant(ButtonVariant::Quiet);
-        close_btn.set_transparent_chrome(true);
         close_btn.set_disabled(true);
         let close = Content::new(SIDECHAT_CLOSE_BTN_ID, close_btn);
 
@@ -133,6 +132,8 @@ impl SideChatSurface {
             )
             .with_flexible_child(SIDECHAT_SCROLL_ID),
         )
+        .with_surface("canvas")
+        .expect("valid canvas surface")
     }
 
     pub fn editor_composing(&self, host: &ContentHost) -> bool {

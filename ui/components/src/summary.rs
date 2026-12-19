@@ -14,6 +14,7 @@ use tekes_ui_controls::{
         SelectableListContent, StackContent, TextContent,
     },
     extended::{KeyedListItem, KeyedListSnapshot, ListBudget, ListDatasetKey, ListItemKey},
+    layout::Insets,
 };
 use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
 
@@ -107,13 +108,24 @@ impl SummarySurface {
         let header = Content::new(SUMMARY_HEADER_ID, heading_text("Summary"));
         let usage_caption = Content::new(SUMMARY_USAGE_CAPTION_ID, caption_text(""));
 
-        let tasks_header = Content::new(SUMMARY_TASKS_HEADER_ID, caption_text("Tasks"));
+        let tasks_header = StackContent::horizontal(
+            0.0,
+            vec![Content::new(SUMMARY_TASKS_HEADER_ID, caption_text("Tasks"))],
+        )
+        .into_content_with_padding(ComponentId(708), Insets::new(0.0, 12.0, 0.0, 12.0));
         let tasks_stack = Content::new(
             SUMMARY_TASKS_STACK_ID,
             StackContent::vertical(Spacing::Tight.value(), Vec::new()),
         );
 
-        let nav_header = Content::new(SUMMARY_NAV_HEADER_ID, caption_text("SubAgents & Artifacts"));
+        let nav_header = StackContent::horizontal(
+            0.0,
+            vec![Content::new(
+                SUMMARY_NAV_HEADER_ID,
+                caption_text("SubAgents & Artifacts"),
+            )],
+        )
+        .into_content_with_padding(ComponentId(709), Insets::new(0.0, 12.0, 0.0, 12.0));
 
         let initial_snap = KeyedListSnapshot {
             dataset: ListDatasetKey(2),
@@ -159,6 +171,8 @@ impl SummarySurface {
                 .scrollbar(true)
                 .content_padding(Spacing::Loose.value()),
         )
+        .with_surface("canvas")
+        .expect("valid canvas surface")
     }
 
     fn key_for(&mut self, token: &str) -> ListItemKey {
@@ -238,7 +252,7 @@ impl SummarySurface {
                     .with_accessible_name(&t.name)
                     .with_frame_policy(ButtonFramePolicy::Exact);
                 btn.set_variant(ButtonVariant::Quiet);
-                btn.set_transparent_chrome(true);
+                btn.set_fill_width(true);
                 rows.push(Content::new(btn_id, btn));
                 let target = match indep {
                     Some(child_scope) => SummaryTaskTarget::Subagent {

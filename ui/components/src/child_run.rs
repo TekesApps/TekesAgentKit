@@ -45,7 +45,6 @@ impl ChildRunSurface {
 
         let mut earlier_btn = Button::new("↑ Earlier");
         earlier_btn.set_variant(ButtonVariant::Quiet);
-        earlier_btn.set_transparent_chrome(true);
         earlier_btn.set_disabled(true);
         let earlier = Content::new(CHILD_RUN_EARLIER_BTN_ID, earlier_btn);
 
@@ -74,6 +73,8 @@ impl ChildRunSurface {
             StackContent::vertical(Spacing::Regular.value(), vec![header_row, status, reader])
                 .with_flexible_child(CHILD_RUN_READER_ID),
         )
+        .with_surface("canvas")
+        .expect("valid canvas surface")
     }
 
     pub fn sync(
@@ -97,7 +98,7 @@ impl ChildRunSurface {
 
         let status_text = match status {
             ChildRunSurfaceStatus::Loading => "Loading subagent trace…".to_owned(),
-            ChildRunSurfaceStatus::Ready => "只读轨迹已就绪 · Read-only".to_owned(),
+            ChildRunSurfaceStatus::Ready => "Read-only".to_owned(),
             ChildRunSurfaceStatus::Missing(reason) => format!("Missing · {reason}"),
         };
         if self.last_status != status_text {
