@@ -7,7 +7,7 @@
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{
-    CONVERSATION_GUTTER, CenteredColumn, card_panel, plain_icon, secondary_text,
+    CONVERSATION_GUTTER, CenteredColumn, card_panel, composer_panel, plain_icon, secondary_text,
 };
 use std::collections::BTreeMap;
 use tekes_agent_presentation::{ComposerArtifact, ComposerDestination, RunScope, RunSnapshot};
@@ -816,7 +816,7 @@ impl ComposerSurface {
             COMPOSER_CARD_STACK_ID,
             StackContent::vertical(0.0, vec![chips_row, input_row]),
         );
-        let card = card_panel(
+        let card = composer_panel(
             COMPOSER_CARD_ID,
             card_body,
             Insets::new(8.0, 12.0, 8.0, 12.0),

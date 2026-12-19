@@ -70,6 +70,8 @@ type HostFolderPickerFn = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
 type ProjectChangedHookFn = Rc<dyn Fn(&ActiveProjectContext)>;
 type NewThreadHookFn = Rc<dyn Fn(&SharedAgentWorkbench, &str, &str, bool)>;
 type OpenSettingsHookFn = Rc<dyn Fn()>;
+type ClipboardHookFn = Rc<dyn Fn(&str)>;
+type OpenExternalUrlHookFn = Rc<dyn Fn(&str)>;
 type HostPollHookFn = Rc<dyn Fn(&SharedAgentWorkbench)>;
 
 /// An explicit Send gesture, bound to the window's original selection.
@@ -122,6 +124,8 @@ struct WorkbenchInner {
     host_folder_picker: Option<HostFolderPickerFn>,
     project_changed_hook: Option<ProjectChangedHookFn>,
     open_settings_hook: Option<OpenSettingsHookFn>,
+    clipboard_hook: Option<ClipboardHookFn>,
+    open_external_url_hook: Option<OpenExternalUrlHookFn>,
     new_thread_hook: Option<NewThreadHookFn>,
     host_poll_hook: Option<HostPollHookFn>,
     expand_thinking_default: bool,
@@ -213,6 +217,8 @@ impl SharedAgentWorkbench {
                 host_folder_picker: None,
                 project_changed_hook: None,
                 open_settings_hook: None,
+                clipboard_hook: None,
+                open_external_url_hook: None,
                 new_thread_hook: None,
                 draft_harness: None,
                 draft_retarget: None,
@@ -568,6 +574,24 @@ impl SharedAgentWorkbench {
         if let Some(cb) = hook {
             cb();
         }
+    }
+
+    pub fn set_clipboard_hook<F: Fn(&str) + 'static>(&self, hook: F) {
+        self.inner.borrow_mut().clipboard_hook = Some(Rc::new(hook));
+    }
+
+    pub fn copy_to_clipboard(&self, text: &str) -> bool {
+        let hook = self.inner.borrow().clipboard_hook.clone();
+        if let Some(cb) = hook {
+            cb(text);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_open_external_url_hook<F: Fn(&str) + 'static>(&self, hook: F) {
+        self.inner.borrow_mut().open_external_url_hook = Some(Rc::new(hook));
     }
 
     pub fn set_host_poll_hook<F: Fn(&SharedAgentWorkbench) + 'static>(&self, hook: F) {
@@ -2233,6 +2257,16 @@ impl SharedAgentWorkbench {
             }
         } else if link == "tasks:" || link.starts_with("tasks:") {
             self.open_tasks_panel();
+        } else {
+            let trimmed = link.trim();
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                let hook = self.inner.borrow().open_external_url_hook.clone();
+                if let Some(cb) = hook {
+                    cb(trimmed);
+                } else {
+                    self.bump_revision();
+                }
+            }
         }
     }
 
@@ -2349,5 +2383,30 @@ mod tests {
         assert_eq!(wakes(), 3);
         assert_eq!(workbench.sync_background_revision(), before + 3);
         assert_eq!(workbench.background_status().as_deref(), Some("ready"));
+    }
+
+    #[test]
+    fn clipboard_and_external_url_hooks_fire_for_copy_and_http_links() {
+        let workbench = SharedAgentWorkbench::new();
+        assert!(!workbench.copy_to_clipboard("noop"));
+
+        let copied = Rc::new(RefCell::new(Vec::<String>::new()));
+        let copied_sink = copied.clone();
+        workbench.set_clipboard_hook(move |text| copied_sink.borrow_mut().push(text.to_owned()));
+        assert!(workbench.copy_to_clipboard("hello clipboard"));
+        assert_eq!(copied.borrow().as_slice(), ["hello clipboard"]);
+
+        let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+        let opened_sink = opened.clone();
+        workbench.set_open_external_url_hook(move |url| {
+            opened_sink.borrow_mut().push(url.to_owned());
+        });
+        workbench.open_transcript_link("https://jalan.net", None);
+        workbench.open_transcript_link(" http://travel.rakuten.co.jp ", None);
+        workbench.open_transcript_link("javascript:alert(1)", None);
+        assert_eq!(
+            opened.borrow().as_slice(),
+            ["https://jalan.net", "http://travel.rakuten.co.jp"]
+        );
     }
 }
