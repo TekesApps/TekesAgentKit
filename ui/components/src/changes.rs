@@ -306,13 +306,11 @@ impl WorkspaceChangesSurface {
 
     pub fn build_content() -> Content {
         let mut repo_menu = MenuContent::new("Repository ▾", Vec::<String>::new());
-        repo_menu.set_trigger_variant(ButtonVariant::Panel);
-        repo_menu.set_trigger_transparent_chrome(true);
+        repo_menu.set_trigger_variant(ButtonVariant::Quiet);
         repo_menu.set_trigger_accessible_name(Some("Repository".to_owned()));
 
         let mut branch_menu = MenuContent::new("Branch ▾", Vec::<String>::new());
-        branch_menu.set_trigger_variant(ButtonVariant::Panel);
-        branch_menu.set_trigger_transparent_chrome(true);
+        branch_menu.set_trigger_variant(ButtonVariant::Quiet);
         branch_menu.set_trigger_accessible_name(Some("Branch".to_owned()));
 
         let refresh_btn = icon_button(CHANGES_REFRESH_ICON_ID, "tekes-refresh", "Refresh review");
@@ -336,13 +334,11 @@ impl WorkspaceChangesSurface {
         .into_content_with_distribution(CHANGES_HEADER_ROW_ID, MainAxisDistribution::SpaceBetween);
 
         let mut scope_menu = MenuContent::new("Uncommitted ▾", Vec::<String>::new());
-        scope_menu.set_trigger_variant(ButtonVariant::Panel);
-        scope_menu.set_trigger_transparent_chrome(true);
+        scope_menu.set_trigger_variant(ButtonVariant::Quiet);
         scope_menu.set_trigger_accessible_name(Some("Review scope".to_owned()));
 
         let mut target_menu = MenuContent::new("Target ▾", Vec::<String>::new());
-        target_menu.set_trigger_variant(ButtonVariant::Panel);
-        target_menu.set_trigger_transparent_chrome(true);
+        target_menu.set_trigger_variant(ButtonVariant::Quiet);
         target_menu.set_trigger_accessible_name(Some("Comparison target".to_owned()));
 
         let scope_row = Content::new(
@@ -363,9 +359,9 @@ impl WorkspaceChangesSurface {
             vec!["Unified".into(), "Split".into(), "Stacked".into()],
         );
         let mut new_branch_btn = Button::new("New Branch");
-        new_branch_btn.set_variant(ButtonVariant::Panel);
+        new_branch_btn.set_variant(ButtonVariant::Quiet);
         let mut commit_toggle_btn = Button::new("Commit files");
-        commit_toggle_btn.set_variant(ButtonVariant::Panel);
+        commit_toggle_btn.set_variant(ButtonVariant::Quiet);
 
         let meta_row = StackContent::horizontal(
             Spacing::Tight.value(),
@@ -440,6 +436,8 @@ impl WorkspaceChangesSurface {
             )
             .with_flexible_child(CHANGES_BODY_SLOT_ID),
         )
+        .with_surface("canvas")
+        .expect("valid canvas surface")
     }
 
     fn key_for(&mut self, path: &str) -> ListItemKey {
@@ -939,7 +937,7 @@ impl WorkspaceChangesSurface {
                 let mut create_btn = Button::new("Create");
                 create_btn.set_variant(ButtonVariant::Primary);
                 let mut cancel_btn = Button::new("Cancel");
-                cancel_btn.set_variant(ButtonVariant::Panel);
+                cancel_btn.set_variant(ButtonVariant::Secondary);
                 slot_children.push(Content::new(
                     CHANGES_BRANCH_ROW_ID,
                     StackContent::horizontal(
@@ -1055,7 +1053,7 @@ impl WorkspaceChangesSurface {
                 )];
                 if show_retry {
                     let mut retry_btn = Button::new("Retry");
-                    retry_btn.set_variant(ButtonVariant::Panel);
+                    retry_btn.set_variant(ButtonVariant::Secondary);
                     stack_children.push(Content::new(CHANGES_STATUS_RETRY_BTN_ID, retry_btn));
                 }
                 let panel = card_panel(

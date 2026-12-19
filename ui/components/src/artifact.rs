@@ -175,6 +175,8 @@ impl ArtifactViewerSurface {
             )
             .with_flexible_child(ARTIFACT_BODY_SLOT_ID),
         )
+        .with_surface("canvas")
+        .expect("valid canvas surface")
     }
 
     pub fn sync_with_custom_body(
@@ -550,7 +552,7 @@ fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
                 ),
             ));
             let mut btn = Button::new("Download Full File");
-            btn.set_variant(ButtonVariant::Panel);
+            btn.set_variant(ButtonVariant::Secondary);
             row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, btn));
         }
         ArtifactTransferStatus::InProgress => {
@@ -559,7 +561,7 @@ fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
                 secondary_text("Downloading complete file in isolated worker…"),
             ));
             let mut btn = Button::new("Cancel Download");
-            btn.set_variant(ButtonVariant::Panel);
+            btn.set_variant(ButtonVariant::Secondary);
             row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, btn));
         }
         ArtifactTransferStatus::Completed {
@@ -575,7 +577,7 @@ fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
                 )),
             ));
             let mut release_btn = Button::new("Release Cache");
-            release_btn.set_variant(ButtonVariant::Panel);
+            release_btn.set_variant(ButtonVariant::Secondary);
             row_children.push(Content::new(
                 ARTIFACT_TRANSFER_SECONDARY_BTN_ID,
                 release_btn,
@@ -587,7 +589,7 @@ fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
                 secondary_text(msg.clone()),
             ));
             let mut retry_btn = Button::new("Retry Download");
-            retry_btn.set_variant(ButtonVariant::Panel);
+            retry_btn.set_variant(ButtonVariant::Secondary);
             row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, retry_btn));
         }
     }

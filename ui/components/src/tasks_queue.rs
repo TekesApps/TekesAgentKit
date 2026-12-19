@@ -1,9 +1,9 @@
 //! `TasksQueueSurface`: renders queued prompts (with epoch-fenced inline edit & remove)
 //! and background/subagent tasks (`AgentTask` / `jobs`), emitting `OpenChildRun` intents.
 
-use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{heading_text, icon_row, secondary_text};
+use crate::{AgentLocale, ResponsiveWidthMode};
 use tekes_agent_presentation::RunScope;
 use tekes_ui_controls::{
     ButtonVariant, DraftRevision, ExternalSelection, ExternalUndo, ScrollArea,
@@ -65,6 +65,7 @@ pub enum TasksQueueIntent {
 
 #[derive(Debug, Default)]
 pub struct TasksQueueSurface {
+    locale: AgentLocale,
     last_sig: String,
     last_error_sig: Option<String>,
     selected_queue_item_id: Option<String>,
@@ -74,11 +75,22 @@ pub struct TasksQueueSurface {
 
 impl TasksQueueSurface {
     pub fn new() -> Self {
-        Self::default()
+        Self::localized(AgentLocale::default())
+    }
+
+    pub fn localized(locale: AgentLocale) -> Self {
+        Self {
+            locale,
+            ..Self::default()
+        }
     }
 
     pub fn build_content() -> Content {
-        let header = Content::new(TASKS_HEADER_ID, heading_text("队列 0 · 任务 0"));
+        let locale = AgentLocale::default();
+        let header = Content::new(
+            TASKS_HEADER_ID,
+            heading_text(locale.text("Queue 0 · Tasks 0", "队列 0 · 任务 0")),
+        );
         let error = Content::new(TASKS_ERROR_ID, secondary_text(""));
 
         let edit_row = Content::new(
@@ -117,21 +129,27 @@ impl TasksQueueSurface {
             )
             .with_flexible_child(TASKS_SCROLL_ID),
         )
+        .with_surface("canvas")
+        .expect("valid canvas surface")
     }
 
-    fn make_edit_row_children() -> Vec<Content> {
-        let mut edit_field = TextFieldContent::new("Edit queued prompt", "");
+    fn make_edit_row_children(locale: AgentLocale) -> Vec<Content> {
+        let mut edit_field =
+            TextFieldContent::new(locale.text("Edit queued prompt", "编辑排队指令"), "");
         edit_field.show_metadata = false;
-        edit_field.set_placeholder(Some("Edit queued prompt…".to_owned()));
+        edit_field.set_placeholder(Some(
+            locale
+                .text("Edit queued prompt…", "编辑排队指令…")
+                .to_owned(),
+        ));
         let edit_input = Content::new(TASKS_QUEUE_EDIT_INPUT_ID, edit_field);
 
-        let mut apply_btn = Button::new("Update");
+        let mut apply_btn = Button::new(locale.text("Update", "更新"));
         apply_btn.set_variant(ButtonVariant::Primary);
         let apply = Content::new(TASKS_QUEUE_APPLY_BTN_ID, apply_btn);
 
-        let mut rm_btn = Button::new("Remove");
+        let mut rm_btn = Button::new(locale.text("Remove", "移除"));
         rm_btn.set_variant(ButtonVariant::Quiet);
-        rm_btn.set_transparent_chrome(true);
         let remove = Content::new(TASKS_QUEUE_REMOVE_BTN_ID, rm_btn);
 
         vec![edit_input, apply, remove]
@@ -149,7 +167,7 @@ impl TasksQueueSurface {
             replace_stack_children(
                 host,
                 TASKS_QUEUE_EDIT_ROW_ID,
-                Self::make_edit_row_children(),
+                Self::make_edit_row_children(self.locale),
             );
         } else if !has_queued && currently_mounted {
             if let Some(row) = host
@@ -194,7 +212,14 @@ impl TasksQueueSurface {
         model: &TasksQueueViewModel,
         _mode: ResponsiveWidthMode,
     ) {
-        let header_text = format!("队列 {} · 任务 {}", model.queued.len(), model.tasks.len());
+        let header_text = match self.locale {
+            AgentLocale::En => {
+                format!("Queue {} · Tasks {}", model.queued.len(), model.tasks.len())
+            }
+            AgentLocale::ZhHans => {
+                format!("队列 {} · 任务 {}", model.queued.len(), model.tasks.len())
+            }
+        };
         if let Some(node) = host.get_mut(TASKS_HEADER_ID)
             && let Some(txt) = node.component_mut::<TextContent>()
             && txt.text() != header_text
@@ -246,7 +271,7 @@ impl TasksQueueSurface {
         if model.queued.is_empty() {
             queue_children.push(Content::new(
                 ComponentId(TASKS_QUEUE_ROW_BASE),
-                secondary_text("No queued prompts"),
+                secondary_text(self.locale.text("No queued prompts", "暂无排队指令")),
             ));
         } else {
             for (idx, q) in model.queued.iter().enumerate() {
@@ -263,7 +288,7 @@ impl TasksQueueSurface {
         if model.tasks.is_empty() {
             task_children.push(Content::new(
                 ComponentId(TASKS_TASK_ROW_BASE),
-                secondary_text("No background tasks"),
+                secondary_text(self.locale.text("No background tasks", "暂无后台任务")),
             ));
         } else {
             for (idx, task) in model.tasks.iter().enumerate() {
@@ -288,9 +313,8 @@ impl TasksQueueSurface {
                 let mut row_children = vec![row_content];
                 if task.child_session_id.is_some() {
                     let btn_id = ComponentId(TASKS_TASK_OPEN_BTN_BASE + idx_u64);
-                    let mut btn = Button::new("Open Trace");
+                    let mut btn = Button::new(self.locale.text("Open Trace", "查看轨迹"));
                     btn.set_variant(ButtonVariant::Quiet);
-                    btn.set_transparent_chrome(true);
                     row_children.push(Content::new(btn_id, btn));
                     self.open_targets.push((btn_id, task.clone()));
                 }

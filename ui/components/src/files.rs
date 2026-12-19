@@ -5,19 +5,18 @@
 
 use crate::ids::*;
 use crate::replace_stack_children;
-use crate::ui_helpers::{card_panel, icon_button, icon_row, label_text, secondary_text};
+use crate::ui_helpers::{icon_button, icon_row, label_text, secondary_text};
 use crate::{AgentLocale, ResponsiveWidthMode};
 use std::collections::BTreeMap;
 use tekes_ui_controls::{
     ButtonVariant, ScrollArea,
     composition::{
         Button, ComponentId, Content, ContentActionKind, ContentActionPayload, ContentActionRecord,
-        ContentHost, EmptyStateContent, MenuContent, MenuEntry, ScrollContent, SearchCommandKind,
-        SearchFieldContent, StackContent, TextContent, TreeContent, TreeContentNode,
-        TreeDisplayUpdate, TreeIntentKind,
+        ContentHost, EmptyStateContent, IconContent, MenuContent, MenuEntry, ScrollContent,
+        SearchCommandKind, SearchFieldContent, StackContent, TextContent, TreeContent,
+        TreeContentNode, TreeDisplayUpdate, TreeIntentKind,
     },
     extended::{EmptyState, KeyedTreeNode, TreeDatasetKey, TreeNodeKey},
-    layout::Insets,
 };
 use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
 
@@ -133,14 +132,18 @@ impl WorkspaceFilesSurface {
     pub fn content(&self) -> Content {
         let locale = self.locale;
         let search = self.search_field("");
-        let mut parent_btn = Button::new(locale.text("Up", "上一级"))
-            .with_accessible_name(locale.text("Parent directory", "返回上一级目录"));
-        parent_btn.set_variant(ButtonVariant::Secondary);
+        let mut parent_btn = icon_button(
+            FILES_PARENT_ICON_ID,
+            "tekes-back",
+            locale.text("Parent directory", "返回上一级目录"),
+        );
         parent_btn.set_disabled(true);
 
-        let mut hidden_btn = Button::new(locale.text("Hidden", "隐藏文件"))
-            .with_accessible_name(locale.text("Show hidden files", "显示隐藏文件"));
-        hidden_btn.set_variant(ButtonVariant::Secondary);
+        let hidden_btn = icon_button(
+            FILES_HIDDEN_ICON_ID,
+            "tekes-hide",
+            locale.text("Show hidden files", "显示隐藏文件"),
+        );
 
         let refresh_btn = icon_button(
             FILES_REFRESH_ICON_ID,
@@ -169,6 +172,8 @@ impl WorkspaceFilesSurface {
         )
         .expect("empty TreeContent valid");
         tree.set_activate_on_click(true);
+        tree.set_navigation_layout(true);
+        tree.set_navigation_selection_fill_only(true);
         let tree_scroll =
             ScrollContent::new(ScrollArea::default(), Content::new(FILES_TREE_ID, tree))
                 .scrollbar(true);
@@ -214,6 +219,8 @@ impl WorkspaceFilesSurface {
             )
             .with_flexible_child(FILES_BODY_SLOT_ID),
         )
+        .with_surface("canvas")
+        .expect("valid canvas surface")
     }
 
     pub fn bind_context_menu(host: &mut ContentHost) {
@@ -420,19 +427,24 @@ impl WorkspaceFilesSurface {
             .and_then(|c| c.component_mut::<Button>())
         {
             btn.set_disabled(!available);
-            let (label, action) = if vm.show_hidden {
-                (
-                    locale.text("Hidden ✓", "隐藏文件 ✓"),
-                    locale.text("Hide hidden files", "不显示隐藏文件"),
-                )
+            btn.set_selected(vm.show_hidden);
+            let action = if vm.show_hidden {
+                locale.text("Hide hidden files", "不显示隐藏文件")
             } else {
-                (
-                    locale.text("Hidden", "隐藏文件"),
-                    locale.text("Show hidden files", "显示隐藏文件"),
-                )
+                locale.text("Show hidden files", "显示隐藏文件")
             };
-            btn.set_label(label);
             btn.set_accessible_name(Some(action.to_owned()));
+            btn.set_help(Some(action.to_owned()));
+        }
+        if let Some(icon) = host
+            .get_mut(FILES_HIDDEN_ICON_ID)
+            .and_then(|c| c.component_mut::<IconContent>())
+        {
+            let _ = icon.set_glyph(if vm.show_hidden {
+                "tekes-show"
+            } else {
+                "tekes-hide"
+            });
         }
 
         if let Some(header) = host
@@ -472,6 +484,8 @@ impl WorkspaceFilesSurface {
                 )
                 .expect("empty TreeContent valid");
                 tree.set_activate_on_click(true);
+                tree.set_navigation_layout(true);
+                tree.set_navigation_selection_fill_only(true);
                 let tree_scroll =
                     ScrollContent::new(ScrollArea::default(), Content::new(FILES_TREE_ID, tree))
                         .scrollbar(true);
@@ -593,13 +607,9 @@ impl WorkspaceFilesSurface {
                     retry_btn.set_variant(ButtonVariant::Secondary);
                     panel_children.push(Content::new(FILES_STATUS_RETRY_BTN_ID, retry_btn));
                 }
-                let panel = card_panel(
-                    FILES_STATUS_PANEL_ID,
-                    Content::new(
-                        FILES_STATUS_STACK_ID,
-                        StackContent::vertical(Spacing::Tight.value(), panel_children),
-                    ),
-                    Insets::new(8.0, 10.0, 8.0, 10.0),
+                let panel = Content::new(
+                    FILES_STATUS_STACK_ID,
+                    StackContent::vertical(Spacing::Tight.value(), panel_children),
                 );
                 replace_stack_children(host, FILES_BODY_SLOT_ID, vec![panel]);
             }
@@ -791,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn files_header_uses_start_distribution_ellipsized_path_and_secondary_buttons() {
+    fn files_header_uses_quiet_icon_buttons_and_navigation_tree_layout() {
         let mut surface = WorkspaceFilesSurface::new();
         let mut host = ContentHost::with_actions(surface.content()).expect("files host");
         let long_path = "/Users/frankqin/workspace/very/deeply/nested/project/directory/src/components/surface/view.rs";
@@ -806,15 +816,11 @@ mod tests {
             name: "lib.rs".to_owned(),
             is_dir: false,
         }];
-        let model = view_model(long_path, &status, &items);
+        let mut model = view_model(long_path, &status, &items);
 
         surface.sync_view(&mut host, &model, ResponsiveWidthMode::Expanded);
         render_host(&mut host, 420.0, 600.0);
 
-        let header_frame = host
-            .get(FILES_HEADER_ROW_ID)
-            .expect("files header row mounted")
-            .frame();
         let path_frame = host
             .get(FILES_HEADER_ID)
             .expect("path label mounted")
@@ -824,11 +830,8 @@ mod tests {
             .expect("parent button mounted")
             .frame();
         assert!(
-            (parent_frame.min_x() - path_frame.max_x()) < 48.0,
-            "Start distribution should keep header controls beside path without a large void (header={}, path={}, parent={})",
-            header_frame.size.width,
-            path_frame.max_x(),
-            parent_frame.min_x()
+            parent_frame.max_x() <= path_frame.min_x() + 12.0,
+            "leading back icon button should sit before path (parent={parent_frame:?}, path={path_frame:?})"
         );
 
         let path_text = host
@@ -840,13 +843,35 @@ mod tests {
         assert!(path_text.chars().count() < long_path.chars().count());
         assert!(path_text.starts_with('…'));
 
-        for id in [FILES_PARENT_BTN_ID, FILES_HIDDEN_BTN_ID] {
+        for id in [
+            FILES_PARENT_BTN_ID,
+            FILES_HIDDEN_BTN_ID,
+            FILES_REFRESH_BTN_ID,
+        ] {
             let btn = host
                 .get(id)
                 .and_then(|c| c.component::<Button>())
                 .expect("header action button");
-            assert_eq!(btn.variant(), ButtonVariant::Secondary);
+            assert_eq!(btn.variant(), ButtonVariant::Quiet);
         }
+        let hidden_icon = host
+            .get(FILES_HIDDEN_ICON_ID)
+            .and_then(|c| c.component::<IconContent>())
+            .expect("hidden icon");
+        assert_eq!(hidden_icon.glyph().name, "tekes-hide");
+
+        model.show_hidden = true;
+        surface.sync_view(&mut host, &model, ResponsiveWidthMode::Expanded);
+        let hidden_icon = host
+            .get(FILES_HIDDEN_ICON_ID)
+            .and_then(|c| c.component::<IconContent>())
+            .expect("hidden icon toggled");
+        assert_eq!(hidden_icon.glyph().name, "tekes-show");
+        let hidden_btn = host
+            .get(FILES_HIDDEN_BTN_ID)
+            .and_then(|c| c.component::<Button>())
+            .expect("hidden button");
+        assert!(hidden_btn.is_selected());
     }
 
     #[test]

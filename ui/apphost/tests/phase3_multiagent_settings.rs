@@ -159,7 +159,7 @@ fn phase3_stacked_others_list_epoch_queue_and_child_run_missing() {
         TasksQueueContainer::build_list_card("agent-tasks", 220.0, workbench.clone()).unwrap();
 
     tasks_card.with_host(&mut |h| {
-        assert!(host_contains_text(h, TASKS_HEADER_ID, "队列 1"));
+        assert!(host_contains_text(h, TASKS_HEADER_ID, "Queue 1"));
         assert!(stack_children_count(h, TASKS_QUEUE_SECTION_ID) >= 1);
         assert!(stack_children_count(h, TASKS_JOBS_SECTION_ID) >= 1);
     });
@@ -247,7 +247,7 @@ fn phase3_stacked_others_list_epoch_queue_and_child_run_missing() {
             CHILD_RUN_HEADER_ID,
             CHILD_SUBAGENT_SESSION_ID
         ));
-        assert!(host_contains_text(h, CHILD_RUN_STATUS_ID, "只读轨迹已就绪"));
+        assert!(host_contains_text(h, CHILD_RUN_STATUS_ID, "Read-only"));
         assert!(
             h.get(CHILD_RUN_READER_ID)
                 .unwrap()

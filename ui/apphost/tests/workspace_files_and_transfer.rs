@@ -15,8 +15,8 @@ use tekes_agent_apphost::{
 use tekes_agent_components_ui::{
     ARTIFACT_BODY_SLOT_ID, ARTIFACT_HEADER_ID, ARTIFACT_TRANSFER_BAR_ID,
     ARTIFACT_TRANSFER_PRIMARY_BTN_ID, FILES_EMPTY_STATE_ID, FILES_FOOTER_TEXT_ID, FILES_HEADER_ID,
-    FILES_HIDDEN_BTN_ID, FILES_PARENT_BTN_ID, FILES_SEARCH_ID, FILES_STATUS_PANEL_ID,
-    FILES_STATUS_RETRY_BTN_ID, FILES_STATUS_TEXT_ID, FILES_TREE_ID,
+    FILES_HIDDEN_BTN_ID, FILES_PARENT_BTN_ID, FILES_SEARCH_ID, FILES_STATUS_RETRY_BTN_ID,
+    FILES_STATUS_STACK_ID, FILES_STATUS_TEXT_ID, FILES_TREE_ID,
 };
 use tekes_agent_contract::{SessionAddress, WorkspaceServiceEndpoint};
 use tekes_agent_presentation::RunController;
@@ -390,14 +390,14 @@ fn localized_files_follow_bound_project_directory_search_and_unresolved_switch()
             .unwrap()
             .component::<Button>()
             .unwrap();
-        assert_eq!(parent.label(), "上一级");
+        assert_eq!(parent.accessible_name(), "返回上一级目录");
         assert!(!parent.is_disabled());
         let hidden = h
             .get(FILES_HIDDEN_BTN_ID)
             .unwrap()
             .component::<Button>()
             .unwrap();
-        assert_eq!(hidden.label(), "隐藏文件 ✓");
+        assert!(hidden.is_selected());
         assert_eq!(hidden.accessible_name(), "不显示隐藏文件");
         assert_eq!(text(h, FILES_FOOTER_TEXT_ID), "仅显示此目录中的部分文件");
     });
@@ -488,7 +488,7 @@ fn files_and_artifact_containers_surface_status_and_transfer_bar() {
     files.with_host(&mut |h| {
         assert!(h.get(FILES_PARENT_BTN_ID).is_some());
         assert!(h.get(FILES_HIDDEN_BTN_ID).is_some());
-        assert!(h.get(FILES_STATUS_PANEL_ID).is_some());
+        assert!(h.get(FILES_STATUS_STACK_ID).is_some());
         assert!(h.get(FILES_STATUS_RETRY_BTN_ID).is_some());
     });
 
