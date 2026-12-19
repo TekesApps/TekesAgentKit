@@ -877,7 +877,24 @@ fn apply_transcript_intents(
                     workbench.navigate_to_turn(addr, turn_key);
                 }
             }
-            TranscriptIntent::CopyLatest
+            TranscriptIntent::CopyText(text) => {
+                workbench.copy_to_clipboard(&text);
+                workbench.bump_revision();
+            }
+            TranscriptIntent::EditInput { text, .. } => {
+                if let Some(dest) = run
+                    .run_snapshot()
+                    .selection
+                    .as_ref()
+                    .map(|s| &s.destination)
+                {
+                    run.set_draft_text(dest, text);
+                }
+                workbench.bump_revision();
+            }
+            TranscriptIntent::FeedbackTurn { .. }
+            | TranscriptIntent::ForkTurn { .. }
+            | TranscriptIntent::CopyLatest
             | TranscriptIntent::FeedbackLatest { .. }
             | TranscriptIntent::ForkLatest => {
                 workbench.bump_revision();

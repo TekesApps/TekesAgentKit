@@ -837,6 +837,14 @@ pub(crate) mod ui_helpers {
         Content::new(id, panel)
     }
 
+    pub(crate) fn composer_panel(id: ComponentId, child: Content, padding: Insets) -> Content {
+        let mut panel = PanelContent::new(child)
+            .expect("PanelContent children must satisfy curve rules")
+            .with_composer(true);
+        let _ = panel.set_padding(Some(padding));
+        Content::new(id, panel)
+    }
+
     /// Calm tonal container with a subtle vertical left accent rail (used for reasoning blocks).
     #[derive(Debug)]
     pub(crate) struct AccentPanel {

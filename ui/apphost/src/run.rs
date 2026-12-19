@@ -557,7 +557,37 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     }
                     TranscriptIntent::Reconnect => run.reconnect(),
                     TranscriptIntent::OpenSettings => workbench.trigger_open_settings(),
-                    TranscriptIntent::CopyLatest
+                    TranscriptIntent::CopyText(text) => {
+                        workbench.copy_to_clipboard(&text);
+                        workbench.bump_revision();
+                    }
+                    TranscriptIntent::EditInput { text, .. } => {
+                        if !self.transcript_only
+                            && let Some(dest) =
+                                snapshot.selection.as_ref().map(|s| s.destination.clone())
+                        {
+                            let end = text.encode_utf16().count();
+                            run.set_draft_text(&dest, text);
+                            let updated = run.run_snapshot();
+                            self.composer.sync_editor_source(
+                                host,
+                                &updated,
+                                tekes_ui_controls::ExternalSelection::Set(end..end),
+                            );
+                            self.last_editor_composing = ComposerSurface::composing(host);
+                            if !self.last_editor_composing {
+                                let current = ComposerSurface::editor_source(host);
+                                self.last_editor_text = (current
+                                    == Some(updated.draft.text.as_str()))
+                                .then(|| current.expect("matched editor source").to_owned());
+                            }
+                            let _ = host.focus(Some(COMPOSER_EDITOR_ID), true);
+                        }
+                        workbench.bump_revision();
+                    }
+                    TranscriptIntent::FeedbackTurn { .. }
+                    | TranscriptIntent::ForkTurn { .. }
+                    | TranscriptIntent::CopyLatest
                     | TranscriptIntent::FeedbackLatest { .. }
                     | TranscriptIntent::ForkLatest => {
                         workbench.bump_revision();

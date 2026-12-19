@@ -9,6 +9,7 @@ use crate::ui_helpers::{
     AccentPanel, CONVERSATION_GUTTER, CenteredColumn, UserBubble, caption_text, card_panel,
     icon_button, label_text, plain_icon, secondary_icon_row, secondary_text,
 };
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use tekes_agent_presentation::{
@@ -57,11 +58,33 @@ pub enum TranscriptIntent {
     },
     Reconnect,
     OpenSettings,
+    CopyText(String),
+    EditInput {
+        turn_key: String,
+        text: String,
+    },
+    FeedbackTurn {
+        turn_key: String,
+        positive: bool,
+    },
+    ForkTurn {
+        turn_key: String,
+    },
     CopyLatest,
     FeedbackLatest {
         positive: bool,
     },
     ForkLatest,
+}
+
+const TRANSCRIPT_TURN_STRIDE: u64 = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FootnoteAction {
+    Copy(String),
+    EditInput { turn_key: String, text: String },
+    Feedback { turn_key: String, positive: bool },
+    Fork { turn_key: String },
 }
 
 /// Borderless scrollable reading surface driven by `ReadingController` so prepend pagination
@@ -376,14 +399,18 @@ fn history_attachments(
 struct TurnRenderModel {
     turn_key: String,
     user_text: String,
+    input_timestamp_ms: Option<i64>,
+    is_input_pending: bool,
     attachments: Vec<HistoryAttachment>,
     reasoning_parts: Vec<String>,
     reasoning_duration: Option<String>,
     tools: Vec<TurnToolModel>,
     assistant_markdown: String,
+    output_ended_at_ms: Option<i64>,
     error_text: Option<String>,
     info_text: Option<String>,
     show_thinking: bool,
+    is_settled_output: bool,
     is_latest_settled: bool,
 }
 
@@ -468,6 +495,8 @@ pub struct TranscriptSurface {
     activity_toggle_targets: BTreeMap<ComponentId, String>,
     tool_action_targets: BTreeMap<ComponentId, TranscriptToolTarget>,
     turn_tool_action_ids: BTreeMap<String, Vec<ComponentId>>,
+    footnote_actions: BTreeMap<ComponentId, FootnoteAction>,
+    turn_footnote_ids: BTreeMap<String, Vec<ComponentId>>,
     expanded_activity_turns: BTreeSet<String>,
     default_expand_thinking: bool,
     show_reasoning: bool,
@@ -520,6 +549,8 @@ impl TranscriptSurface {
             activity_toggle_targets: BTreeMap::new(),
             tool_action_targets: BTreeMap::new(),
             turn_tool_action_ids: BTreeMap::new(),
+            footnote_actions: BTreeMap::new(),
+            turn_footnote_ids: BTreeMap::new(),
             expanded_activity_turns: BTreeSet::new(),
             default_expand_thinking: false,
             show_reasoning: true,
@@ -627,6 +658,8 @@ impl TranscriptSurface {
             )
             .with_flexible_child(TRANSCRIPT_SCROLL_ID),
         )
+        .with_surface("canvas")
+        .expect("canvas surface is declared")
     }
 
     pub fn set_search_open(&mut self, host: &mut ContentHost, open: bool) {
@@ -694,6 +727,11 @@ impl TranscriptSurface {
                 self.attachment_targets.remove(&id);
             }
         }
+        if let Some(footnote_ids) = self.turn_footnote_ids.remove(turn_key) {
+            for id in footnote_ids {
+                self.footnote_actions.remove(&id);
+            }
+        }
         self.turn_rich_ids.remove(turn_key);
     }
 
@@ -704,9 +742,10 @@ impl TranscriptSurface {
         expanded: bool,
     ) -> Content {
         let slot = self.slot_for_turn(&turn.turn_key);
-        let base = TRANSCRIPT_TURN_BASE + slot * 32;
+        let base = TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE;
         let root_id = ComponentId(base);
         let mut children = Vec::new();
+        let mut footnote_ids = Vec::new();
 
         if !turn.user_text.is_empty() {
             let bubble = UserBubble::content(
@@ -719,6 +758,51 @@ impl TranscriptSurface {
             let row = StackContent::horizontal(0.0, vec![bubble])
                 .into_content_with_distribution(ComponentId(base + 1), MainAxisDistribution::End);
             children.push(row);
+
+            let mut input_actions = Vec::new();
+            let time_label = if turn.is_input_pending {
+                Some(self.locale.text("Unread", "未读").to_owned())
+            } else {
+                turn.input_timestamp_ms
+                    .and_then(|ms| format_short_clock_time(ms, self.locale))
+            };
+            if let Some(label) = time_label {
+                input_actions.push(Content::new(ComponentId(base + 21), caption_text(label)));
+            }
+            let edit_id = ComponentId(base + 22);
+            let edit_btn = icon_button(
+                ComponentId(base + 23),
+                "tekes-edit",
+                self.locale.text("Edit and resend", "编辑并重发"),
+            );
+            self.footnote_actions.insert(
+                edit_id,
+                FootnoteAction::EditInput {
+                    turn_key: turn.turn_key.clone(),
+                    text: turn.user_text.clone(),
+                },
+            );
+            footnote_ids.push(edit_id);
+            input_actions.push(Content::new(edit_id, edit_btn));
+
+            let copy_input_id = ComponentId(base + 24);
+            let copy_input_btn = icon_button(
+                ComponentId(base + 25),
+                "tekes-copy",
+                self.locale.text("Copy", "复制"),
+            );
+            self.footnote_actions
+                .insert(copy_input_id, FootnoteAction::Copy(turn.user_text.clone()));
+            footnote_ids.push(copy_input_id);
+            input_actions.push(Content::new(copy_input_id, copy_input_btn));
+
+            let input_footnote_row =
+                StackContent::horizontal(Spacing::Tight.value(), input_actions)
+                    .into_content_with_distribution(
+                        ComponentId(base + 20),
+                        MainAxisDistribution::End,
+                    );
+            children.push(input_footnote_row);
         }
 
         if !turn.attachments.is_empty() {
@@ -847,7 +931,7 @@ impl TranscriptSurface {
                     secondary_text(title_label),
                 )],
             )
-            .into_content_with_padding(ComponentId(base + 10), Insets::new(3.0, 6.0, 3.0, 0.0));
+            .into_content_with_padding(ComponentId(base + 10), Insets::new(3.0, 8.0, 3.0, 8.0));
             let mut toggle_btn = Button::new(toggle_inner)
                 .with_accessible_name(activity_title)
                 .with_frame_policy(ButtonFramePolicy::Exact);
@@ -1021,40 +1105,106 @@ impl TranscriptSurface {
             children.push(Content::new(ComponentId(base + 17), notice));
         }
 
-        if turn.is_latest_settled {
-            let copy_btn = icon_button(
-                TRANSCRIPT_COPY_ICON_ID,
-                "tekes-copy",
-                self.locale.text("Copy", "复制"),
-            );
+        if turn.is_settled_output {
+            let (
+                row_id,
+                copy_btn_id,
+                copy_icon_id,
+                up_btn_id,
+                up_icon_id,
+                down_btn_id,
+                down_icon_id,
+                fork_btn_id,
+                fork_icon_id,
+            ) = if turn.is_latest_settled {
+                (
+                    TRANSCRIPT_FOOTNOTE_ROW_ID,
+                    TRANSCRIPT_COPY_BTN_ID,
+                    TRANSCRIPT_COPY_ICON_ID,
+                    TRANSCRIPT_UP_BTN_ID,
+                    TRANSCRIPT_UP_ICON_ID,
+                    TRANSCRIPT_DOWN_BTN_ID,
+                    TRANSCRIPT_DOWN_ICON_ID,
+                    TRANSCRIPT_FORK_BTN_ID,
+                    TRANSCRIPT_FORK_ICON_ID,
+                )
+            } else {
+                (
+                    ComponentId(base + 30),
+                    ComponentId(base + 31),
+                    ComponentId(base + 32),
+                    ComponentId(base + 33),
+                    ComponentId(base + 34),
+                    ComponentId(base + 35),
+                    ComponentId(base + 36),
+                    ComponentId(base + 37),
+                    ComponentId(base + 38),
+                )
+            };
+            let copy_btn =
+                icon_button(copy_icon_id, "tekes-copy", self.locale.text("Copy", "复制"));
             let up_btn = icon_button(
-                TRANSCRIPT_UP_ICON_ID,
+                up_icon_id,
                 "tekes-thumbs-up",
                 self.locale.text("Good response", "赞成此回复"),
             );
             let down_btn = icon_button(
-                TRANSCRIPT_DOWN_ICON_ID,
+                down_icon_id,
                 "tekes-thumbs-down",
                 self.locale.text("Bad response", "不赞成此回复"),
             );
             let fork_btn = icon_button(
-                TRANSCRIPT_FORK_ICON_ID,
+                fork_icon_id,
                 "tekes-fork",
                 self.locale.text("Fork thread", "分叉对话"),
             );
+            self.footnote_actions.insert(
+                copy_btn_id,
+                FootnoteAction::Copy(turn.assistant_markdown.clone()),
+            );
+            self.footnote_actions.insert(
+                up_btn_id,
+                FootnoteAction::Feedback {
+                    turn_key: turn.turn_key.clone(),
+                    positive: true,
+                },
+            );
+            self.footnote_actions.insert(
+                down_btn_id,
+                FootnoteAction::Feedback {
+                    turn_key: turn.turn_key.clone(),
+                    positive: false,
+                },
+            );
+            self.footnote_actions.insert(
+                fork_btn_id,
+                FootnoteAction::Fork {
+                    turn_key: turn.turn_key.clone(),
+                },
+            );
+            footnote_ids.extend([copy_btn_id, up_btn_id, down_btn_id, fork_btn_id]);
+
+            let mut row_items = vec![
+                Content::new(copy_btn_id, copy_btn),
+                Content::new(up_btn_id, up_btn),
+                Content::new(down_btn_id, down_btn),
+                Content::new(fork_btn_id, fork_btn),
+            ];
+            if let Some(ended_at_ms) = turn.output_ended_at_ms
+                && let Some(ts) = format_day_clock_time(ended_at_ms, self.locale)
+            {
+                row_items.push(Content::new(ComponentId(base + 39), caption_text(ts)));
+            }
             let footnote_row = Content::new(
-                TRANSCRIPT_FOOTNOTE_ROW_ID,
-                StackContent::horizontal(
-                    Spacing::Tight.value(),
-                    vec![
-                        Content::new(TRANSCRIPT_COPY_BTN_ID, copy_btn),
-                        Content::new(TRANSCRIPT_UP_BTN_ID, up_btn),
-                        Content::new(TRANSCRIPT_DOWN_BTN_ID, down_btn),
-                        Content::new(TRANSCRIPT_FORK_BTN_ID, fork_btn),
-                    ],
-                ),
+                row_id,
+                StackContent::horizontal(Spacing::Tight.value(), row_items),
             );
             children.push(footnote_row);
+        }
+
+        if !footnote_ids.is_empty() {
+            self.turn_footnote_ids
+                .insert(turn.turn_key.clone(), footnote_ids);
         }
 
         Content::new(root_id, StackContent::vertical(10.0, children))
@@ -1407,7 +1557,9 @@ impl TranscriptSurface {
                 ^ self.expanded_activity_turns.contains(&turn.turn_key);
             desired_keys.push(turn.turn_key.clone());
             desired_sigs.insert(turn.turn_key.clone(), (turn, expanded));
-            turn_ids.push(ComponentId(TRANSCRIPT_TURN_BASE + slot * 32));
+            turn_ids.push(ComponentId(
+                TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE,
+            ));
         }
 
         let switched_doc = self.selected_key != reading_key || self.doc_version.is_none();
@@ -1478,7 +1630,9 @@ impl TranscriptSurface {
         for key in &removed_keys {
             self.release_turn_metadata(key);
             if let Some(&slot) = self.turn_key_to_slot.get(key) {
-                remove_ids.push(ComponentId(TRANSCRIPT_TURN_BASE + slot * 32));
+                remove_ids.push(ComponentId(
+                    TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE,
+                ));
             }
         }
         let mut insert_contents = Vec::with_capacity(changed_indices.len());
@@ -1487,7 +1641,9 @@ impl TranscriptSurface {
             if self.mounted_turn_sigs.contains_key(&turn.turn_key) {
                 self.release_turn_metadata(&turn.turn_key);
                 let slot = self.slot_for_turn(&turn.turn_key);
-                remove_ids.push(ComponentId(TRANSCRIPT_TURN_BASE + slot * 32));
+                remove_ids.push(ComponentId(
+                    TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE,
+                ));
             }
             insert_contents.push(self.build_turn_content(dest_key, turn, *expanded));
         }
@@ -1676,6 +1832,31 @@ impl TranscriptSurface {
                     }
                     continue;
                 }
+                if let Some(action) = self.footnote_actions.get(&record.action.target) {
+                    match action {
+                        FootnoteAction::Copy(text) => {
+                            out.push(TranscriptIntent::CopyText(text.clone()));
+                        }
+                        FootnoteAction::EditInput { turn_key, text } => {
+                            out.push(TranscriptIntent::EditInput {
+                                turn_key: turn_key.clone(),
+                                text: text.clone(),
+                            });
+                        }
+                        FootnoteAction::Feedback { turn_key, positive } => {
+                            out.push(TranscriptIntent::FeedbackTurn {
+                                turn_key: turn_key.clone(),
+                                positive: *positive,
+                            });
+                        }
+                        FootnoteAction::Fork { turn_key } => {
+                            out.push(TranscriptIntent::ForkTurn {
+                                turn_key: turn_key.clone(),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 match record.action.target {
                     id if id == TRANSCRIPT_EARLIER_BTN_ID => {
                         if let Some(tekes_agent_presentation::ComposerDestination::Run { scope }) =
@@ -1825,7 +2006,7 @@ impl TranscriptSurface {
         let Some(doc_ver) = self.doc_version.as_ref().cloned() else {
             return Err("missing doc_version".to_owned());
         };
-        let item_id = ComponentId(TRANSCRIPT_TURN_BASE + slot * 32);
+        let item_id = ComponentId(TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE);
         let mut text = RevealTextAdapter;
         host.reveal_scroll_reading_item(
             TRANSCRIPT_SCROLL_ID,
@@ -1893,6 +2074,85 @@ fn truncate_single_line(text: &str, max_chars: usize) -> String {
     let mut out: String = single.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+fn timestamp_to_ms(raw: f64) -> Option<i64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let ms = if raw >= 1e11 { raw } else { raw * 1000.0 };
+    if ms < 0.0 || ms > (i64::MAX / 2) as f64 {
+        return None;
+    }
+    Some(ms.round() as i64)
+}
+
+fn timestamp_ms_to_local(ms: i64) -> Option<DateTime<Local>> {
+    Local.timestamp_millis_opt(ms).single()
+}
+
+fn format_short_clock_time_at<Tz: TimeZone>(
+    dt: DateTime<Tz>,
+    locale: crate::AgentLocale,
+) -> String {
+    let (is_pm, hour12) = dt.hour12();
+    let minute = dt.minute();
+    match locale {
+        crate::AgentLocale::En => {
+            let period = if is_pm { "PM" } else { "AM" };
+            format!("{hour12}:{minute:02} {period}")
+        }
+        crate::AgentLocale::ZhHans => {
+            let period = if is_pm { "下午" } else { "上午" };
+            format!("{period}{hour12}:{minute:02}")
+        }
+    }
+}
+
+fn format_short_clock_time(ms: i64, locale: crate::AgentLocale) -> Option<String> {
+    let dt = timestamp_ms_to_local(ms)?;
+    Some(format_short_clock_time_at(dt, locale))
+}
+
+/// Exact TekesSwift (`TurnEvaluationPresentation.dayClockTime`) formatting:
+/// - `0..7` local calendar days (including today): abbreviated weekday + 12-hour clock.
+/// - `>= 7` (or future): numeric month/day + 12-hour clock.
+fn format_day_clock_time_at<Tz: TimeZone>(
+    dt: DateTime<Tz>,
+    now: DateTime<Tz>,
+    locale: crate::AgentLocale,
+) -> String {
+    let clock = format_short_clock_time_at(dt.clone(), locale);
+    let day_distance = (now.date_naive() - dt.date_naive()).num_days();
+    if (0..7).contains(&day_distance) {
+        let weekday = match (dt.weekday(), locale) {
+            (chrono::Weekday::Mon, crate::AgentLocale::En) => "Mon",
+            (chrono::Weekday::Tue, crate::AgentLocale::En) => "Tue",
+            (chrono::Weekday::Wed, crate::AgentLocale::En) => "Wed",
+            (chrono::Weekday::Thu, crate::AgentLocale::En) => "Thu",
+            (chrono::Weekday::Fri, crate::AgentLocale::En) => "Fri",
+            (chrono::Weekday::Sat, crate::AgentLocale::En) => "Sat",
+            (chrono::Weekday::Sun, crate::AgentLocale::En) => "Sun",
+            (chrono::Weekday::Mon, crate::AgentLocale::ZhHans) => "周一",
+            (chrono::Weekday::Tue, crate::AgentLocale::ZhHans) => "周二",
+            (chrono::Weekday::Wed, crate::AgentLocale::ZhHans) => "周三",
+            (chrono::Weekday::Thu, crate::AgentLocale::ZhHans) => "周四",
+            (chrono::Weekday::Fri, crate::AgentLocale::ZhHans) => "周五",
+            (chrono::Weekday::Sat, crate::AgentLocale::ZhHans) => "周六",
+            (chrono::Weekday::Sun, crate::AgentLocale::ZhHans) => "周日",
+        };
+        format!("{weekday} {clock}")
+    } else {
+        match locale {
+            crate::AgentLocale::En => format!("{}/{}, {clock}", dt.month(), dt.day()),
+            crate::AgentLocale::ZhHans => format!("{}月{}日 {clock}", dt.month(), dt.day()),
+        }
+    }
+}
+
+fn format_day_clock_time(ms: i64, locale: crate::AgentLocale) -> Option<String> {
+    let dt = timestamp_ms_to_local(ms)?;
+    Some(format_day_clock_time_at(dt, Local::now(), locale))
 }
 
 fn format_reasoning_duration(
@@ -2276,14 +2536,18 @@ fn collect_turn_models(
                     current = Some(TurnRenderModel {
                         turn_key: key,
                         user_text: text.into_owned(),
+                        input_timestamp_ms: item.time.and_then(timestamp_to_ms),
+                        is_input_pending: item.is_provisional,
                         attachments: history_attachments(item, locale),
                         reasoning_parts: Vec::new(),
                         reasoning_duration: None,
                         tools: Vec::new(),
                         assistant_markdown: String::new(),
+                        output_ended_at_ms: None,
                         error_text: None,
                         info_text: None,
                         show_thinking: false,
+                        is_settled_output: false,
                         is_latest_settled: false,
                     });
                 }
@@ -2293,14 +2557,18 @@ fn collect_turn_models(
                         TurnRenderModel {
                             turn_key: format!("fallback-turn-{idx}"),
                             user_text: String::new(),
+                            input_timestamp_ms: None,
+                            is_input_pending: false,
                             attachments: Vec::new(),
                             reasoning_parts: Vec::new(),
                             reasoning_duration: None,
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
+                            output_ended_at_ms: None,
                             error_text: None,
                             info_text: None,
                             show_thinking: false,
+                            is_settled_output: false,
                             is_latest_settled: false,
                         }
                     });
@@ -2312,14 +2580,18 @@ fn collect_turn_models(
                         TurnRenderModel {
                             turn_key: format!("fallback-turn-{idx}"),
                             user_text: String::new(),
+                            input_timestamp_ms: None,
+                            is_input_pending: false,
                             attachments: Vec::new(),
                             reasoning_parts: Vec::new(),
                             reasoning_duration: None,
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
+                            output_ended_at_ms: None,
                             error_text: None,
                             info_text: None,
                             show_thinking: false,
+                            is_settled_output: false,
                             is_latest_settled: false,
                         }
                     });
@@ -2334,6 +2606,10 @@ fn collect_turn_models(
                             entry.assistant_markdown.push_str("\n\n");
                         }
                         entry.assistant_markdown.push_str(&item.text);
+                        if !item.is_provisional {
+                            entry.output_ended_at_ms = item.time.and_then(timestamp_to_ms);
+                            entry.is_settled_output = true;
+                        }
                     }
                 }
             }
@@ -2349,14 +2625,18 @@ fn collect_turn_models(
             fallback_turns.push(TurnRenderModel {
                 turn_key: "__search-empty__".to_owned(),
                 user_text: String::new(),
+                input_timestamp_ms: None,
+                is_input_pending: false,
                 attachments: Vec::new(),
                 reasoning_parts: Vec::new(),
                 reasoning_duration: None,
                 tools: Vec::new(),
                 assistant_markdown: String::new(),
+                output_ended_at_ms: None,
                 error_text: None,
                 info_text: Some(empty_msg),
                 show_thinking: false,
+                is_settled_output: false,
                 is_latest_settled: false,
             });
         }
@@ -2371,14 +2651,18 @@ fn collect_turn_models(
         models.push(TurnRenderModel {
             turn_key: format!("__notice_{idx}__"),
             user_text: String::new(),
+            input_timestamp_ms: None,
+            is_input_pending: false,
             attachments: Vec::new(),
             reasoning_parts: Vec::new(),
             reasoning_duration: None,
             tools: Vec::new(),
             assistant_markdown: String::new(),
+            output_ended_at_ms: None,
             error_text: Some(notice.item.text.clone()),
             info_text: None,
             show_thinking: false,
+            is_settled_output: false,
             is_latest_settled: false,
         });
     }
@@ -2478,6 +2762,7 @@ fn collect_turn_models(
         let mut assistant_chunks = Vec::new();
         let mut error_chunks = Vec::new();
         let mut has_provisional = false;
+        let mut last_settled_assistant_time: Option<f64> = None;
         for output in &section.outputs {
             if output.item.is_provisional {
                 has_provisional = true;
@@ -2496,8 +2781,23 @@ fn collect_turn_models(
             }
             if !output.item.text.trim().is_empty() {
                 assistant_chunks.push(output.item.text.clone());
+                if !output.item.is_provisional && output.item.time.is_some() {
+                    last_settled_assistant_time = output.item.time;
+                }
             }
         }
+        let input_timestamp_ms = section
+            .inputs
+            .first()
+            .and_then(|i| i.item.time)
+            .or_else(|| section.turn.and_then(|t| t.started_at))
+            .and_then(timestamp_to_ms);
+        let is_input_pending = section.inputs.iter().any(|i| i.item.is_provisional);
+        let output_ended_at_ms = section
+            .turn
+            .and_then(|t| t.ended_at)
+            .or(last_settled_assistant_time)
+            .and_then(timestamp_to_ms);
         let reasoning_duration = if !reasoning_parts.is_empty() {
             section
                 .turn
@@ -2547,18 +2847,25 @@ fn collect_turn_models(
             continue;
         }
 
+        let is_settled_output = !has_provisional
+            && !show_thinking
+            && (!assistant_markdown.is_empty() || section.turn.and_then(|t| t.ended_at).is_some());
         provisional_flags.push(has_provisional);
         models.push(TurnRenderModel {
             turn_key,
             user_text,
+            input_timestamp_ms,
+            is_input_pending,
             attachments,
             reasoning_parts,
             reasoning_duration,
             tools,
             assistant_markdown,
+            output_ended_at_ms,
             error_text,
             info_text: None,
             show_thinking,
+            is_settled_output,
             is_latest_settled: false,
         });
     }
@@ -2579,14 +2886,18 @@ fn collect_turn_models(
         models.push(TurnRenderModel {
             turn_key: "__search-empty__".to_owned(),
             user_text: String::new(),
+            input_timestamp_ms: None,
+            is_input_pending: false,
             attachments: Vec::new(),
             reasoning_parts: Vec::new(),
             reasoning_duration: None,
             tools: Vec::new(),
             assistant_markdown: String::new(),
+            output_ended_at_ms: None,
             error_text: None,
             info_text: Some(empty_msg),
             show_thinking: false,
+            is_settled_output: false,
             is_latest_settled: false,
         });
     }
@@ -3135,5 +3446,190 @@ mod tests {
             "unexpected raw *斜体* in: {plain:?}"
         );
         assert!(!plain.contains("~~"), "unexpected raw ~~ in: {plain:?}");
+    }
+
+    #[test]
+    fn timestamp_formatters_match_tekes_swift_day_clock_rules() {
+        use chrono::FixedOffset;
+        let tz = FixedOffset::east_opt(8 * 3600).expect("UTC+8");
+        let now = tz.with_ymd_and_hms(2026, 12, 19, 15, 0, 0).unwrap();
+
+        // Today (0 days): abbreviated weekday + 12h clock.
+        assert_eq!(
+            format_short_clock_time_at(now, crate::AgentLocale::En),
+            "3:00 PM"
+        );
+        assert_eq!(
+            format_short_clock_time_at(now, crate::AgentLocale::ZhHans),
+            "下午3:00"
+        );
+        assert_eq!(
+            format_day_clock_time_at(now, now, crate::AgentLocale::En),
+            "Sat 3:00 PM"
+        );
+        assert_eq!(
+            format_day_clock_time_at(now, now, crate::AgentLocale::ZhHans),
+            "周六 下午3:00"
+        );
+
+        // 3 days ago (< 7): weekday + 12h clock.
+        let three_days = tz.with_ymd_and_hms(2026, 12, 16, 10, 42, 0).unwrap();
+        assert_eq!(
+            format_day_clock_time_at(three_days, now, crate::AgentLocale::En),
+            "Wed 10:42 AM"
+        );
+        assert_eq!(
+            format_day_clock_time_at(three_days, now, crate::AgentLocale::ZhHans),
+            "周三 上午10:42"
+        );
+
+        // 6 days ago (< 7): still weekday + 12h clock.
+        let six_days = tz.with_ymd_and_hms(2026, 12, 13, 0, 5, 0).unwrap();
+        assert_eq!(
+            format_day_clock_time_at(six_days, now, crate::AgentLocale::En),
+            "Sun 12:05 AM"
+        );
+        assert_eq!(
+            format_day_clock_time_at(six_days, now, crate::AgentLocale::ZhHans),
+            "周日 上午12:05"
+        );
+
+        // 7 days ago (>= 7): month/day + 12h clock.
+        let seven_days = tz.with_ymd_and_hms(2026, 12, 12, 10, 42, 0).unwrap();
+        assert_eq!(
+            format_day_clock_time_at(seven_days, now, crate::AgentLocale::En),
+            "12/12, 10:42 AM"
+        );
+        assert_eq!(
+            format_day_clock_time_at(seven_days, now, crate::AgentLocale::ZhHans),
+            "12月12日 上午10:42"
+        );
+    }
+
+    #[test]
+    fn transcript_declares_canvas_surface_and_renders_input_and_output_footnotes_on_every_turn() {
+        let root = TranscriptSurface::build_content();
+        assert_eq!(root.surface(), Some("canvas"));
+
+        let mut surface = TranscriptSurface::new();
+        let mut host = ContentHost::with_actions(root).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+
+        let ts1 = 1_797_648_000_000.0;
+        let ts2 = 1_797_648_060_000.0;
+        snapshot.transcript.turns.push(make_turn(
+            "t1",
+            "completed",
+            Some(ts1),
+            Some(ts1 + 5_000.0),
+        ));
+        snapshot.transcript.items.push(make_item(
+            "u1",
+            "t1",
+            TranscriptItemKind::User,
+            "first prompt",
+        ));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "first reply",
+        ));
+
+        snapshot.transcript.turns.push(make_turn(
+            "t2",
+            "completed",
+            Some(ts2),
+            Some(ts2 + 5_000.0),
+        ));
+        snapshot.transcript.items.push(make_item(
+            "u2",
+            "t2",
+            TranscriptItemKind::User,
+            "second prompt",
+        ));
+        snapshot.transcript.items.push(make_item(
+            "a2",
+            "t2",
+            TranscriptItemKind::Assistant,
+            "second reply",
+        ));
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+
+        // Both settled turns have output footnotes; latest uses singleton TRANSCRIPT_COPY_BTN_ID.
+        let slot1 = surface.turn_key_to_slot["t1"];
+        let base1 = TRANSCRIPT_TURN_BASE + slot1 * TRANSCRIPT_TURN_STRIDE;
+        let slot2 = surface.turn_key_to_slot["t2"];
+        let base2 = TRANSCRIPT_TURN_BASE + slot2 * TRANSCRIPT_TURN_STRIDE;
+
+        assert!(
+            host.get(ComponentId(base1 + 20)).is_some(),
+            "t1 input footnote"
+        );
+        assert!(
+            host.get(ComponentId(base1 + 30)).is_some(),
+            "t1 output footnote"
+        );
+        assert!(
+            host.get(ComponentId(base1 + 39)).is_some(),
+            "t1 output timestamp"
+        );
+        assert!(
+            host.get(ComponentId(base2 + 20)).is_some(),
+            "t2 input footnote"
+        );
+        assert!(
+            host.get(TRANSCRIPT_FOOTNOTE_ROW_ID).is_some(),
+            "t2 singleton footnote"
+        );
+        assert!(host.get(TRANSCRIPT_COPY_BTN_ID).is_some(), "t2 copy button");
+        assert!(
+            host.get(ComponentId(base2 + 39)).is_some(),
+            "t2 output timestamp"
+        );
+
+        // Clicking input Copy emits CopyText; clicking input Edit emits EditInput.
+        let click = |target: ComponentId, h: &ContentHost| ContentActionRecord {
+            action: tekes_ui_controls::composition::ContentAction {
+                target,
+                kind: ContentActionKind::Activate,
+                source: tekes_ui_controls::composition::ContentActionSource::Pointer,
+            },
+            mount: h.get(target).unwrap().mount_identity(),
+            payload: None,
+        };
+        let copy_rec = click(ComponentId(base1 + 24), &host);
+        let copy_intents = surface.handle_actions(&mut host, &snapshot, &[copy_rec]);
+        assert_eq!(
+            copy_intents,
+            vec![TranscriptIntent::CopyText("first prompt".to_owned())]
+        );
+        let edit_rec = click(ComponentId(base1 + 22), &host);
+        let edit_intents = surface.handle_actions(&mut host, &snapshot, &[edit_rec]);
+        assert_eq!(
+            edit_intents,
+            vec![TranscriptIntent::EditInput {
+                turn_key: "t1".to_owned(),
+                text: "first prompt".to_owned(),
+            }]
+        );
+        let latest_rec = click(TRANSCRIPT_COPY_BTN_ID, &host);
+        let latest_copy = surface.handle_actions(&mut host, &snapshot, &[latest_rec]);
+        assert_eq!(
+            latest_copy,
+            vec![TranscriptIntent::CopyText("second reply".to_owned())]
+        );
+
+        // Provisional user message shows "Unread" / "未读".
+        let mut pending = snapshot.clone();
+        pending.transcript.items[2].is_provisional = true;
+        surface.sync(&mut host, &pending, &[], ResponsiveWidthMode::Expanded);
+        let pending_time = host
+            .get(ComponentId(base2 + 21))
+            .and_then(|n| n.component::<TextContent>())
+            .expect("pending input caption");
+        assert_eq!(pending_time.text(), "Unread");
     }
 }
