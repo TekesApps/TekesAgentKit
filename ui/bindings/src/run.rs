@@ -11,15 +11,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tekes_agent_contract::{
-    ComposerAnnotation, PromptMode, Result, SessionAddress, SessionPreset,
-    SessionPresetDescription, SessionPresetLayer, SessionPresetResolution,
+    ComposerAnnotation, ForkRequest, PromptMode, Result, SessionAddress, SessionFeedbackFailure,
+    SessionMessageFeedback, SessionMessageFeedbackList, SessionMessageFeedbackRating,
+    SessionPreset, SessionPresetDescription, SessionPresetLayer, SessionPresetResolution,
 };
 use tekes_agent_presentation::{
     ActionableApprovalLabels, ActionablePrompt, ComposerArtifact, ComposerDestination,
-    ComposerDraft, HarnessArchivedHint, PreparedSubmission, RunController, RunScope, RunSnapshot,
-    SidebarEndpointSource, SidebarPreferences, SidebarProjection, SubmissionPreparation,
-    SummaryFacts, ThreadPreferences, TranscriptDocument, canonical_session_title,
-    normalize_timestamp_ms, project_sidebar, thread_activity,
+    ComposerDraft, FeedbackChange, FeedbackWritePlan, HarnessArchivedHint, PreparedSubmission,
+    RunController, RunPhase, RunScope, RunSnapshot, SidebarEndpointSource, SidebarPreferences,
+    SidebarProjection, SubmissionPreparation, SummaryFacts, ThreadPreferences, TranscriptDocument,
+    TurnFeedbackTarget, canonical_session_title, increased_fork_title, normalize_timestamp_ms,
+    plan_feedback_change, project_sidebar, thread_activity,
 };
 use tekes_agent_session::{
     ConnectionState, MemoryProjectionStore, SessionHistoryLease, SessionProjection, SessionRuntime,
@@ -412,6 +414,11 @@ struct RunUiState {
     draft_selected_preset_id: Option<String>,
     draft_preset_stale_notice: Option<String>,
     preset_catalog_generation: u64,
+    feedback_by_session: BTreeMap<String, BTreeMap<String, SessionMessageFeedback>>,
+    optimistic_feedback: BTreeMap<(String, String), (u64, Option<SessionMessageFeedbackRating>)>,
+    feedback_loaded: BTreeMap<String, u64>,
+    next_feedback_op_id: u64,
+    pending_fork_navigation: Option<SessionAddress>,
     revision: u64,
 }
 
@@ -934,6 +941,11 @@ impl RunWorkbenchBinding {
             draft_selected_preset_id: None,
             draft_preset_stale_notice: None,
             preset_catalog_generation: 0,
+            feedback_by_session: BTreeMap::new(),
+            optimistic_feedback: BTreeMap::new(),
+            feedback_loaded: BTreeMap::new(),
+            next_feedback_op_id: 0,
+            pending_fork_navigation: None,
             revision: 1,
         }));
         let selection_publish = Arc::new(Mutex::new(()));
@@ -1041,6 +1053,436 @@ impl RunWorkbenchBinding {
     pub fn supports_harness_archive(&self) -> bool {
         self.runtime
             .inspect(|s| s.endpoint_capabilities.supports("session.archive"))
+    }
+
+    pub fn supports_feedback(&self) -> bool {
+        self.runtime.inspect(|s| {
+            s.connection == ConnectionState::Ready
+                && s.endpoint_capabilities.supports("feedback.list")
+                && s.endpoint_capabilities.supports("feedback.put")
+        })
+    }
+
+    pub fn can_fork_turn(&self) -> bool {
+        let running = self
+            .controller
+            .snapshot()
+            .run
+            .as_ref()
+            .is_some_and(|r| r.phase == RunPhase::Running);
+        !running
+            && self.runtime.inspect(|s| {
+                s.connection == ConnectionState::Ready
+                    && s.endpoint_capabilities.supports("session.fork")
+            })
+    }
+
+    pub fn take_pending_fork_navigation(&self) -> Option<SessionAddress> {
+        self.ui
+            .lock()
+            .expect("run ui lock")
+            .pending_fork_navigation
+            .take()
+    }
+
+    pub fn schedule_revision_wake(&self, delay: std::time::Duration) {
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        self.handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            {
+                let mut guard = ui.lock().expect("run ui lock");
+                if guard.dropped {
+                    return;
+                }
+                guard.revision = guard.revision.saturating_add(1);
+            }
+            wake.wake();
+        });
+    }
+
+    pub fn ensure_feedback_loaded(&self, session_id: &str) {
+        let (ready, epoch, can_list) = self.runtime.inspect(|s| {
+            (
+                s.connection == ConnectionState::Ready,
+                s.connection_epoch,
+                s.endpoint_capabilities.supports("feedback.list"),
+            )
+        });
+        if !ready || !can_list || session_id.trim().is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            if guard.dropped || guard.feedback_loaded.get(session_id) == Some(&epoch) {
+                return;
+            }
+            guard.feedback_loaded.insert(session_id.to_owned(), epoch);
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        let sid = session_id.to_owned();
+        self.handle.spawn(async move {
+            let rpc = format!("feedback-list-{}", uuid::Uuid::new_v4());
+            let result = runtime
+                .call_optional_at_epoch_with_validation(
+                    epoch,
+                    "feedback.list",
+                    json!({ "sessionId": sid }),
+                    &rpc,
+                    || Ok(()),
+                )
+                .await;
+            match result.and_then(SessionMessageFeedbackList::read) {
+                Ok(list) => {
+                    let map: BTreeMap<String, SessionMessageFeedback> = list
+                        .items
+                        .into_iter()
+                        .map(|item| (item.message_id.clone(), item))
+                        .collect();
+                    let mut guard = ui.lock().expect("run ui lock");
+                    if !guard.dropped && guard.feedback_loaded.get(&sid) == Some(&epoch) {
+                        guard.feedback_by_session.insert(sid, map);
+                        guard.revision = guard.revision.saturating_add(1);
+                    }
+                }
+                Err(_) => {
+                    let mut guard = ui.lock().expect("run ui lock");
+                    if guard.feedback_loaded.get(&sid) == Some(&epoch) {
+                        guard.feedback_loaded.remove(&sid);
+                    }
+                    return;
+                }
+            }
+            wake.wake();
+        });
+    }
+
+    pub fn feedback_eligible_turns(&self, snapshot: &RunSnapshot) -> BTreeSet<String> {
+        let mut eligible = BTreeSet::new();
+        if let Ok(doc) = TranscriptDocument::read(&snapshot.transcript) {
+            for section in &doc.sections {
+                if TurnFeedbackTarget::read(section).is_some() {
+                    eligible.insert(section.id.to_owned());
+                }
+            }
+        }
+        eligible
+    }
+
+    pub fn turn_feedback_ratings(
+        &self,
+        snapshot: &RunSnapshot,
+    ) -> BTreeMap<String, SessionMessageFeedbackRating> {
+        let mut ratings = BTreeMap::new();
+        let Some(session_id) = snapshot
+            .selection
+            .as_ref()
+            .and_then(|s| match &s.destination {
+                ComposerDestination::Run { scope } => Some(scope.session_id.as_str()),
+                _ => None,
+            })
+        else {
+            return ratings;
+        };
+        let Ok(doc) = TranscriptDocument::read(&snapshot.transcript) else {
+            return ratings;
+        };
+        let guard = self.ui.lock().expect("run ui lock");
+        let committed = guard.feedback_by_session.get(session_id);
+        for section in &doc.sections {
+            let Some(target) = TurnFeedbackTarget::read(section) else {
+                continue;
+            };
+            let key = (session_id.to_owned(), target.message_id.to_owned());
+            if let Some((_, opt)) = guard.optimistic_feedback.get(&key) {
+                if let Some(rating) = *opt {
+                    ratings.insert(section.id.to_owned(), rating);
+                }
+            } else if let Some(record) = committed.and_then(|m| m.get(target.message_id)) {
+                ratings.insert(section.id.to_owned(), record.rating);
+            }
+        }
+        ratings
+    }
+
+    pub fn toggle_turn_feedback(&self, session_id: &str, turn_id: &str, positive: bool) {
+        let (ready, epoch, can_list, can_put) = self.runtime.inspect(|s| {
+            (
+                s.connection == ConnectionState::Ready,
+                s.connection_epoch,
+                s.endpoint_capabilities.supports("feedback.list"),
+                s.endpoint_capabilities.supports("feedback.put"),
+            )
+        });
+        if !ready || !can_list || !can_put {
+            record_session_error(
+                &self.ui,
+                session_id,
+                Some("Feedback is unavailable for this connection.".to_owned()),
+            );
+            self.wake.wake();
+            return;
+        }
+        let snapshot = self.controller.snapshot();
+        let Ok(doc) = TranscriptDocument::read(&snapshot.transcript) else {
+            return;
+        };
+        let message_id = if turn_id.is_empty() {
+            doc.sections.iter().rev().find_map(|section| {
+                TurnFeedbackTarget::read(section).map(|t| t.message_id.to_owned())
+            })
+        } else {
+            doc.sections
+                .iter()
+                .find(|section| section.id == turn_id)
+                .and_then(|section| {
+                    TurnFeedbackTarget::read(section).map(|t| t.message_id.to_owned())
+                })
+        };
+        let Some(message_id) = message_id else {
+            return;
+        };
+        let target_rating = if positive {
+            SessionMessageFeedbackRating::Positive
+        } else {
+            SessionMessageFeedbackRating::Negative
+        };
+        let op_id = {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            guard.next_feedback_op_id = guard.next_feedback_op_id.saturating_add(1);
+            let op_id = guard.next_feedback_op_id;
+            let opt_key = (session_id.to_owned(), message_id.clone());
+            let current = guard
+                .optimistic_feedback
+                .get(&opt_key)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| {
+                    guard
+                        .feedback_by_session
+                        .get(session_id)
+                        .and_then(|m| m.get(&message_id))
+                        .map(|r| r.rating)
+                });
+            let next = if current == Some(target_rating) {
+                None
+            } else {
+                Some(target_rating)
+            };
+            guard.optimistic_feedback.insert(opt_key, (op_id, next));
+            guard.revision = guard.revision.saturating_add(1);
+            op_id
+        };
+        self.wake.wake();
+
+        let runtime = Arc::clone(&self.runtime);
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        let sid = session_id.to_owned();
+        self.handle.spawn(async move {
+            let list_rpc = format!("feedback-preflight-{}", uuid::Uuid::new_v4());
+            let outcome: std::result::Result<
+                (Option<SessionMessageFeedback>, bool),
+                tekes_agent_contract::Error,
+            > = async {
+                let raw = runtime
+                    .call_optional_at_epoch_with_validation(
+                        epoch,
+                        "feedback.list",
+                        json!({ "sessionId": sid }),
+                        &list_rpc,
+                        || Ok(()),
+                    )
+                    .await?;
+                let list = SessionMessageFeedbackList::read(raw)?;
+                let current = list.get(&message_id);
+                let plan = plan_feedback_change(
+                    &message_id,
+                    current,
+                    FeedbackChange::ToggleRating(target_rating),
+                )?;
+                let Some(method) = plan.method() else {
+                    return Ok((current.cloned(), false));
+                };
+                let payload = plan.payload(&sid).expect("feedback mutation has payload");
+                let write_rpc = format!("feedback-write-{}", uuid::Uuid::new_v4());
+                let receipt = runtime
+                    .call_optional_at_epoch_with_validation(
+                        epoch,
+                        method,
+                        payload,
+                        &write_rpc,
+                        || Ok(()),
+                    )
+                    .await?;
+                match plan {
+                    FeedbackWritePlan::Put { .. } => {
+                        let saved: SessionMessageFeedback = serde_json::from_value(receipt)?;
+                        saved.validate()?;
+                        Ok((Some(saved), true))
+                    }
+                    FeedbackWritePlan::Delete { .. } => Ok((None, true)),
+                    FeedbackWritePlan::Unchanged => Ok((current.cloned(), false)),
+                }
+            }
+            .await;
+
+            let opt_key = (sid.clone(), message_id.clone());
+            match outcome {
+                Ok((saved, _)) => {
+                    let mut guard = ui.lock().expect("run ui lock");
+                    let is_latest = guard
+                        .optimistic_feedback
+                        .get(&opt_key)
+                        .is_some_and(|(id, _)| *id == op_id);
+                    if is_latest {
+                        guard.optimistic_feedback.remove(&opt_key);
+                        let session_map = guard.feedback_by_session.entry(sid).or_default();
+                        match saved {
+                            Some(record) => {
+                                session_map.insert(message_id, record);
+                            }
+                            None => {
+                                session_map.remove(&message_id);
+                            }
+                        }
+                        guard.revision = guard.revision.saturating_add(1);
+                    }
+                }
+                Err(err) => {
+                    let mut guard = ui.lock().expect("run ui lock");
+                    if guard
+                        .optimistic_feedback
+                        .get(&opt_key)
+                        .is_some_and(|(id, _)| *id == op_id)
+                    {
+                        guard.optimistic_feedback.remove(&opt_key);
+                    }
+                    if let tekes_agent_contract::Error::Remote(ref val) = err
+                        && let Ok(SessionFeedbackFailure::VersionConflict { current }) =
+                            SessionFeedbackFailure::read(val, &message_id)
+                    {
+                        let session_map = guard.feedback_by_session.entry(sid.clone()).or_default();
+                        match current {
+                            Some(record) => {
+                                session_map.insert(message_id, record);
+                            }
+                            None => {
+                                session_map.remove(&message_id);
+                            }
+                        }
+                    }
+                    record_session_error_locked(
+                        &mut guard,
+                        &sid,
+                        Some(format!("Feedback failed: {err}")),
+                    );
+                }
+            }
+            wake.wake();
+        });
+    }
+
+    pub fn fork_from_turn(&self, session_id: &str, turn_id: Option<&str>) {
+        let (ready, epoch, can_fork, can_rename, current_title) = self.runtime.inspect(|s| {
+            let title = s
+                .sessions
+                .get(session_id)
+                .and_then(authoritative_title_info)
+                .map(|(t, _)| t)
+                .unwrap_or_else(|| "Conversation".to_owned());
+            (
+                s.connection == ConnectionState::Ready,
+                s.connection_epoch,
+                s.endpoint_capabilities.supports("session.fork"),
+                s.endpoint_capabilities.supports("session.rename"),
+                title,
+            )
+        });
+        if !ready || !can_fork {
+            record_session_error(
+                &self.ui,
+                session_id,
+                Some("Fork is unavailable for this connection.".to_owned()),
+            );
+            self.wake.wake();
+            return;
+        }
+        let snapshot = self.controller.snapshot();
+        if snapshot
+            .run
+            .as_ref()
+            .is_some_and(|r| r.phase == RunPhase::Running)
+        {
+            record_session_error(
+                &self.ui,
+                session_id,
+                Some("Wait for the current turn to finish before forking.".to_owned()),
+            );
+            self.wake.wake();
+            return;
+        }
+        let boundary = match turn_id {
+            Some(tid) => snapshot
+                .transcript
+                .turns
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.fork_boundary.as_ref()),
+            None => snapshot
+                .transcript
+                .turns
+                .iter()
+                .rev()
+                .find(|t| t.status == "completed")
+                .and_then(|t| t.fork_boundary.as_ref()),
+        };
+        let at_seq = boundary.and_then(|b| b.get("atSeq").and_then(Value::as_i64));
+        let entry_id = boundary
+            .and_then(|b| b.get("entryId").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let req = ForkRequest {
+            session_id: session_id.to_owned(),
+            at_seq: if entry_id.is_some() { None } else { at_seq },
+            entry_id,
+            ephemeral: false,
+        };
+        let fork_title = increased_fork_title(&current_title);
+        let runtime = Arc::clone(&self.runtime);
+        let ui = Arc::clone(&self.ui);
+        let wake = Arc::clone(&self.wake);
+        let sid = session_id.to_owned();
+        let endpoint_id = self.endpoint_id();
+        self.handle.spawn(async move {
+            let rpc = format!("fork-{}", uuid::Uuid::new_v4());
+            match runtime
+                .fork_at_epoch_with_validation(epoch, req, &rpc, || Ok(()))
+                .await
+            {
+                Ok(created) => {
+                    if can_rename {
+                        let rename_rpc = format!("fork-rename-{}", uuid::Uuid::new_v4());
+                        let _ = runtime
+                            .rename_at_epoch(epoch, &created.session_id, &fork_title, &rename_rpc)
+                            .await;
+                    }
+                    let mut guard = ui.lock().expect("run ui lock");
+                    if !guard.dropped {
+                        guard.pending_fork_navigation = Some(SessionAddress {
+                            endpoint_id,
+                            session_id: created.session_id,
+                        });
+                        guard.revision = guard.revision.saturating_add(1);
+                    }
+                }
+                Err(err) => {
+                    record_session_error(&ui, &sid, Some(format!("Fork failed: {err}")));
+                }
+            }
+            wake.wake();
+        });
     }
 
     pub fn supports_harness_unarchive(&self) -> bool {

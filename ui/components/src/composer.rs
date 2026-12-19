@@ -18,7 +18,8 @@ use tekes_ui_controls::{
         Button, Component, ComponentId, Content, ContentActionKind, ContentActionPayload,
         ContentActionRecord, ContentHost, ContentRole, ContentSemantics, ContentTheme,
         CurveSubtreeCapability, MarkdownEditorContent, MenuContent, MenuEntry, ScrollContent,
-        SeparatorContent, StackContent, TextFieldContent, TextSubmitPolicy, TextViewport,
+        SeparatorContent, StackContent, TextContent, TextFieldContent, TextSubmitPolicy,
+        TextViewport,
     },
     extended::Axis,
     layout::{AlignmentOverride, Insets, MeasuredChild, layout_measured_children},
@@ -833,10 +834,13 @@ impl ComposerSurface {
         );
         let centered = CenteredColumn::content(COMPOSER_CENTER_COLUMN_ID, column_body);
 
-        StackContent::vertical(0.0, vec![centered]).into_content_with_padding(
-            COMPOSER_ROOT_ID,
-            Insets::new(0.0, CONVERSATION_GUTTER, 12.0, CONVERSATION_GUTTER),
-        )
+        StackContent::vertical(0.0, vec![centered])
+            .into_content_with_padding(
+                COMPOSER_ROOT_ID,
+                Insets::new(0.0, CONVERSATION_GUTTER, 12.0, CONVERSATION_GUTTER),
+            )
+            .with_surface("canvas")
+            .expect("valid canvas surface")
     }
 
     pub fn set_file_picker_available(host: &mut ContentHost, available: bool) {
@@ -1029,32 +1033,37 @@ impl ComposerSurface {
             });
         }
 
-        let trigger = if bar.active_label.trim().is_empty() {
-            self.locale
-                .text("Choose project ▾", "选择项目 ▾")
-                .to_owned()
+        let display_label = if bar.active_label.trim().is_empty() {
+            self.locale.text("Choose project", "选择项目")
         } else {
-            format!("{} ▾", bar.active_label)
+            bar.active_label.trim()
         };
-        let mut menu = MenuContent::new(trigger, Vec::<String>::new());
+        let accessible_name = format!("{}{display_label}", self.locale.text("Project: ", "项目："));
+        let trigger_content = Content::new(
+            COMPOSER_DRAFT_PROJECT_TRIGGER_ROW_ID,
+            StackContent::horizontal(
+                Spacing::Tight.value(),
+                vec![
+                    plain_icon(COMPOSER_DRAFT_PROJECT_TRIGGER_ICON_ID, "tekes-folder"),
+                    Content::new(
+                        COMPOSER_DRAFT_PROJECT_TRIGGER_TEXT_ID,
+                        TextContent::new(display_label),
+                    ),
+                    plain_icon(COMPOSER_DRAFT_PROJECT_TRIGGER_CHEVRON_ID, "tekes-expand"),
+                ],
+            ),
+        );
+        let mut menu = MenuContent::new(accessible_name.clone(), Vec::<String>::new())
+            .with_trigger_content(accessible_name, trigger_content)
+            .expect("valid project trigger content");
         let _ = menu.set_entries(entries);
-        menu.set_trigger_variant(ButtonVariant::Secondary);
+        menu.set_trigger_variant(ButtonVariant::Quiet);
         menu.set_trigger_help(Some(
             self.locale.text("Choose project", "选择项目").to_owned(),
         ));
 
-        let mut row_children = vec![
-            Content::new(
-                COMPOSER_DRAFT_PROJECT_LABEL_ID,
-                secondary_text(self.locale.text("Project:", "项目：")),
-            ),
-            Content::new(COMPOSER_DRAFT_PROJECT_MENU_ID, menu),
-        ];
+        let mut row_children = vec![Content::new(COMPOSER_DRAFT_PROJECT_MENU_ID, menu)];
         if let Some(pbar) = &bar.session_preset {
-            row_children.push(Content::new(
-                COMPOSER_DRAFT_PRESET_LABEL_ID,
-                secondary_text(self.locale.text("Preset:", "预设：")),
-            ));
             if !pbar.options.is_empty() {
                 let mut preset_entries = vec![MenuEntry::Item {
                     value: "preset:auto".to_owned(),
@@ -1079,20 +1088,32 @@ impl ComposerSurface {
                         disabled: false,
                     });
                 }
-                let preset_trigger = if pbar.active_label.trim().is_empty() {
-                    self.locale
-                        .text("Preset: Auto ▾", "预设：自动 ▾")
-                        .to_owned()
+                let preset_label = if pbar.active_label.trim().is_empty() {
+                    self.locale.text("Auto", "自动")
                 } else {
-                    format!(
-                        "{}{} ▾",
-                        self.locale.text("Preset: ", "预设："),
-                        pbar.active_label
-                    )
+                    pbar.active_label.trim()
                 };
-                let mut preset_menu = MenuContent::new(preset_trigger, Vec::<String>::new());
+                let preset_accessible_name =
+                    format!("{}{preset_label}", self.locale.text("Preset: ", "预设："));
+                let preset_trigger_content = Content::new(
+                    COMPOSER_DRAFT_PRESET_TRIGGER_ROW_ID,
+                    StackContent::horizontal(
+                        Spacing::Tight.value(),
+                        vec![
+                            Content::new(
+                                COMPOSER_DRAFT_PRESET_TRIGGER_TEXT_ID,
+                                TextContent::new(preset_label),
+                            ),
+                            plain_icon(COMPOSER_DRAFT_PRESET_TRIGGER_CHEVRON_ID, "tekes-expand"),
+                        ],
+                    ),
+                );
+                let mut preset_menu =
+                    MenuContent::new(preset_accessible_name.clone(), Vec::<String>::new())
+                        .with_trigger_content(preset_accessible_name, preset_trigger_content)
+                        .expect("valid preset trigger content");
                 let _ = preset_menu.set_entries(preset_entries);
-                preset_menu.set_trigger_variant(ButtonVariant::Secondary);
+                preset_menu.set_trigger_variant(ButtonVariant::Quiet);
                 preset_menu.set_trigger_help(Some(
                     self.locale
                         .text("Choose session preset", "选择对话预设")
@@ -1113,7 +1134,7 @@ impl ComposerSurface {
             }
             if pbar.options.is_empty() && pbar.can_refresh {
                 let mut refresh_btn = Button::new(self.locale.text("Refresh Presets", "刷新预设"));
-                refresh_btn.set_variant(ButtonVariant::Secondary);
+                refresh_btn.set_variant(ButtonVariant::Quiet);
                 row_children.push(Content::new(
                     COMPOSER_DRAFT_PRESET_REFRESH_BTN_ID,
                     refresh_btn,
@@ -1121,10 +1142,11 @@ impl ComposerSurface {
             }
         }
 
-        let row = Content::new(
-            COMPOSER_DRAFT_PROJECT_ROW_ID,
-            StackContent::horizontal(Spacing::Micro.value(), row_children),
-        );
+        let row = StackContent::horizontal(Spacing::Tight.value(), row_children)
+            .into_content_with_padding(
+                COMPOSER_DRAFT_PROJECT_ROW_ID,
+                Insets::new(0.0, 0.0, 6.0, 0.0),
+            );
         replace_stack_children(host, COMPOSER_DRAFT_PROJECT_SLOT_ID, vec![row]);
     }
 
@@ -1929,6 +1951,81 @@ mod tests {
                 .shaped_texts
                 .iter()
                 .any(|t| t == "告诉 Acme 你想做什么…")
+        );
+    }
+
+    #[test]
+    fn draft_project_and_preset_chips_are_quiet_icon_chips_without_duplicate_prefixes() {
+        let mut surface = ComposerSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("composer host");
+        let snapshot = base_snapshot();
+        let draft_bar = DraftProjectBarModel {
+            active_label: "default-project".to_owned(),
+            active_path: "/tmp/default-project".to_owned(),
+            options: vec![DraftProjectOption {
+                endpoint_id: "local".to_owned(),
+                workspace_id: "ws-1".to_owned(),
+                label: "default-project".to_owned(),
+                path: "/tmp/default-project".to_owned(),
+                is_remote: false,
+                selected: true,
+            }],
+            supports_host_folder_picker: false,
+            session_preset: Some(DraftSessionPresetBarModel {
+                active_label: "Auto".to_owned(),
+                selected_id: None,
+                options: vec![DraftSessionPresetOption {
+                    id: "coding".to_owned(),
+                    title: "Coding".to_owned(),
+                    description: None,
+                    selected: false,
+                }],
+                unavailable_or_error: None,
+                can_refresh: false,
+            }),
+        };
+
+        surface.sync_with_draft_projects(
+            &mut host,
+            &snapshot,
+            Some(&draft_bar),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, rendered) = render_host(&mut host, 920.0, 320.0);
+
+        assert!(host.get(COMPOSER_DRAFT_PROJECT_LABEL_ID).is_none());
+        assert!(host.get(COMPOSER_DRAFT_PRESET_LABEL_ID).is_none());
+
+        let project_menu = host
+            .get(COMPOSER_DRAFT_PROJECT_MENU_ID)
+            .and_then(|n| n.component::<MenuContent>())
+            .expect("project menu");
+        assert_eq!(project_menu.trigger().variant(), ButtonVariant::Quiet);
+        assert!(project_menu.trigger().label().contains("default-project"));
+
+        let preset_menu = host
+            .get(COMPOSER_DRAFT_PRESET_MENU_ID)
+            .and_then(|n| n.component::<MenuContent>())
+            .expect("preset menu");
+        assert_eq!(preset_menu.trigger().variant(), ButtonVariant::Quiet);
+
+        let preset_text = host
+            .get(COMPOSER_DRAFT_PRESET_TRIGGER_TEXT_ID)
+            .and_then(|n| n.component::<TextContent>())
+            .expect("preset text");
+        assert_eq!(preset_text.text(), "Auto");
+        assert!(!preset_text.text().contains("Preset:"));
+
+        assert!(rendered.drawn_icons.iter().any(|i| i == "tekes-folder"));
+        assert!(rendered.drawn_icons.iter().any(|i| i == "tekes-expand"));
+
+        let project_frame = host.get(COMPOSER_DRAFT_PROJECT_MENU_ID).unwrap().frame();
+        let card_frame = host.get(COMPOSER_CARD_ID).unwrap().frame();
+        assert!(
+            card_frame.min_y() - project_frame.max_y() >= 4.0,
+            "draft project chip must keep breathing room above composer card (project_bottom={}, card_top={})",
+            project_frame.max_y(),
+            card_frame.min_y()
         );
     }
 }

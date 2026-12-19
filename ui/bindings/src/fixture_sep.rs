@@ -68,6 +68,7 @@ struct FixtureState {
     queues: BTreeMap<String, Vec<FixtureQueueItem>>,
     jobs: BTreeMap<String, Vec<Value>>,
     actionables: BTreeMap<String, Value>,
+    feedback: BTreeMap<String, BTreeMap<String, Value>>,
     settings_revision: u64,
     settings_values: BTreeMap<String, Value>,
     settings_read_only: bool,
@@ -683,6 +684,7 @@ impl FixtureSessionEndpoint {
                 queues,
                 jobs,
                 actionables,
+                feedback: BTreeMap::new(),
                 settings_revision: 1,
                 settings_values,
                 settings_read_only: false,
@@ -912,6 +914,7 @@ impl FixtureSessionEndpoint {
                 queues: BTreeMap::new(),
                 jobs: BTreeMap::new(),
                 actionables: BTreeMap::new(),
+                feedback: BTreeMap::new(),
                 settings_revision: 1,
                 settings_values,
                 settings_read_only: false,
@@ -1023,6 +1026,9 @@ impl SessionEndpoint for ConnectedFixtureEndpoint {
             "session.discard",
             "session.updateQueue",
             "session.search",
+            "feedback.list",
+            "feedback.put",
+            "feedback.delete",
             "settings.describe",
             "settings.mutate",
         ]);
@@ -1663,6 +1669,86 @@ impl SessionEndpoint for ConnectedFixtureEndpoint {
                 });
 
                 Ok(json!({ "accepted": true }))
+            }
+            "feedback.list" => {
+                let sid = string(&payload, "sessionId")?.to_owned();
+                let guard = self.fixture.inner.lock().expect("fixture lock");
+                let items: Vec<Value> = guard
+                    .feedback
+                    .get(&sid)
+                    .map(|m| m.values().cloned().collect())
+                    .unwrap_or_default();
+                Ok(json!({ "items": items }))
+            }
+            "feedback.put" => {
+                let sid = string(&payload, "sessionId")?.to_owned();
+                let message_id = string(&payload, "messageId")?.to_owned();
+                let rating = string(&payload, "rating")?.to_owned();
+                let if_version = payload.get("ifVersion").and_then(Value::as_str);
+                let note = payload.get("note").and_then(Value::as_str);
+                let mut guard = self.fixture.inner.lock().expect("fixture lock");
+                let next_ver = format!("v{}", guard.next_id);
+                guard.next_id += 1;
+                let current_ver = guard
+                    .feedback
+                    .get(&sid)
+                    .and_then(|m| m.get(&message_id))
+                    .and_then(|r| r.get("version"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if if_version != current_ver.as_deref() {
+                    let current = guard
+                        .feedback
+                        .get(&sid)
+                        .and_then(|m| m.get(&message_id))
+                        .cloned();
+                    return Err(Error::Remote(json!({
+                        "code": "version-conflict",
+                        "message": "feedback version mismatch",
+                        "details": { "current": current }
+                    })));
+                }
+                let mut record = json!({
+                    "messageId": message_id,
+                    "rating": rating,
+                    "version": next_ver,
+                    "updatedAtMilliseconds": now_ms(),
+                });
+                if let Some(note) = note {
+                    record["note"] = json!(note);
+                }
+                guard
+                    .feedback
+                    .entry(sid)
+                    .or_default()
+                    .insert(message_id, record.clone());
+                Ok(record)
+            }
+            "feedback.delete" => {
+                let sid = string(&payload, "sessionId")?.to_owned();
+                let message_id = string(&payload, "messageId")?.to_owned();
+                let if_version = string(&payload, "ifVersion")?.to_owned();
+                let mut guard = self.fixture.inner.lock().expect("fixture lock");
+                let current = guard
+                    .feedback
+                    .get(&sid)
+                    .and_then(|m| m.get(&message_id))
+                    .cloned();
+                let current_ver = current
+                    .as_ref()
+                    .and_then(|r| r.get("version"))
+                    .and_then(Value::as_str);
+                if current_ver != Some(if_version.as_str()) {
+                    return Err(Error::Remote(json!({
+                        "code": "version-conflict",
+                        "message": "feedback version mismatch",
+                        "details": { "current": current }
+                    })));
+                }
+                if let Some(m) = guard.feedback.get_mut(&sid) {
+                    m.remove(&message_id);
+                }
+                Ok(json!({ "deleted": true }))
             }
             "settings.describe" => {
                 let guard = self.fixture.inner.lock().expect("fixture lock");

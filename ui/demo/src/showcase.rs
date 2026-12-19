@@ -879,6 +879,25 @@ fn apply_transcript_intents(
             }
             TranscriptIntent::CopyText(text) => {
                 workbench.copy_to_clipboard(&text);
+                run.schedule_revision_wake(std::time::Duration::from_millis(1600));
+                workbench.bump_revision();
+            }
+            TranscriptIntent::CopyLatest => {
+                if let Some(text) = snapshot
+                    .transcript
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|item| {
+                        item.kind == tekes_agent_presentation::TranscriptItemKind::Assistant
+                            && !item.is_provisional
+                            && !item.text.trim().is_empty()
+                    })
+                    .map(|item| item.text.clone())
+                {
+                    workbench.copy_to_clipboard(&text);
+                    run.schedule_revision_wake(std::time::Duration::from_millis(1600));
+                }
                 workbench.bump_revision();
             }
             TranscriptIntent::EditInput { text, .. } => {
@@ -892,11 +911,28 @@ fn apply_transcript_intents(
                 }
                 workbench.bump_revision();
             }
-            TranscriptIntent::FeedbackTurn { .. }
-            | TranscriptIntent::ForkTurn { .. }
-            | TranscriptIntent::CopyLatest
-            | TranscriptIntent::FeedbackLatest { .. }
-            | TranscriptIntent::ForkLatest => {
+            TranscriptIntent::FeedbackTurn { turn_key, positive } => {
+                if let Some(sid) = run.current_scope().map(|s| s.session_id) {
+                    run.toggle_turn_feedback(&sid, &turn_key, positive);
+                }
+                workbench.bump_revision();
+            }
+            TranscriptIntent::FeedbackLatest { positive } => {
+                if let Some(sid) = run.current_scope().map(|s| s.session_id) {
+                    run.toggle_turn_feedback(&sid, "", positive);
+                }
+                workbench.bump_revision();
+            }
+            TranscriptIntent::ForkTurn { turn_key } => {
+                if let Some(sid) = run.current_scope().map(|s| s.session_id) {
+                    run.fork_from_turn(&sid, Some(&turn_key));
+                }
+                workbench.bump_revision();
+            }
+            TranscriptIntent::ForkLatest => {
+                if let Some(sid) = run.current_scope().map(|s| s.session_id) {
+                    run.fork_from_turn(&sid, None);
+                }
                 workbench.bump_revision();
             }
         }

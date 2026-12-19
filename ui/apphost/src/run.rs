@@ -243,6 +243,41 @@ fn draft_destination(
     .then_some(dest)
 }
 
+fn latest_settled_assistant_markdown(
+    snapshot: &tekes_agent_presentation::RunSnapshot,
+) -> Option<String> {
+    if let Ok(doc) = tekes_agent_presentation::TranscriptDocument::read(&snapshot.transcript)
+        && let Some(section) = doc.sections.iter().rev().find(|s| {
+            !s.outputs.is_empty()
+                && s.outputs.iter().all(|o| !o.item.is_provisional)
+                && s.outputs.iter().any(|o| !o.item.text.trim().is_empty())
+        })
+    {
+        let joined = section
+            .outputs
+            .iter()
+            .filter(|o| o.item.kind != tekes_agent_presentation::TranscriptItemKind::Error)
+            .map(|o| o.item.text.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    snapshot
+        .transcript
+        .items
+        .iter()
+        .rev()
+        .find(|item| {
+            item.kind == tekes_agent_presentation::TranscriptItemKind::Assistant
+                && !item.is_provisional
+                && !item.text.trim().is_empty()
+        })
+        .map(|item| item.text.clone())
+}
+
 fn composer_snapshot(
     run: &RunWorkbenchBinding,
     workbench: &SharedAgentWorkbench,
@@ -270,6 +305,9 @@ impl AgentContainerAdapter for AgentRunAdapter {
         let Some(run) = workbench.run_binding() else {
             return;
         };
+        if let Some(addr) = run.take_pending_fork_navigation() {
+            workbench.select_session(addr);
+        }
         let snapshot = composer_snapshot(&run, workbench);
         if !self.composer_only {
             self.preview = run.attachment_preview(&snapshot).filter(|_| {
@@ -284,6 +322,9 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     .map(|p| (p.key.clone(), p.state.clone())),
             );
             let active_session = run.current_scope().map(|scope| scope.session_id);
+            if let Some(ref sid) = active_session {
+                run.ensure_feedback_loaded(sid);
+            }
             let session_error = run.error_for_session(active_session.as_deref());
             self.transcript.set_session_error(session_error);
             self.transcript
@@ -294,6 +335,10 @@ impl AgentContainerAdapter for AgentRunAdapter {
                 .set_history_cached(run.selected_history_cached());
             let unconfigured = run.endpoint_id() == "unconfigured";
             self.transcript.set_can_reconnect(!unconfigured);
+            self.transcript.set_can_feedback(run.supports_feedback());
+            self.transcript.set_can_fork(run.can_fork_turn());
+            self.transcript
+                .set_feedback_eligible_turns(Some(run.feedback_eligible_turns(&snapshot)));
             self.transcript.set_show_setup(
                 unconfigured
                     && workbench.has_settings_hook()
@@ -305,6 +350,9 @@ impl AgentContainerAdapter for AgentRunAdapter {
                 run.actionables_for_with_labels(&snapshot, &approval_labels(workbench.locale()));
             self.transcript
                 .sync(host, &snapshot, &actionables, width_mode);
+            self.transcript
+                .sync_feedback_ratings(host, run.turn_feedback_ratings(&snapshot));
+            self.transcript.clear_expired_copy_confirmation(host);
             self.try_apply_pending_turn_reveal(host, workbench);
         }
         if !self.transcript_only {
@@ -377,9 +425,9 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     active_path,
                     options,
                     supports_host_folder_picker: run.supports_host_directory_picker(),
-                    session_preset: (workbench.shows_session_preset_control()
-                        && workbench.routed_draft_harness(&snapshot).is_none())
-                    .then(|| build_draft_session_preset_bar(run.as_ref(), workbench.locale())),
+                    // Session Preset lives in the top window toolbar (`RUN_TOOLBAR_SESSION_PRESET_CMD`),
+                    // matching TekesSwift, so the draft bar above the Composer shows only the Project chip.
+                    session_preset: None,
                 })
             } else {
                 None
@@ -441,6 +489,11 @@ impl AgentContainerAdapter for AgentRunAdapter {
         let Some(run) = workbench.run_binding() else {
             return;
         };
+        if let Some(addr) = run.take_pending_fork_navigation() {
+            workbench.select_session(addr);
+        }
+        self.transcript.sync_jump_pill(host);
+        self.transcript.clear_expired_copy_confirmation(host);
         for intent in self.transcript.drain_link_actions(host) {
             if let TranscriptIntent::OpenLink(link) = intent {
                 workbench.open_transcript_link(&link, run.current_scope());
@@ -559,6 +612,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
                     TranscriptIntent::OpenSettings => workbench.trigger_open_settings(),
                     TranscriptIntent::CopyText(text) => {
                         workbench.copy_to_clipboard(&text);
+                        run.schedule_revision_wake(std::time::Duration::from_millis(1600));
                         workbench.bump_revision();
                     }
                     TranscriptIntent::EditInput { text, .. } => {
@@ -585,11 +639,35 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         }
                         workbench.bump_revision();
                     }
-                    TranscriptIntent::FeedbackTurn { .. }
-                    | TranscriptIntent::ForkTurn { .. }
-                    | TranscriptIntent::CopyLatest
-                    | TranscriptIntent::FeedbackLatest { .. }
-                    | TranscriptIntent::ForkLatest => {
+                    TranscriptIntent::CopyLatest => {
+                        if let Some(text) = latest_settled_assistant_markdown(&snapshot) {
+                            workbench.copy_to_clipboard(&text);
+                            run.schedule_revision_wake(std::time::Duration::from_millis(1600));
+                        }
+                        workbench.bump_revision();
+                    }
+                    TranscriptIntent::FeedbackTurn { turn_key, positive } => {
+                        if let Some(sid) = run.current_scope().map(|s| s.session_id) {
+                            run.toggle_turn_feedback(&sid, &turn_key, positive);
+                        }
+                        workbench.bump_revision();
+                    }
+                    TranscriptIntent::FeedbackLatest { positive } => {
+                        if let Some(sid) = run.current_scope().map(|s| s.session_id) {
+                            run.toggle_turn_feedback(&sid, "", positive);
+                        }
+                        workbench.bump_revision();
+                    }
+                    TranscriptIntent::ForkTurn { turn_key } => {
+                        if let Some(sid) = run.current_scope().map(|s| s.session_id) {
+                            run.fork_from_turn(&sid, Some(&turn_key));
+                        }
+                        workbench.bump_revision();
+                    }
+                    TranscriptIntent::ForkLatest => {
+                        if let Some(sid) = run.current_scope().map(|s| s.session_id) {
+                            run.fork_from_turn(&sid, None);
+                        }
                         workbench.bump_revision();
                     }
                 }
@@ -1564,5 +1642,498 @@ mod tests {
         assert_eq!(elevated_approval.title, "Full Access");
         assert_eq!(elevated_approval.icon.as_deref(), Some("tekes-access-full"));
         assert_eq!(elevated_approval.tone, LocalToolbarTone::Warning);
+    }
+
+    #[test]
+    fn draft_preset_stays_in_top_toolbar_without_duplicating_above_composer() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let wb = SharedAgentWorkbench::new();
+        wb.set_shows_session_preset_control(true);
+        let runtime = {
+            let _guard = rt.enter();
+            Arc::new(SessionRuntime::spawn(
+                "fixture",
+                Arc::new(FixtureSessionEndpoint::with_timing(
+                    Duration::ZERO,
+                    Duration::ZERO,
+                )),
+            ))
+        };
+        rt.block_on(runtime.wait_ready(Duration::from_secs(5)))
+            .unwrap();
+        let controller = {
+            let _guard = rt.enter();
+            Arc::new(RunController::new(Arc::clone(&runtime)).unwrap())
+        };
+        let run = {
+            let _guard = rt.enter();
+            Arc::new(RunWorkbenchBinding::new(
+                "fixture",
+                runtime,
+                controller,
+                rt.handle().clone(),
+                wb.wake_hub(),
+            ))
+        };
+        wb.attach_run_binding(Arc::clone(&run));
+        wb.begin_new_thread_for_active_project();
+        assert!(run.is_new_thread_draft());
+
+        let items = AgentRunContainer::build_toolbar_items(&wb);
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, LocalToolbarItem::Menu(m) if m.id == RUN_TOOLBAR_SESSION_PRESET_CMD)),
+            "expected Session Preset menu in top toolbar"
+        );
+
+        let mut container = AgentRunContainer::build("run", wb).unwrap();
+        container.with_host(&mut |h| {
+            assert!(
+                h.get(tekes_agent_components_ui::COMPOSER_DRAFT_PROJECT_MENU_ID)
+                    .is_some(),
+                "expected Project chip above draft composer"
+            );
+            assert!(
+                h.get(tekes_agent_components_ui::COMPOSER_DRAFT_PRESET_MENU_ID)
+                    .is_none(),
+                "draft composer must not duplicate Session Preset menu above input"
+            );
+            assert!(
+                h.get(tekes_agent_components_ui::COMPOSER_DRAFT_PRESET_LABEL_ID)
+                    .is_none(),
+                "draft composer must not mount Preset label above input"
+            );
+        });
+    }
+
+    #[derive(Default)]
+    struct TestTextRenderer;
+    impl tekes_ui_controls::TextSurfaceTextRenderer for TestTextRenderer {
+        fn push_visible(
+            &mut self,
+            _: &mut tekes_ui_scene::Scene,
+            _: &tekes_ui_text::Paragraph,
+            _: tekes_ui_scene::Point,
+            _: tekes_ui_tokens::Rgba,
+            _: tekes_ui_scene::Rect,
+        ) {
+        }
+    }
+    impl tekes_ui_controls::TextSurfaceHost for TestTextRenderer {
+        fn shape_surface(
+            &mut self,
+            text: &str,
+            role: tekes_ui_tokens::proposal::TextRole,
+            _width: Option<f32>,
+        ) -> Rc<tekes_ui_text::Paragraph> {
+            use tekes_ui_scene::FontKey;
+            use tekes_ui_text::{FontInfo, Line, Paragraph, ShapedGlyph, ShapedRun};
+            let line_height = f64::from(role.style().line_height.max(14.0));
+            let ascent = line_height * 0.8;
+            let descent = line_height - ascent;
+            let font_key = FontKey(1);
+            let mut lines = Vec::new();
+            let mut y = 0.0;
+            let mut utf16 = 0usize;
+            let mut byte = 0usize;
+            let mut max_w = 0.0_f64;
+            for segment in text.split_inclusive('\n') {
+                let has_nl = segment.ends_with('\n');
+                let len_utf16 = segment.encode_utf16().count();
+                let end_utf16 = utf16 + len_utf16;
+                let end_byte = byte + segment.len();
+                let mut glyphs = Vec::new();
+                let mut carets = Vec::new();
+                let mut x = 0.0;
+                let mut cur_u16 = utf16;
+                for ch in segment.chars() {
+                    carets.push((cur_u16, x));
+                    if ch != '\n' {
+                        glyphs.push(ShapedGlyph {
+                            id: ch as u16,
+                            x,
+                            y: 0.0,
+                            utf16_index: cur_u16,
+                            cluster_utf16: cur_u16..cur_u16 + ch.len_utf16(),
+                        });
+                        x += 8.0;
+                    }
+                    cur_u16 += ch.len_utf16();
+                }
+                carets.push((end_utf16, x));
+                max_w = max_w.max(x);
+                lines.push(Line {
+                    index: lines.len(),
+                    utf16: utf16..end_utf16,
+                    bytes: byte..end_byte,
+                    ascent,
+                    descent,
+                    leading: 0.0,
+                    height: line_height,
+                    top: y,
+                    baseline_y: y + ascent,
+                    width: x,
+                    width_trimmed: x,
+                    runs: if glyphs.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![ShapedRun {
+                            font: font_key,
+                            utf16: utf16..end_utf16,
+                            glyphs,
+                        }]
+                    },
+                    carets,
+                    graphemes: Vec::new(),
+                    has_newline: has_nl,
+                });
+                y += line_height;
+                utf16 = end_utf16;
+                byte = end_byte;
+            }
+            if lines.is_empty() || text.ends_with('\n') {
+                lines.push(Line {
+                    index: lines.len(),
+                    utf16: utf16..utf16,
+                    bytes: byte..byte,
+                    ascent,
+                    descent,
+                    leading: 0.0,
+                    height: line_height,
+                    top: y,
+                    baseline_y: y + ascent,
+                    width: 0.0,
+                    width_trimmed: 0.0,
+                    runs: Vec::new(),
+                    carets: vec![(utf16, 0.0)],
+                    graphemes: Vec::new(),
+                    has_newline: false,
+                });
+                y += line_height;
+            }
+            Rc::new(Paragraph {
+                lines,
+                height: y.max(line_height),
+                width: max_w,
+                default_line_height: line_height,
+                fonts: vec![FontInfo {
+                    key: font_key,
+                    post_script_name: "TestFont".into(),
+                    size: f64::from(role.style().size),
+                    is_color: false,
+                }],
+                utf16_len: text.encode_utf16().count(),
+            })
+        }
+    }
+    impl tekes_ui_controls::layout_view::IconRenderer for TestTextRenderer {
+        fn draw_icon(
+            &mut self,
+            _: &mut tekes_ui_scene::Scene,
+            _: &str,
+            _: tekes_ui_scene::Rect,
+            _: tekes_ui_tokens::Rgba,
+        ) {
+        }
+        fn prepare_icon(
+            &mut self,
+            _: &str,
+            _: f32,
+            _: f32,
+            _: tekes_ui_tokens::Rgba,
+        ) -> std::result::Result<
+            tekes_ui_controls::composition::IconImage,
+            tekes_ui_controls::composition::IconRenderError,
+        > {
+            Ok(tekes_ui_controls::composition::IconImage::new(
+                tekes_ui_scene::ImageId(1),
+                Rc::new(()),
+            ))
+        }
+    }
+    impl tekes_ui_controls::ButtonTextRenderer for TestTextRenderer {
+        fn measure(
+            &mut self,
+            text: &str,
+            role: tekes_ui_tokens::proposal::TextRole,
+            width: f32,
+        ) -> tekes_ui_scene::Size {
+            let p =
+                tekes_ui_controls::TextSurfaceHost::shape_surface(self, text, role, Some(width));
+            tekes_ui_scene::Size::new((p.width as f32).min(width), p.height as f32)
+        }
+        fn draw(
+            &mut self,
+            _scene: &mut tekes_ui_scene::Scene,
+            _text: &str,
+            _role: tekes_ui_tokens::proposal::TextRole,
+            _frame: tekes_ui_scene::Rect,
+            _align: tekes_ui_controls::ButtonTextAlign,
+            _ink: tekes_ui_tokens::Rgba,
+        ) {
+        }
+        fn text_surface_host(&mut self) -> Option<&mut dyn tekes_ui_controls::TextSurfaceHost> {
+            Some(self)
+        }
+        fn icon_renderer(
+            &mut self,
+        ) -> Option<&mut dyn tekes_ui_controls::layout_view::IconRenderer> {
+            Some(self)
+        }
+    }
+
+    fn pointer_click_and_handle(
+        host: &mut ContentHost,
+        adapter: &mut AgentRunAdapter,
+        wb: &SharedAgentWorkbench,
+        text: &mut TestTextRenderer,
+        bounds: tekes_ui_scene::Rect,
+        point: tekes_ui_scene::Point,
+    ) {
+        use tekes_ui_controls::composition::{
+            ContentEvent, PointerButton, PointerEvent, PointerPhase,
+        };
+        let _ = host.event(&ContentEvent::PointerMove(point));
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: point,
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: point,
+            phase: PointerPhase::Up,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        let records = host.drain_action_records();
+        adapter.handle_actions(host, wb, records);
+        if host.has_visual_changes() {
+            host.render(
+                &mut tekes_ui_scene::Scene::new(),
+                text,
+                bounds,
+                bounds,
+                tekes_ui_tokens::Theme::LIGHT.into(),
+            )
+            .expect("re-render after visual change");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_run_footnote_buttons_work_end_to_end_with_real_pointer_clicks() {
+        use tekes_agent_components_ui::{
+            TRANSCRIPT_COPY_BTN_ID, TRANSCRIPT_COPY_ICON_ID, TRANSCRIPT_FORK_BTN_ID,
+            TRANSCRIPT_TURN_BASE, TRANSCRIPT_UP_BTN_ID, TRANSCRIPT_UP_ICON_ID,
+        };
+        use tekes_ui_controls::composition::{Button, ComponentId, IconContent};
+        use tekes_ui_scene::{Rect, Scene};
+
+        let wb = SharedAgentWorkbench::new();
+        let copied = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let copied_hook = Arc::clone(&copied);
+        wb.set_clipboard_hook(move |text| {
+            copied_hook.lock().unwrap().push(text.to_owned());
+        });
+
+        let runtime = Arc::new(SessionRuntime::spawn(
+            "fixture",
+            Arc::new(FixtureSessionEndpoint::with_timing(
+                Duration::ZERO,
+                Duration::ZERO,
+            )),
+        ));
+        runtime.wait_ready(Duration::from_secs(5)).await.unwrap();
+        let controller = Arc::new(RunController::new(Arc::clone(&runtime)).unwrap());
+        let run = Arc::new(RunWorkbenchBinding::new(
+            "fixture",
+            runtime,
+            controller,
+            tokio::runtime::Handle::current(),
+            wb.wake_hub(),
+        ));
+        wb.attach_run_binding(Arc::clone(&run));
+        let secondary = tekes_agent_contract::SessionAddress {
+            endpoint_id: "fixture".into(),
+            session_id: tekes_agent_ui_bindings::SECONDARY_SESSION_ID.into(),
+        };
+        wb.select_session(secondary.clone());
+
+        // Wait until secondary session history finishes loading.
+        for _ in 0..100 {
+            let snap = run.run_snapshot();
+            if snap
+                .transcript
+                .items
+                .iter()
+                .any(|i| !i.is_provisional && i.text.contains("子代理已启动"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            run.run_snapshot()
+                .transcript
+                .items
+                .iter()
+                .any(|i| i.text.contains("子代理已启动")),
+            "expected secondary session history to load"
+        );
+
+        let mut adapter = AgentRunAdapter::new(wb.locale(), true, false, false);
+        let root = Content::new(
+            RUN_CONTAINER_STACK_ID,
+            StackContent::vertical(
+                Spacing::Regular.value(),
+                vec![
+                    TranscriptSurface::build_content(),
+                    adapter.composer.content(),
+                ],
+            )
+            .with_flexible_child(TRANSCRIPT_ROOT_ID),
+        );
+        let shell = tekes_agent_components_ui::AgentContainerShell::new(
+            ShortcutLayer::wrap(root),
+            Rc::new(Cell::new(true)),
+            Rc::new(Cell::new(0.0)),
+            Rc::new(Cell::new(ResponsiveWidthMode::Expanded)),
+        );
+        let mut host = ContentHost::with_actions(Content::new(RUN_CONTAINER_SHELL_ID, shell))
+            .expect("agent run host");
+        let bounds = Rect::new(0.0, 0.0, 900.0, 760.0);
+        let mut text = TestTextRenderer;
+        let render = |h: &mut ContentHost, t: &mut TestTextRenderer| {
+            h.render(
+                &mut Scene::new(),
+                t,
+                bounds,
+                bounds,
+                tekes_ui_tokens::Theme::LIGHT.into(),
+            )
+            .expect("render agent run");
+        };
+
+        adapter.sync_from_workbench(&mut host, &wb, ResponsiveWidthMode::Expanded);
+        render(&mut host, &mut text);
+        // Focus Composer editor so we prove footnote clicks preserve editor focus.
+        assert!(host.focus(Some(COMPOSER_EDITOR_ID), true));
+        assert_eq!(host.focused(), Some(COMPOSER_EDITOR_ID));
+
+        // 1. Copy output footnote button.
+        let copy_center = host.get(TRANSCRIPT_COPY_BTN_ID).unwrap().frame().center();
+        pointer_click_and_handle(&mut host, &mut adapter, &wb, &mut text, bounds, copy_center);
+        assert_eq!(
+            copied.lock().unwrap().as_slice(),
+            &["子代理已启动并完成初步边界扫描，可在 Summary 或 Tasks 中点击查看只读执行轨迹。"]
+        );
+        assert_eq!(
+            host.focused(),
+            Some(COMPOSER_EDITOR_ID),
+            "Copy click must keep Composer focused"
+        );
+        assert_eq!(
+            host.get(TRANSCRIPT_COPY_ICON_ID)
+                .and_then(|n| n.component::<IconContent>())
+                .expect("copy icon")
+                .glyph()
+                .name,
+            "tekes-confirm"
+        );
+
+        // 2. Thumbs Up toggle ON (`feedback.put`) then OFF (`feedback.delete`).
+        let up_center = host.get(TRANSCRIPT_UP_BTN_ID).unwrap().frame().center();
+        pointer_click_and_handle(&mut host, &mut adapter, &wb, &mut text, bounds, up_center);
+        assert_eq!(
+            host.get(TRANSCRIPT_UP_ICON_ID)
+                .and_then(|n| n.component::<IconContent>())
+                .unwrap()
+                .glyph()
+                .name,
+            "tekes-thumbs-up-fill"
+        );
+        assert!(
+            host.get(TRANSCRIPT_UP_BTN_ID)
+                .and_then(|n| n.component::<Button>())
+                .unwrap()
+                .is_selected()
+        );
+        for _ in 0..100 {
+            let ratings = run.turn_feedback_ratings(&run.run_snapshot());
+            if !ratings.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        adapter.sync_from_workbench(&mut host, &wb, ResponsiveWidthMode::Expanded);
+        render(&mut host, &mut text);
+        assert_eq!(
+            host.get(TRANSCRIPT_UP_ICON_ID)
+                .and_then(|n| n.component::<IconContent>())
+                .unwrap()
+                .glyph()
+                .name,
+            "tekes-thumbs-up-fill"
+        );
+
+        pointer_click_and_handle(&mut host, &mut adapter, &wb, &mut text, bounds, up_center);
+        for _ in 0..100 {
+            let ratings = run.turn_feedback_ratings(&run.run_snapshot());
+            if ratings.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        adapter.sync_from_workbench(&mut host, &wb, ResponsiveWidthMode::Expanded);
+        render(&mut host, &mut text);
+        assert_eq!(
+            host.get(TRANSCRIPT_UP_ICON_ID)
+                .and_then(|n| n.component::<IconContent>())
+                .unwrap()
+                .glyph()
+                .name,
+            "tekes-thumbs-up"
+        );
+        assert!(
+            !host
+                .get(TRANSCRIPT_UP_BTN_ID)
+                .and_then(|n| n.component::<Button>())
+                .unwrap()
+                .is_selected()
+        );
+
+        // 3. Edit input footnote button loads user prompt into Composer and focuses editor.
+        let edit_btn_id = ComponentId(TRANSCRIPT_TURN_BASE + 22);
+        let edit_center = host.get(edit_btn_id).unwrap().frame().center();
+        pointer_click_and_handle(&mut host, &mut adapter, &wb, &mut text, bounds, edit_center);
+        assert_eq!(
+            run.draft_snapshot().text,
+            "请派发只读子代理检查工作区服务权限，并汇总摘要。"
+        );
+        assert_eq!(host.focused(), Some(COMPOSER_EDITOR_ID));
+
+        // 4. Fork output footnote button calls `session.fork` and navigates to the forked session.
+        let fork_center = host.get(TRANSCRIPT_FORK_BTN_ID).unwrap().frame().center();
+        pointer_click_and_handle(&mut host, &mut adapter, &wb, &mut text, bounds, fork_center);
+        let mut navigated = false;
+        for _ in 0..100 {
+            adapter.drain_deferred_intents(&mut host, &wb);
+            if let Some(active) = wb.active_session()
+                && active != secondary
+            {
+                navigated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            navigated,
+            "Fork click must create a forked session and navigate to it"
+        );
     }
 }
