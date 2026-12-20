@@ -882,6 +882,12 @@ impl Default for TranscriptSurface {
     }
 }
 
+/// Ceiling applied to unbounded vertical `available.height` (e.g. `ScrollContent`'s `1e8_f32`)
+/// during transcript document measurement. At `2^18` (ULP = `1/64 pt`), `Content::measure_content`'s
+/// `outer_available.height - inset_edges(...).height` preserves small vertical paddings
+/// (2pt/3pt/4pt/6pt) bit-for-bit while leaving ample headroom for long single turns.
+const TRANSCRIPT_MEASURE_HEIGHT_CEILING: f32 = 262_144.0;
+
 impl TranscriptSurface {
     pub fn new() -> Self {
         Self::localized(crate::AgentLocale::default())
@@ -1149,7 +1155,11 @@ impl TranscriptSurface {
             StackContent::vertical(18.0, vec![turns_stack, actionables_stack]),
         );
 
-        let centered_column = CenteredColumn::content(TRANSCRIPT_SCROLL_COLUMN_ID, scroll_inner);
+        let centered_column = CenteredColumn::content_with_measure_height_ceiling(
+            TRANSCRIPT_SCROLL_COLUMN_ID,
+            scroll_inner,
+            TRANSCRIPT_MEASURE_HEIGHT_CEILING,
+        );
 
         let bottom_inset = if floating_composer { 112.0 } else { 16.0 };
         let scroll_content = Content::new(
@@ -6446,6 +6456,307 @@ mod tests {
         assert!(
             surface.turn_rich_ids.contains_key("t1"),
             "deferred final answer must mount immediately after pointer release"
+        );
+    }
+
+    #[test]
+    fn expanded_103_tools_scrolls_to_last_tool_and_final_reply_and_expands_last_io() {
+        fn node_contains_text(node: &Content, needle: &str) -> bool {
+            if node
+                .component::<TextContent>()
+                .is_some_and(|t| t.text().contains(needle))
+            {
+                return true;
+            }
+            if node
+                .component::<TextFieldContent>()
+                .is_some_and(|f| f.text().contains(needle))
+            {
+                return true;
+            }
+            if let Some(stack) = node.component::<StackContent>() {
+                return stack
+                    .children()
+                    .iter()
+                    .any(|c| node_contains_text(c, needle));
+            }
+            if let Some(panel) = node.component::<PanelContent>() {
+                return node_contains_text(panel.child(), needle);
+            }
+            if let Some(accent) = node.component::<crate::ui_helpers::AccentPanel>() {
+                return accent
+                    .children()
+                    .iter()
+                    .any(|c| node_contains_text(c, needle));
+            }
+            false
+        }
+
+        let make_103_tool_snapshot = || {
+            let mut snapshot = base_snapshot();
+            snapshot.connection.phase = ConnectionPhase::Connected;
+            let scope = run_scope_s1();
+            snapshot.selection = Some(tekes_agent_presentation::SelectionToken {
+                destination: ComposerDestination::run(scope.clone()),
+                generation: 1,
+            });
+            snapshot.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
+
+            snapshot.transcript.turns.push(make_turn(
+                "t1",
+                "completed",
+                Some(1_000.0),
+                Some(2_000.0),
+            ));
+            snapshot.transcript.items.push(make_item(
+                "u1",
+                "t1",
+                TranscriptItemKind::User,
+                "Hello",
+            ));
+            snapshot.transcript.items.push(make_item(
+                "a1",
+                "t1",
+                TranscriptItemKind::Assistant,
+                "Hi there.",
+            ));
+
+            snapshot.transcript.turns.push(make_turn(
+                "t2",
+                "completed",
+                Some(3_000.0),
+                Some(300_000.0),
+            ));
+            snapshot.transcript.items.push(make_item(
+                "u2",
+                "t2",
+                TranscriptItemKind::User,
+                "Run 103 steps",
+            ));
+            for i in 0..103 {
+                let step = i + 1;
+                let mut tool = make_completed_tool(
+                    &format!("tool-{i}"),
+                    "t2",
+                    "shell",
+                    &format!("printf 'step %d\\n' {step}"),
+                    &format!("step {step}"),
+                );
+                tool.result = Some(serde_json::json!({ "text": format!("step {step}") }));
+                snapshot.transcript.tools.push(tool);
+            }
+            snapshot.transcript.items.push(make_item(
+                "a2",
+                "t2",
+                TranscriptItemKind::Assistant,
+                "Final summary after 103 tools",
+            ));
+            snapshot
+        };
+
+        let viewport_w = 1512.0_f32;
+        let viewport_h = 865.0_f32;
+        let floating_composer_inset = 112.0_f32;
+        let snapshot = make_103_tool_snapshot();
+
+        let mut surface = TranscriptSurface::localized(AgentLocale::En);
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content_for_floating_composer())
+                .expect("floating-composer transcript host");
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, viewport_w, viewport_h);
+
+        // Expand Turn 2's "Used 103 tools" disclosure via real pointer click.
+        let toggle_id = surface.activity_toggle_id_for_turn_key("t2").unwrap();
+        let toggle_center = host.get(toggle_id).unwrap().frame().center();
+        pointer_click(&mut host, toggle_center);
+        let expand_records = host.drain_action_records();
+        let _ = surface.handle_actions(&mut host, &snapshot, &expand_records);
+        render_host(&mut host, viewport_w, viewport_h);
+        assert!(surface.is_turn_activity_expanded("t2"));
+        for i in 0..103 {
+            assert!(
+                surface
+                    .tool_toggle_id_for("t2", &format!("tool-{i}"))
+                    .is_some(),
+                "expected tool-{i} toggle after expanding group"
+            );
+        }
+
+        // Measured document height must fit arranged turns stack, final reply, and footnote.
+        let column_max_y = host
+            .get(TRANSCRIPT_SCROLL_COLUMN_ID)
+            .unwrap()
+            .frame()
+            .max_y();
+        let turns_max_y = host.get(TRANSCRIPT_TURNS_STACK_ID).unwrap().frame().max_y();
+        let final_rich_id = surface.turn_rich_ids["t2"];
+        let final_max_y = host.get(final_rich_id).unwrap().frame().max_y();
+        let footnote_max_y = host
+            .get(TRANSCRIPT_FOOTNOTE_ROW_ID)
+            .unwrap()
+            .frame()
+            .max_y();
+        assert!(
+            turns_max_y <= column_max_y + 0.5,
+            "arranged turns_stack max_y ({turns_max_y}) exceeded measured column max_y ({column_max_y})"
+        );
+        assert!(
+            final_max_y <= column_max_y + 0.5,
+            "final reply max_y ({final_max_y}) exceeded measured column max_y ({column_max_y})"
+        );
+        assert!(
+            footnote_max_y <= column_max_y + 0.5,
+            "footnote row max_y ({footnote_max_y}) exceeded measured column max_y ({column_max_y})"
+        );
+
+        // Repeated downward wheel scroll must reach the very bottom.
+        for _ in 0..64 {
+            let max_y = host
+                .get(TRANSCRIPT_SCROLL_ID)
+                .unwrap()
+                .component::<ScrollContent>()
+                .unwrap()
+                .max_offset()
+                .y;
+            let off_y = host
+                .get(TRANSCRIPT_SCROLL_ID)
+                .unwrap()
+                .component::<ScrollContent>()
+                .unwrap()
+                .offset()
+                .y;
+            if off_y >= max_y - 0.5 {
+                break;
+            }
+            let _ = host.event(&ContentEvent::Scroll {
+                position: tekes_ui_scene::Point::new(viewport_w * 0.5, 400.0),
+                delta: tekes_ui_scene::Point::new(0.0, 240.0),
+                precise: true,
+                begin: false,
+                end: false,
+                momentum: false,
+                time: 0.0,
+            });
+            render_host(&mut host, viewport_w, viewport_h);
+        }
+        let scroll = host
+            .get(TRANSCRIPT_SCROLL_ID)
+            .unwrap()
+            .component::<ScrollContent>()
+            .unwrap();
+        assert!(
+            scroll.offset().y >= scroll.max_offset().y - 0.5,
+            "wheel scroll did not reach max_offset: {} < {}",
+            scroll.offset().y,
+            scroll.max_offset().y
+        );
+
+        let scroll_frame = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame();
+        let composer_top = scroll_frame.max_y() - floating_composer_inset;
+        let last_toggle_id = surface.tool_toggle_id_for("t2", "tool-102").unwrap();
+        let last_tool_node = host.get(last_toggle_id).unwrap();
+        let last_tool_frame = last_tool_node.frame();
+        let final_node = host.get(final_rich_id).unwrap();
+        let final_frame = final_node.frame();
+        let footnote_frame = host.get(TRANSCRIPT_FOOTNOTE_ROW_ID).unwrap().frame();
+        assert!(
+            last_tool_frame.min_y() >= scroll_frame.min_y()
+                && last_tool_frame.max_y() <= composer_top + 0.5
+                && last_tool_node.visible().is_some(),
+            "tool-102 ({last_tool_frame:?}) must be fully visible above composer ({composer_top})"
+        );
+        assert!(
+            final_frame.min_y() >= scroll_frame.min_y()
+                && final_frame.max_y() <= composer_top + 0.5
+                && final_node.visible().is_some(),
+            "final reply ({final_frame:?}) must be fully visible above composer ({composer_top})"
+        );
+        assert!(
+            footnote_frame.max_y() <= composer_top + 0.5,
+            "footnote row ({footnote_frame:?}) must clear composer ({composer_top})"
+        );
+
+        // Jump-to-bottom (follow_latest) from top must also expose row #103 and final reply.
+        let _ = host
+            .get_mut(TRANSCRIPT_SCROLL_ID)
+            .unwrap()
+            .component_mut::<ScrollContent>()
+            .unwrap()
+            .scroll_to(0.0, 0.0);
+        render_host(&mut host, viewport_w, viewport_h);
+        TranscriptSurface::follow_latest(&mut host);
+        render_host(&mut host, viewport_w, viewport_h);
+        let scroll = host
+            .get(TRANSCRIPT_SCROLL_ID)
+            .unwrap()
+            .component::<ScrollContent>()
+            .unwrap();
+        assert!(scroll.offset().y >= scroll.max_offset().y - 0.5);
+        assert!(host.get(last_toggle_id).unwrap().frame().max_y() <= composer_top + 0.5);
+        assert!(host.get(final_rich_id).unwrap().frame().max_y() <= composer_top + 0.5);
+
+        // Click row #103 (tool-102) via real pointer click and verify its I/O expands and stays reachable.
+        let last_center = host.get(last_toggle_id).unwrap().frame().center();
+        pointer_click(&mut host, last_center);
+        let detail_records = host.drain_action_records();
+        let _ = surface.handle_actions(&mut host, &snapshot, &detail_records);
+        render_host(&mut host, viewport_w, viewport_h);
+        assert!(surface.is_tool_expanded("t2", "tool-102"));
+        let last_slot = surface.tool_row_slots[&("t2".to_owned(), "tool-102".to_owned())];
+        let last_detail_id =
+            ComponentId(TRANSCRIPT_TOOL_ROW_BASE + last_slot * TRANSCRIPT_TOOL_ROW_STRIDE + 8);
+        let detail_node = host.get(last_detail_id).expect("tool-102 detail wrapper");
+        assert!(detail_node.frame().size.height > 0.0);
+        assert!(
+            node_contains_text(detail_node, "step 103"),
+            "expanded tool-102 detail must contain stdout 'step 103'"
+        );
+
+        TranscriptSurface::follow_latest(&mut host);
+        render_host(&mut host, viewport_w, viewport_h);
+        let column_max_y = host
+            .get(TRANSCRIPT_SCROLL_COLUMN_ID)
+            .unwrap()
+            .frame()
+            .max_y();
+        let turns_max_y = host.get(TRANSCRIPT_TURNS_STACK_ID).unwrap().frame().max_y();
+        assert!(turns_max_y <= column_max_y + 0.5);
+        assert!(host.get(last_detail_id).unwrap().frame().max_y() <= composer_top + 0.5);
+        assert!(host.get(final_rich_id).unwrap().frame().max_y() <= composer_top + 0.5);
+
+        // Static reopen with default_expand_thinking(true) must likewise reach row #103 and final reply.
+        let mut reopened_surface = TranscriptSurface::localized(AgentLocale::En);
+        reopened_surface.set_default_expand_thinking(true);
+        let mut reopened_host =
+            ContentHost::with_actions(TranscriptSurface::build_content_for_floating_composer())
+                .expect("reopened floating-composer transcript host");
+        reopened_surface.sync(
+            &mut reopened_host,
+            &snapshot,
+            &[],
+            ResponsiveWidthMode::Expanded,
+        );
+        render_host(&mut reopened_host, viewport_w, viewport_h);
+        TranscriptSurface::follow_latest(&mut reopened_host);
+        render_host(&mut reopened_host, viewport_w, viewport_h);
+        let reopened_last_id = reopened_surface
+            .tool_toggle_id_for("t2", "tool-102")
+            .unwrap();
+        let reopened_final_id = reopened_surface.turn_rich_ids["t2"];
+        let reopened_scroll_frame = reopened_host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame();
+        let reopened_composer_top = reopened_scroll_frame.max_y() - floating_composer_inset;
+        assert!(
+            reopened_host.get(reopened_last_id).unwrap().frame().max_y()
+                <= reopened_composer_top + 0.5
+        );
+        assert!(
+            reopened_host
+                .get(reopened_final_id)
+                .unwrap()
+                .frame()
+                .max_y()
+                <= reopened_composer_top + 0.5
         );
     }
 }
