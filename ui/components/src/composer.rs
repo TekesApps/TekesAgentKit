@@ -774,6 +774,15 @@ impl ComposerSurface {
     }
 
     pub fn content(&self) -> Content {
+        self.content_with_top_inset(0.0)
+    }
+
+    /// Build the composer with extra top padding (`20pt`) for a bottom feather-fade overlay.
+    pub fn content_floating(&self) -> Content {
+        self.content_with_top_inset(20.0)
+    }
+
+    fn content_with_top_inset(&self, top_inset: f32) -> Content {
         let queued_slot = Content::new(
             COMPOSER_QUEUED_SLOT_ID,
             StackContent::vertical(0.0, Vec::new()),
@@ -837,7 +846,7 @@ impl ComposerSurface {
         StackContent::vertical(0.0, vec![centered])
             .into_content_with_padding(
                 COMPOSER_ROOT_ID,
-                Insets::new(0.0, CONVERSATION_GUTTER, 12.0, CONVERSATION_GUTTER),
+                Insets::new(top_inset, CONVERSATION_GUTTER, 12.0, CONVERSATION_GUTTER),
             )
             .with_surface("canvas")
             .expect("valid canvas surface")

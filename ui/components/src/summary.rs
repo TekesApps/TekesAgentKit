@@ -16,7 +16,7 @@ use tekes_ui_controls::{
     extended::{KeyedListItem, KeyedListSnapshot, ListBudget, ListDatasetKey, ListItemKey},
     layout::Insets,
 };
-use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
+use tekes_ui_tokens::{Spacing, proposal, proposal::layout::MainAxisDistribution};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SummaryIntent {
@@ -105,6 +105,9 @@ impl SummarySurface {
     }
 
     pub fn build_content() -> Content {
+        let nav_container_inset =
+            proposal::metric("spacing", "space-nav-container-inset").unwrap_or(8.0);
+        let nav_row_inset = proposal::metric("spacing", "space-nav-row-inset").unwrap_or(8.0);
         let header = Content::new(SUMMARY_HEADER_ID, heading_text("Summary"));
         let usage_caption = Content::new(SUMMARY_USAGE_CAPTION_ID, caption_text(""));
 
@@ -112,7 +115,10 @@ impl SummarySurface {
             0.0,
             vec![Content::new(SUMMARY_TASKS_HEADER_ID, caption_text("Tasks"))],
         )
-        .into_content_with_padding(ComponentId(708), Insets::new(0.0, 12.0, 0.0, 12.0));
+        .into_content_with_padding(
+            ComponentId(708),
+            Insets::new(0.0, nav_row_inset, 0.0, nav_row_inset),
+        );
         let tasks_stack = Content::new(
             SUMMARY_TASKS_STACK_ID,
             StackContent::vertical(Spacing::Tight.value(), Vec::new()),
@@ -125,7 +131,10 @@ impl SummarySurface {
                 caption_text("SubAgents & Artifacts"),
             )],
         )
-        .into_content_with_padding(ComponentId(709), Insets::new(0.0, 12.0, 0.0, 12.0));
+        .into_content_with_padding(
+            ComponentId(709),
+            Insets::new(0.0, nav_row_inset, 0.0, nav_row_inset),
+        );
 
         let initial_snap = KeyedListSnapshot {
             dataset: ListDatasetKey(2),
@@ -169,7 +178,7 @@ impl SummarySurface {
             SUMMARY_SCROLL_ID,
             ScrollContent::new(ScrollArea::default(), stack)
                 .scrollbar(true)
-                .content_padding(Spacing::Loose.value()),
+                .content_padding(nav_container_inset),
         )
         .with_surface("canvas")
         .expect("valid canvas surface")

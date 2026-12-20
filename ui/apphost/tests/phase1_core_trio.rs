@@ -1074,8 +1074,8 @@ fn transcript_structural_reading_anchor_and_activity_toggle_work() {
 #[test]
 fn phase1_grouped_sidebar_switches_modes_collapses_and_selects_across_endpoints() {
     use tekes_agent_components_ui::{
-        SIDEBAR_GROUP_DISC_BASE, SIDEBAR_SEARCH_ID, SIDEBAR_SEARCH_TOGGLE_BTN_ID,
-        SIDEBAR_VIEW_MENU_ID, SidebarIntent, SidebarSurface, SidebarViewModel,
+        SIDEBAR_GROUP_DISC_BASE, SIDEBAR_SEARCH_ID, SIDEBAR_VIEW_MENU_ID, SidebarIntent,
+        SidebarSurface, SidebarViewModel,
     };
     use tekes_agent_presentation::{SidebarGroupBy, SidebarGroupKey};
     use tekes_agent_ui_bindings::SidebarWorkbenchBinding;
@@ -1291,17 +1291,7 @@ fn phase1_grouped_sidebar_switches_modes_collapses_and_selects_across_endpoints(
     assert!(sidebar_binding.projection().archived.is_some());
     assert_eq!(workbench.active_session(), Some(initial_selected.clone()));
 
-    // Open Search field & filter out all other rows via Search -> active selection remains intact!
-    let search_toggle_resp = host.accessibility_action(
-        SIDEBAR_SEARCH_TOGGLE_BTN_ID,
-        None,
-        AccessibilityAction::Press,
-    );
-    assert!(search_toggle_resp.activated);
-    let toggle_records = host.drain_action_records();
-    let _ = surface.handle_actions(&mut host, Some(&initial_selected), &toggle_records);
-    host.render(&mut scene, &mut text, area, area, palette)
-        .unwrap();
+    // Filter out all other rows via inline Search -> active selection remains intact!
     let _ = host.focus(Some(SIDEBAR_SEARCH_ID), true);
     let _ = host.event(&ContentEvent::Commit {
         text: "pi-session-2".to_owned(),

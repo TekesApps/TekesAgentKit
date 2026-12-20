@@ -6,6 +6,9 @@ use tekes_ui_controls::composition::ComponentId;
 
 pub const RUN_CONTAINER_SHELL_ID: ComponentId = ComponentId(1);
 pub const RUN_CONTAINER_STACK_ID: ComponentId = ComponentId(10);
+pub const RUN_BOTTOM_DOCK_ID: ComponentId = ComponentId(13);
+pub const RUN_COMPOSER_FADE_ID: ComponentId = ComponentId(14);
+pub const RUN_LATEST_ROW_ID: ComponentId = ComponentId(15);
 pub const RUN_SETUP_TOOLBAR_ROOT_ID: ComponentId = ComponentId(20);
 pub const RUN_SETUP_TOOLBAR_SEP_ID: ComponentId = ComponentId(21);
 
@@ -164,6 +167,12 @@ pub const SIDEBAR_SEARCH_STATUS_TEXT_ID: ComponentId = ComponentId(645);
 pub const SIDEBAR_SEARCH_RETRY_BTN_ID: ComponentId = ComponentId(646);
 pub const SIDEBAR_PAGINATION_SLOT_ID: ComponentId = ComponentId(647);
 pub const SIDEBAR_LOAD_MORE_BTN_ID: ComponentId = ComponentId(648);
+pub const SIDEBAR_NEW_ROW_ID: ComponentId = ComponentId(650);
+pub const SIDEBAR_NEW_LABEL_ID: ComponentId = ComponentId(651);
+pub const SIDEBAR_NEW_SHORTCUT_ID: ComponentId = ComponentId(652);
+pub const SIDEBAR_SEARCH_ROW_ID: ComponentId = ComponentId(653);
+pub const SIDEBAR_PROJECTS_HEADER_ID: ComponentId = ComponentId(654);
+pub const SIDEBAR_PROJECTS_CAPTION_ID: ComponentId = ComponentId(655);
 pub const SIDEBAR_ROW_BASE: u64 = 10_000;
 pub const SIDEBAR_ROW_CONTEXT_MENU_BASE: u64 = 15_000;
 pub const SIDEBAR_GROUP_DISC_BASE: u64 = 18_000;
