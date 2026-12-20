@@ -135,6 +135,7 @@ EXPECTED_DEPS = {
         "tekes-ui-tokens",
         "tekes-ui-text",
         "tekes-ui-motion",
+        "chrono",
         "unicode-segmentation",
     },
     "bindings": {
