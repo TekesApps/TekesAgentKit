@@ -1128,6 +1128,23 @@ pub(crate) mod test_support {
                 utf16_len: text.encode_utf16().count(),
             })
         }
+
+        fn shape_label(
+            &mut self,
+            text: &str,
+            role: proposal::TextRole,
+            width: f32,
+            _options: tekes_ui_text::LabelOptions,
+        ) -> Option<Rc<tekes_ui_text::LabelLayout>> {
+            let paragraph = (*self.shape_surface(text, role, Some(width))).clone();
+            Some(Rc::new(tekes_ui_text::LabelLayout::new(
+                text,
+                paragraph,
+                f64::from(width),
+                0.0,
+                Vec::new(),
+            )))
+        }
     }
 
     impl ButtonTextRenderer for StubTextRenderer {

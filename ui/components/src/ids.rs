@@ -74,6 +74,7 @@ pub const TRANSCRIPT_LATEST_SURFACE_ID: ComponentId = ComponentId(398);
 pub const TRANSCRIPT_ACTIONABLE_BASE: u64 = 150;
 pub const TRANSCRIPT_TURN_BASE: u64 = 200_000;
 pub const TRANSCRIPT_TOOL_ROW_BASE: u64 = 400_000;
+pub const TRANSCRIPT_TOOL_DETAIL_BASE: u64 = 1_000_000;
 
 // Composer surface: 400..=599
 pub const COMPOSER_ROOT_ID: ComponentId = ComponentId(400);

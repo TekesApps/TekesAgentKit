@@ -11,13 +11,15 @@ use crate::ui_helpers::{
 };
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tekes_agent_contract::SessionMessageFeedbackRating;
 use tekes_agent_presentation::{
-    ActionablePrompt, ConnectionPhase, RunPhase, RunScope, RunSnapshot,
-    TranscriptAttachmentDisplayItem, TranscriptBlockContent, TranscriptDocument, TranscriptItem,
-    TranscriptItemKind, TranscriptToolCardModel, TranscriptToolReportWording,
+    ActionablePrompt, ComposerDestination, ConnectionPhase, RunPhase, RunScope, RunSnapshot,
+    SubmissionPhase, TranscriptAttachmentDisplayItem, TranscriptBlockContent, TranscriptDocument,
+    TranscriptItem, TranscriptItemKind, TranscriptToolCardModel, TranscriptToolReportWording,
     TranscriptToolRowInputs, TranscriptToolRowWording, TranscriptToolSearch, TranscriptToolWeb,
 };
 use tekes_ui_controls::{
@@ -29,14 +31,17 @@ use tekes_ui_controls::{
         ContentActionKind, ContentActionPayload, ContentActionRecord, ContentEvent, ContentHost,
         ContentResponse, ContentRole, ContentSemantics, ContentTheme, CurveSubtreeCapability,
         EmptyStateContent, FloatingOverlayContent, FloatingSurface, HoverRevealContent,
-        IconContent, ImageContent, ImageSemantics, OverlayAnchor, RichContent, RichDocument,
-        ScrollContent, SearchCommandKind, SearchFieldContent, StackContent, TextContent,
-        TextFieldContent, TextViewport,
+        IconContent, IconImage, IconRenderError, ImageContent, ImageSemantics, Lifecycle,
+        OverlayAnchor, RichContent, RichDocument, ScrollContent, SearchCommandKind,
+        SearchFieldContent, StackContent, TextContent, TextFieldContent, TextViewport,
     },
     extended::{Banner, EmptyState, NoticeTone},
     layout::{Insets, MeasuredChild},
 };
-use tekes_ui_scene::{Rect, Scene, Size};
+use tekes_ui_motion::state_transition::StateTransition;
+use tekes_ui_motion::{Motion, MotionOptions, MotionSpec, Spring};
+use tekes_ui_scene::{ImageQuad, Rect, Scene, Size, TransformedImageQuad};
+use tekes_ui_text::{LabelOptions, LabelOverflow};
 use tekes_ui_tokens::{Spacing, proposal, proposal::layout::MainAxisDistribution};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +86,314 @@ pub enum TranscriptIntent {
 }
 
 const TRANSCRIPT_TURN_STRIDE: u64 = 64;
+const TRANSCRIPT_TOOL_ROW_STRIDE: u64 = 16;
+const CHEVRON_ICON_PRIMARY: &str = "tekes-chevron-right";
+const CHEVRON_ICON_FALLBACK: &str = "tekes-forward";
+const CHEVRON_EXPANDED_ANGLE: f64 = std::f64::consts::FRAC_PI_2;
+
+fn disclosure_chevron_motion() -> Motion {
+    let seconds = proposal::control_duration("disclosure_reveal").unwrap_or(0.22);
+    let spring_duration = Duration::from_secs_f64(f64::from(seconds.max(0.001)));
+    Motion::new(MotionSpec::Spring(
+        Spring::new(8.0, 1.0).expect("validated disclosure_reveal spring"),
+    ))
+    .with_options(MotionOptions {
+        logical_duration: Some(spring_duration),
+        max_duration: spring_duration,
+        ..MotionOptions::default()
+    })
+}
+
+fn target_chevron_angle(expanded: bool) -> f64 {
+    if expanded {
+        CHEVRON_EXPANDED_ANGLE
+    } else {
+        0.0
+    }
+}
+
+#[derive(Debug)]
+struct ChevronRotationState {
+    transition: Option<StateTransition<f64>>,
+    angle: f64,
+    target_expanded: bool,
+    reduced_motion: bool,
+    last_now: Duration,
+}
+
+impl ChevronRotationState {
+    fn new(expanded: bool) -> Self {
+        Self {
+            transition: None,
+            angle: target_chevron_angle(expanded),
+            target_expanded: expanded,
+            reduced_motion: false,
+            last_now: Duration::ZERO,
+        }
+    }
+
+    #[cfg(test)]
+    fn current_angle(&self) -> f64 {
+        self.angle
+    }
+
+    #[cfg(test)]
+    fn target_expanded(&self) -> bool {
+        self.target_expanded
+    }
+
+    #[cfg(test)]
+    fn needs_animation(&self) -> bool {
+        self.transition
+            .as_ref()
+            .is_some_and(StateTransition::needs_frame)
+    }
+
+    fn step(&mut self, expanded: bool, now: Duration, reduced_motion: bool) -> (f64, bool) {
+        let target = target_chevron_angle(expanded);
+        let safe_now = if now < self.last_now {
+            self.last_now
+        } else {
+            now
+        };
+        if self.transition.is_none() {
+            if let Ok(t) = StateTransition::new(self.angle, safe_now, reduced_motion) {
+                self.transition = Some(t);
+                self.reduced_motion = reduced_motion;
+                self.last_now = safe_now;
+            }
+        }
+        let Some(transition) = self.transition.as_mut() else {
+            self.target_expanded = expanded;
+            self.angle = target;
+            self.reduced_motion = reduced_motion;
+            return (target, false);
+        };
+        if self.reduced_motion != reduced_motion {
+            let _ = transition.set_reduced_motion(reduced_motion, safe_now);
+            self.reduced_motion = reduced_motion;
+        }
+        if expanded != self.target_expanded {
+            self.target_expanded = expanded;
+            let _ = transition.animate_to(target, disclosure_chevron_motion(), safe_now);
+        }
+        if reduced_motion {
+            self.angle = target;
+            self.last_now = safe_now;
+            return (target, false);
+        }
+        if let Ok(frame) = transition.advance(safe_now) {
+            self.angle = frame.sample.value;
+        }
+        self.last_now = safe_now;
+        (self.angle, transition.needs_frame())
+    }
+}
+
+#[derive(Debug)]
+struct RotatingChevron {
+    icon_name: &'static str,
+    expanded: bool,
+    state: Rc<RefCell<ChevronRotationState>>,
+    resource: Option<IconImage>,
+    error: Option<IconRenderError>,
+}
+
+impl RotatingChevron {
+    fn new(expanded: bool, state: Rc<RefCell<ChevronRotationState>>) -> Self {
+        Self {
+            icon_name: CHEVRON_ICON_PRIMARY,
+            expanded,
+            state,
+            resource: None,
+            error: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn icon_name(&self) -> &'static str {
+        self.icon_name
+    }
+
+    #[cfg(test)]
+    fn current_angle(&self) -> f64 {
+        self.state.borrow().current_angle()
+    }
+}
+
+impl Component for RotatingChevron {
+    fn curve_subtree_capability(&self) -> CurveSubtreeCapability {
+        CurveSubtreeCapability::Local
+    }
+
+    fn has_stable_hooks(&self) -> bool {
+        true
+    }
+
+    fn supports_prepared_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn ignores_pointer_actions(&self) -> bool {
+        true
+    }
+
+    fn rectangular_input_geometry(&self) -> bool {
+        true
+    }
+
+    fn requires_icon_services(&self) -> bool {
+        true
+    }
+
+    fn icon_error(&self) -> Option<IconRenderError> {
+        self.error
+    }
+
+    fn semantic_hidden(&self) -> bool {
+        true
+    }
+
+    fn measure(&mut self, text: &mut dyn ButtonTextRenderer, available: Size) -> MeasuredChild {
+        self.error = None;
+        let role = proposal::TextRole::UiBody;
+        let scale = text.resolved_font_size(role) / role.style().size;
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let side = proposal::metric("size", "size-icon-standard").unwrap_or(14.0) * 0.85 * scale;
+        let side = side.min(available.width).min(available.height).max(0.0);
+        MeasuredChild::new(Size::new(side, side))
+    }
+
+    fn arrange(&mut self, _text: &mut dyn ButtonTextRenderer, frame: Rect, clip: Rect) {
+        if frame.intersection(&clip).is_none() {
+            self.resource = None;
+        }
+    }
+
+    fn paint(
+        &mut self,
+        scene: &mut Scene,
+        text: &mut dyn ButtonTextRenderer,
+        frame: Rect,
+        clip: Rect,
+        theme: ContentTheme,
+    ) {
+        self.error = None;
+        if frame.intersection(&clip).is_none() || frame.size.width <= 0.0 || frame.size.height <= 0.0
+        {
+            self.resource = None;
+            return;
+        }
+        let allow_frames = text.animation_frames_allowed();
+        let (angle_f64, animate) = if let Some(motion) = text.motion_context() {
+            let reduced = motion.reduced_motion || !allow_frames;
+            self.state.borrow_mut().step(self.expanded, motion.now, reduced)
+        } else {
+            let target = target_chevron_angle(self.expanded);
+            let mut st = self.state.borrow_mut();
+            st.target_expanded = self.expanded;
+            st.angle = target;
+            (target, false)
+        };
+        let angle = angle_f64 as f32;
+
+        let tint = if let Some(ink) = theme.icon_foreground() {
+            ink
+        } else if let Some(fg) = theme.foreground() {
+            fg
+        } else {
+            match tekes_ui_tokens::surface_palette::resolve_surface(
+                theme.palette(),
+                theme.surface(),
+                "content",
+                "rest",
+            ) {
+                Ok(colors) => colors.icon,
+                Err(_) => {
+                    self.error = Some(IconRenderError::UnsupportedTone);
+                    self.resource = None;
+                    return;
+                }
+            }
+        };
+
+        let backing = text.backing_scale();
+        let Some(service) = text.icon_renderer() else {
+            self.error = Some(IconRenderError::UnsupportedRenderer);
+            self.resource = None;
+            return;
+        };
+
+        let side = frame.size.width.min(frame.size.height).max(0.0);
+        let draw_rect = Rect::new(
+            frame.min_x() + (frame.size.width - side) * 0.5,
+            frame.min_y() + (frame.size.height - side) * 0.5,
+            side,
+            side,
+        );
+        let prepared = service
+            .prepare_icon(self.icon_name, side, backing, tint)
+            .or_else(|err| {
+                if err == IconRenderError::UnknownIcon && self.icon_name != CHEVRON_ICON_FALLBACK {
+                    self.icon_name = CHEVRON_ICON_FALLBACK;
+                    service.prepare_icon(CHEVRON_ICON_FALLBACK, side, backing, tint)
+                } else {
+                    Err(err)
+                }
+            });
+        match prepared {
+            Ok(image) => {
+                let quad = ImageQuad {
+                    rect: draw_rect,
+                    image: image.id(),
+                    opacity: 1.0,
+                };
+                scene.push_clip(clip);
+                if angle.abs() <= 1e-4 {
+                    scene.push_image(quad);
+                } else {
+                    scene.push_transformed_image(TransformedImageQuad::new(quad, angle));
+                }
+                scene.pop_clip();
+                self.resource = Some(image);
+            }
+            Err(error) => {
+                self.resource = None;
+                self.error = Some(error);
+            }
+        }
+        if self.error.is_none() && self.resource.is_some() && animate && allow_frames {
+            text.request_animation_frame();
+        }
+    }
+
+    fn lifecycle(&mut self, event: Lifecycle) {
+        if event == Lifecycle::Unmounted {
+            self.resource = None;
+            self.error = None;
+        }
+    }
+
+    fn semantics(&self) -> ContentSemantics {
+        ContentSemantics::new(ContentRole::Text, "")
+    }
+}
+
+fn normalize_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Clone, Debug)]
+struct BridgedEchoTurn {
+    dest_key: String,
+    source_destination: Option<ComposerDestination>,
+    turn: TurnRenderModel,
+    saw_in_queue: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FootnoteAction {
@@ -401,6 +714,7 @@ fn history_attachments(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TurnRenderModel {
     turn_key: String,
+    reconciliation_ids: Vec<String>,
     user_text: String,
     input_timestamp_ms: Option<i64>,
     is_input_pending: bool,
@@ -413,6 +727,7 @@ struct TurnRenderModel {
     error_text: Option<String>,
     info_text: Option<String>,
     show_thinking: bool,
+    is_turn_running: bool,
     is_settled_output: bool,
     is_latest_settled: bool,
     can_feedback: bool,
@@ -420,10 +735,30 @@ struct TurnRenderModel {
 }
 
 impl TurnRenderModel {
+    fn same_except_activity(&self, other: &Self) -> bool {
+        self.turn_key == other.turn_key
+            && self.reconciliation_ids == other.reconciliation_ids
+            && self.user_text == other.user_text
+            && self.input_timestamp_ms == other.input_timestamp_ms
+            && self.is_input_pending == other.is_input_pending
+            && self.attachments == other.attachments
+            && self.reasoning_parts == other.reasoning_parts
+            && self.reasoning_duration == other.reasoning_duration
+            && self.assistant_markdown == other.assistant_markdown
+            && self.output_ended_at_ms == other.output_ended_at_ms
+            && self.error_text == other.error_text
+            && self.info_text == other.info_text
+            && self.show_thinking == other.show_thinking
+            && self.is_settled_output == other.is_settled_output
+            && self.is_latest_settled == other.is_latest_settled
+            && self.can_feedback == other.can_feedback
+            && self.can_fork == other.can_fork
+    }
+
     fn activity_title(&self, locale: crate::AgentLocale) -> String {
         let has_reason = !self.reasoning_parts.is_empty();
         let tool_count = self.tools.len();
-        let any_running = self.tools.iter().any(|t| t.running);
+        let any_running = self.is_turn_running || self.tools.iter().any(|t| t.running);
         let thought_label = match (&self.reasoning_duration, locale) {
             (Some(dur), crate::AgentLocale::En) => format!("Thought for {dur}"),
             (Some(dur), crate::AgentLocale::ZhHans) => format!("思考了 {dur}"),
@@ -487,17 +822,23 @@ pub struct TranscriptSurface {
     selected_key: String,
     last_dest_key: String,
     next_turn_slot: u64,
+    next_tool_row_slot: u64,
     next_tool_id: u64,
     turn_key_to_slot: BTreeMap<String, u64>,
+    tool_row_slots: BTreeMap<(String, String), u64>,
     doc_revisions: BTreeMap<String, u64>,
     seen_doc_keys: BTreeSet<String>,
     doc_version: Option<ReadingDocumentVersion>,
-    mounted_turn_sigs: BTreeMap<String, (TurnRenderModel, bool)>,
+    mounted_turn_sigs: BTreeMap<String, (TurnRenderModel, bool, BTreeSet<String>)>,
     mounted_turn_order: Vec<String>,
     turn_toggle_ids: BTreeMap<String, ComponentId>,
+    turn_chevron_ids: BTreeMap<String, ComponentId>,
     turn_rich_ids: BTreeMap<String, ComponentId>,
     mounted_rich_ids: Vec<ComponentId>,
     activity_toggle_targets: BTreeMap<ComponentId, String>,
+    tool_toggle_targets: BTreeMap<ComponentId, (String, String)>,
+    turn_tool_toggle_ids: BTreeMap<String, BTreeMap<String, ComponentId>>,
+    turn_tool_chevron_ids: BTreeMap<String, BTreeMap<String, ComponentId>>,
     tool_action_targets: BTreeMap<ComponentId, TranscriptToolTarget>,
     turn_tool_action_ids: BTreeMap<String, Vec<ComponentId>>,
     footnote_actions: BTreeMap<ComponentId, FootnoteAction>,
@@ -510,6 +851,9 @@ pub struct TranscriptSurface {
     can_fork: bool,
     feedback_eligible_turns: Option<BTreeSet<String>>,
     expanded_activity_turns: BTreeSet<String>,
+    expanded_tool_calls: BTreeMap<String, BTreeSet<String>>,
+    chevron_states: BTreeMap<String, Rc<RefCell<ChevronRotationState>>>,
+    bridged_echo_turns: BTreeMap<String, BridgedEchoTurn>,
     default_expand_thinking: bool,
     show_reasoning: bool,
     search_query: String,
@@ -548,17 +892,23 @@ impl TranscriptSurface {
             selected_key: String::new(),
             last_dest_key: String::new(),
             next_turn_slot: 0,
-            next_tool_id: TRANSCRIPT_TOOL_ROW_BASE,
+            next_tool_row_slot: 0,
+            next_tool_id: TRANSCRIPT_TOOL_DETAIL_BASE,
             turn_key_to_slot: BTreeMap::new(),
+            tool_row_slots: BTreeMap::new(),
             doc_revisions: BTreeMap::new(),
             seen_doc_keys: BTreeSet::new(),
             doc_version: None,
             mounted_turn_sigs: BTreeMap::new(),
             mounted_turn_order: Vec::new(),
             turn_toggle_ids: BTreeMap::new(),
+            turn_chevron_ids: BTreeMap::new(),
             turn_rich_ids: BTreeMap::new(),
             mounted_rich_ids: Vec::new(),
             activity_toggle_targets: BTreeMap::new(),
+            tool_toggle_targets: BTreeMap::new(),
+            turn_tool_toggle_ids: BTreeMap::new(),
+            turn_tool_chevron_ids: BTreeMap::new(),
             tool_action_targets: BTreeMap::new(),
             turn_tool_action_ids: BTreeMap::new(),
             footnote_actions: BTreeMap::new(),
@@ -571,6 +921,9 @@ impl TranscriptSurface {
             can_fork: true,
             feedback_eligible_turns: None,
             expanded_activity_turns: BTreeSet::new(),
+            expanded_tool_calls: BTreeMap::new(),
+            chevron_states: BTreeMap::new(),
+            bridged_echo_turns: BTreeMap::new(),
             default_expand_thinking: false,
             show_reasoning: true,
             search_query: String::new(),
@@ -882,6 +1235,99 @@ impl TranscriptSurface {
         slot
     }
 
+    fn slot_for_tool_row(&mut self, turn_key: &str, tool_id: &str) -> u64 {
+        let key = (turn_key.to_owned(), tool_id.to_owned());
+        if let Some(&slot) = self.tool_row_slots.get(&key) {
+            return slot;
+        }
+        let slot = self.next_tool_row_slot;
+        self.next_tool_row_slot = self.next_tool_row_slot.saturating_add(1);
+        self.tool_row_slots.insert(key, slot);
+        slot
+    }
+
+    fn chevron_state(&mut self, key: String, expanded: bool) -> Rc<RefCell<ChevronRotationState>> {
+        self.chevron_states
+            .entry(key)
+            .or_insert_with(|| Rc::new(RefCell::new(ChevronRotationState::new(expanded))))
+            .clone()
+    }
+
+    fn adopt_turn_identity(&mut self, old_key: &str, new_key: &str) {
+        if old_key == new_key {
+            return;
+        }
+        if let Some(slot) = self.turn_key_to_slot.remove(old_key) {
+            self.turn_key_to_slot.entry(new_key.to_owned()).or_insert(slot);
+        }
+        if let Some(sig) = self.mounted_turn_sigs.remove(old_key) {
+            let (mut model, exp, exp_tools) = sig;
+            model.turn_key = new_key.to_owned();
+            self.mounted_turn_sigs
+                .entry(new_key.to_owned())
+                .or_insert((model, exp, exp_tools));
+        }
+        for key in &mut self.mounted_turn_order {
+            if key == old_key {
+                *key = new_key.to_owned();
+            }
+        }
+        if let Some(toggle_id) = self.turn_toggle_ids.remove(old_key) {
+            self.activity_toggle_targets
+                .insert(toggle_id, new_key.to_owned());
+            self.turn_toggle_ids.insert(new_key.to_owned(), toggle_id);
+        }
+        if let Some(chev_id) = self.turn_chevron_ids.remove(old_key) {
+            self.turn_chevron_ids.insert(new_key.to_owned(), chev_id);
+        }
+        if let Some(rich_id) = self.turn_rich_ids.remove(old_key) {
+            self.turn_rich_ids.insert(new_key.to_owned(), rich_id);
+        }
+        if let Some(tool_toggles) = self.turn_tool_toggle_ids.remove(old_key) {
+            let mut moved = BTreeMap::new();
+            for (tool_id, comp_id) in tool_toggles {
+                self.tool_toggle_targets
+                    .insert(comp_id, (new_key.to_owned(), tool_id.clone()));
+                moved.insert(tool_id, comp_id);
+            }
+            self.turn_tool_toggle_ids.insert(new_key.to_owned(), moved);
+        }
+        if let Some(tool_chevs) = self.turn_tool_chevron_ids.remove(old_key) {
+            self.turn_tool_chevron_ids
+                .insert(new_key.to_owned(), tool_chevs);
+        }
+        if let Some(tool_actions) = self.turn_tool_action_ids.remove(old_key) {
+            self.turn_tool_action_ids
+                .insert(new_key.to_owned(), tool_actions);
+        }
+        if let Some(footnotes) = self.turn_footnote_ids.remove(old_key) {
+            self.turn_footnote_ids.insert(new_key.to_owned(), footnotes);
+        }
+        if let Some(feedback) = self.turn_feedback_controls.remove(old_key) {
+            self.turn_feedback_controls
+                .insert(new_key.to_owned(), feedback);
+        }
+        if let Some(rating) = self.turn_feedback_ratings.remove(old_key) {
+            self.turn_feedback_ratings
+                .entry(new_key.to_owned())
+                .or_insert(rating);
+        }
+        if self.expanded_activity_turns.remove(old_key) {
+            self.expanded_activity_turns.insert(new_key.to_owned());
+        }
+        if let Some(tools) = self.expanded_tool_calls.remove(old_key) {
+            self.expanded_tool_calls
+                .entry(new_key.to_owned())
+                .or_default()
+                .extend(tools);
+        }
+        let old_chev_key = format!("turn:{old_key}");
+        let new_chev_key = format!("turn:{new_key}");
+        if let Some(st) = self.chevron_states.remove(&old_chev_key) {
+            self.chevron_states.entry(new_chev_key).or_insert(st);
+        }
+    }
+
     fn next_doc_revision(&mut self, reading_key: &str) -> u64 {
         let entry = self
             .doc_revisions
@@ -895,6 +1341,13 @@ impl TranscriptSurface {
         if let Some(toggle_id) = self.turn_toggle_ids.remove(turn_key) {
             self.activity_toggle_targets.remove(&toggle_id);
         }
+        self.turn_chevron_ids.remove(turn_key);
+        if let Some(tool_toggles) = self.turn_tool_toggle_ids.remove(turn_key) {
+            for id in tool_toggles.into_values() {
+                self.tool_toggle_targets.remove(&id);
+            }
+        }
+        self.turn_tool_chevron_ids.remove(turn_key);
         if let Some(tool_ids) = self.turn_tool_action_ids.remove(turn_key) {
             for id in tool_ids {
                 self.tool_action_targets.remove(&id);
@@ -912,6 +1365,383 @@ impl TranscriptSurface {
         }
         self.turn_feedback_controls.remove(turn_key);
         self.turn_rich_ids.remove(turn_key);
+    }
+
+    fn build_tool_row_content(
+        &mut self,
+        turn_key: &str,
+        tool: &TurnToolModel,
+        tool_expanded: bool,
+    ) -> (ComponentId, Content) {
+        let slot = self.slot_for_tool_row(turn_key, &tool.tool_id);
+        let row_base = TRANSCRIPT_TOOL_ROW_BASE + slot * TRANSCRIPT_TOOL_ROW_STRIDE;
+        let row_container_id = ComponentId(row_base);
+        let tool_toggle_id = ComponentId(row_base + 1);
+        let tool_toggle_inner_id = ComponentId(row_base + 2);
+        let tool_icon_id = ComponentId(row_base + 3);
+        let tool_label_id = ComponentId(row_base + 4);
+        let tool_chevron_id = ComponentId(row_base + 5);
+        let tool_action_btn_id = ComponentId(row_base + 6);
+        let tool_action_icon_id = ComponentId(row_base + 7);
+
+        let raw_label = if !tool.header.trim().is_empty() {
+            &tool.header
+        } else {
+            &tool.summary
+        };
+        let row_label = normalize_single_line(raw_label);
+        let label_content = Content::new(tool_label_id, secondary_text(row_label.clone()))
+            .with_label_layout(LabelOptions::single_line(LabelOverflow::TailEllipsis))
+            .expect("TextContent supports single-line tail ellipsis");
+        let tool_chev_state = self.chevron_state(
+            format!("tool:{turn_key}:{}", tool.tool_id),
+            tool_expanded,
+        );
+        let tool_inner = StackContent::horizontal(
+            Spacing::Tight.value(),
+            vec![
+                plain_icon(tool_icon_id, &tool.icon_name),
+                label_content,
+                Content::new(
+                    tool_chevron_id,
+                    RotatingChevron::new(tool_expanded, tool_chev_state),
+                ),
+            ],
+        )
+        .with_flexible_child(tool_label_id)
+        .into_content_with_padding(
+            tool_toggle_inner_id,
+            Insets::new(2.0, 6.0, 2.0, 6.0),
+        );
+        let tool_help = if tool_expanded {
+            self.locale.text("Collapse tool details", "收起工具详情")
+        } else {
+            self.locale.text("Expand tool details", "展开工具详情")
+        };
+        let mut tool_btn = Button::new(tool_inner)
+            .with_accessible_name(&row_label)
+            .with_help(tool_help)
+            .with_frame_policy(ButtonFramePolicy::Exact)
+            .with_content_alignment(MainAxisDistribution::SpaceBetween);
+        tool_btn.set_variant(ButtonVariant::Quiet);
+        self.tool_toggle_targets
+            .insert(tool_toggle_id, (turn_key.to_owned(), tool.tool_id.clone()));
+        self.turn_tool_toggle_ids
+            .entry(turn_key.to_owned())
+            .or_default()
+            .insert(tool.tool_id.clone(), tool_toggle_id);
+        self.turn_tool_chevron_ids
+            .entry(turn_key.to_owned())
+            .or_default()
+            .insert(tool.tool_id.clone(), tool_chevron_id);
+
+        let action_target = if let Some(path) = &tool.artifact_path {
+            Some((
+                TranscriptToolTarget::Artifact(path.clone()),
+                "tekes-open-external",
+                self.locale.text("Open file", "打开文件"),
+            ))
+        } else if tool.is_subagent {
+            Some((
+                TranscriptToolTarget::Subagent {
+                    call_id: tool.tool_id.clone(),
+                    title: tool.header.clone(),
+                },
+                "tekes-subagent",
+                self.locale.text("Open subagent", "打开子代理"),
+            ))
+        } else {
+            None
+        };
+        let mut row_items = vec![Content::new(tool_toggle_id, tool_btn)];
+        if let Some((target, action_icon, action_label)) = action_target {
+            let mut act_btn = icon_button(tool_action_icon_id, action_icon, action_label);
+            act_btn.set_variant(ButtonVariant::Quiet);
+            self.tool_action_targets.insert(tool_action_btn_id, target);
+            let ids = self
+                .turn_tool_action_ids
+                .entry(turn_key.to_owned())
+                .or_default();
+            if !ids.contains(&tool_action_btn_id) {
+                ids.push(tool_action_btn_id);
+            }
+            row_items.push(Content::new(tool_action_btn_id, act_btn));
+        }
+        (
+            row_container_id,
+            Content::new(
+                row_container_id,
+                StackContent::horizontal(Spacing::Micro.value(), row_items)
+                    .with_flexible_child(tool_toggle_id),
+            ),
+        )
+    }
+
+    fn build_tool_detail_content(
+        &mut self,
+        tool: &TurnToolModel,
+        row_base: u64,
+    ) -> (ComponentId, Content) {
+        let tool_detail_wrap_id = ComponentId(row_base + 8);
+        let tool_detail_empty_id = ComponentId(row_base + 9);
+        let tool_detail_sections_id = ComponentId(row_base + 10);
+        let mut io_rows = Vec::new();
+        if let Some(card) = &tool.card
+            && let Some(card_content) =
+                build_tool_card_content(card, self.locale, &mut self.next_tool_id)
+        {
+            io_rows.push(card_content);
+        } else if !tool.detail_sections.is_empty() {
+            let mut sec_rows = Vec::new();
+            for (title, body) in &tool.detail_sections {
+                let sec_id = ComponentId(self.next_tool_id);
+                self.next_tool_id = self.next_tool_id.saturating_add(2);
+                sec_rows.push(Content::new(
+                    sec_id,
+                    secondary_text(format!("{title}: {body}")),
+                ));
+            }
+            io_rows.push(Content::new(
+                tool_detail_sections_id,
+                StackContent::vertical(4.0, sec_rows),
+            ));
+        } else {
+            io_rows.push(Content::new(
+                tool_detail_empty_id,
+                caption_text(self.locale.text(
+                    "No input/output details yet",
+                    "暂无输入输出明细",
+                )),
+            ));
+        }
+        (
+            tool_detail_wrap_id,
+            StackContent::vertical(4.0, io_rows).into_content_with_padding(
+                tool_detail_wrap_id,
+                Insets::new(2.0, 0.0, 6.0, 20.0),
+            ),
+        )
+    }
+
+    fn turn_owns_captured_control(&self, turn_key: &str, captured: ComponentId) -> bool {
+        if self.turn_toggle_ids.get(turn_key) == Some(&captured) {
+            return true;
+        }
+        if self
+            .turn_tool_toggle_ids
+            .get(turn_key)
+            .is_some_and(|m| m.values().any(|&id| id == captured))
+        {
+            return true;
+        }
+        if self
+            .turn_tool_action_ids
+            .get(turn_key)
+            .is_some_and(|ids| ids.contains(&captured))
+        {
+            return true;
+        }
+        if self
+            .turn_footnote_ids
+            .get(turn_key)
+            .is_some_and(|ids| ids.contains(&captured))
+        {
+            return true;
+        }
+        if let Some(&slot) = self.turn_key_to_slot.get(turn_key) {
+            let base = TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE;
+            if captured.0 >= base && captured.0 < base + TRANSCRIPT_TURN_STRIDE {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tool_action_kind(tool: &TurnToolModel) -> u8 {
+        if tool.artifact_path.is_some() {
+            1
+        } else if tool.is_subagent {
+            2
+        } else {
+            0
+        }
+    }
+
+    fn apply_inplace_activity_title(
+        &self,
+        host: &mut ContentHost,
+        turn_key: &str,
+        next_title: &str,
+    ) {
+        if let Some(&slot) = self.turn_key_to_slot.get(turn_key) {
+            let base = TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE;
+            if let Some(label) = host
+                .get_mut(ComponentId(base + 6))
+                .and_then(|n| n.component_mut::<TextContent>())
+            {
+                label.set_text(next_title.to_owned());
+            }
+            if let Some(btn) = host
+                .get_mut(ComponentId(base + 5))
+                .and_then(|n| n.component_mut::<Button>())
+            {
+                btn.set_accessible_name(Some(next_title.to_owned()));
+            }
+        }
+    }
+
+    fn apply_inplace_expanded_update(
+        &mut self,
+        host: &mut ContentHost,
+        prev_turn: &TurnRenderModel,
+        next_turn: &TurnRenderModel,
+        expanded_tools: &BTreeSet<String>,
+        next_title: &str,
+    ) {
+        self.apply_inplace_activity_title(host, &next_turn.turn_key, next_title);
+        let Some(&slot) = self.turn_key_to_slot.get(&next_turn.turn_key) else {
+            return;
+        };
+        let detail_stack_id = ComponentId(TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE + 7);
+        let reasoning_id = ComponentId(TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE + 11);
+
+        let prev_by_id: BTreeMap<&str, &TurnToolModel> = prev_turn
+            .tools
+            .iter()
+            .map(|t| (t.tool_id.as_str(), t))
+            .collect();
+        let next_ids: BTreeSet<&str> = next_turn
+            .tools
+            .iter()
+            .map(|t| t.tool_id.as_str())
+            .collect();
+
+        // Remove obsolete tool rows/details whose tool_id disappeared.
+        for prev_tool in &prev_turn.tools {
+            if next_ids.contains(prev_tool.tool_id.as_str()) {
+                continue;
+            }
+            if let Some(row_slot) = self
+                .tool_row_slots
+                .get(&(next_turn.turn_key.clone(), prev_tool.tool_id.clone()))
+                .copied()
+            {
+                let row_base = TRANSCRIPT_TOOL_ROW_BASE + row_slot * TRANSCRIPT_TOOL_ROW_STRIDE;
+                let _ = host.remove(ComponentId(row_base));
+                let _ = host.remove(ComponentId(row_base + 8));
+                self.tool_toggle_targets.remove(&ComponentId(row_base + 1));
+                self.tool_action_targets.remove(&ComponentId(row_base + 6));
+                if let Some(ids) = self.turn_tool_action_ids.get_mut(&next_turn.turn_key) {
+                    ids.retain(|&id| id != ComponentId(row_base + 6));
+                }
+            }
+            if let Some(m) = self.turn_tool_toggle_ids.get_mut(&next_turn.turn_key) {
+                m.remove(&prev_tool.tool_id);
+            }
+            if let Some(m) = self.turn_tool_chevron_ids.get_mut(&next_turn.turn_key) {
+                m.remove(&prev_tool.tool_id);
+            }
+        }
+
+        let mut desired_detail_ids = Vec::with_capacity(next_turn.tools.len() + 1);
+        if host.get(reasoning_id).is_some() {
+            desired_detail_ids.push(reasoning_id);
+        }
+
+        for tool in &next_turn.tools {
+            let tool_expanded = expanded_tools.contains(&tool.tool_id);
+            let row_slot = self.slot_for_tool_row(&next_turn.turn_key, &tool.tool_id);
+            let row_base = TRANSCRIPT_TOOL_ROW_BASE + row_slot * TRANSCRIPT_TOOL_ROW_STRIDE;
+            let row_container_id = ComponentId(row_base);
+            let detail_wrap_id = ComponentId(row_base + 8);
+            let prev_tool = prev_by_id.get(tool.tool_id.as_str()).copied();
+            let same_action_kind = prev_tool
+                .is_some_and(|p| Self::tool_action_kind(p) == Self::tool_action_kind(tool));
+
+            if host.get(row_container_id).is_some() && same_action_kind {
+                // Keep existing row/Button mounted (preserving press/capture/hover/focus/chevron).
+                let raw_label = if !tool.header.trim().is_empty() {
+                    &tool.header
+                } else {
+                    &tool.summary
+                };
+                let row_label = normalize_single_line(raw_label);
+                let prev_label = prev_tool.map(|p| {
+                    let raw = if !p.header.trim().is_empty() {
+                        &p.header
+                    } else {
+                        &p.summary
+                    };
+                    normalize_single_line(raw)
+                });
+                if prev_label.as_deref() != Some(row_label.as_str()) {
+                    if let Some(label) = host
+                        .get_mut(ComponentId(row_base + 4))
+                        .and_then(|n| n.component_mut::<TextContent>())
+                    {
+                        label.set_text(row_label.clone());
+                    }
+                    if let Some(btn) = host
+                        .get_mut(ComponentId(row_base + 1))
+                        .and_then(|n| n.component_mut::<Button>())
+                    {
+                        btn.set_accessible_name(Some(row_label));
+                    }
+                }
+                if prev_tool.is_none_or(|p| p.icon_name != tool.icon_name)
+                    && let Some(icon) = host
+                        .get_mut(ComponentId(row_base + 3))
+                        .and_then(|n| n.component_mut::<IconContent>())
+                {
+                    let _ = icon.set_glyph(&tool.icon_name);
+                }
+                if let Some(path) = &tool.artifact_path {
+                    self.tool_action_targets.insert(
+                        ComponentId(row_base + 6),
+                        TranscriptToolTarget::Artifact(path.clone()),
+                    );
+                } else if tool.is_subagent {
+                    self.tool_action_targets.insert(
+                        ComponentId(row_base + 6),
+                        TranscriptToolTarget::Subagent {
+                            call_id: tool.tool_id.clone(),
+                            title: tool.header.clone(),
+                        },
+                    );
+                }
+            } else {
+                if host.get(row_container_id).is_some() {
+                    let _ = host.remove(row_container_id);
+                    self.tool_toggle_targets.remove(&ComponentId(row_base + 1));
+                    self.tool_action_targets.remove(&ComponentId(row_base + 6));
+                    if let Some(ids) = self.turn_tool_action_ids.get_mut(&next_turn.turn_key) {
+                        ids.retain(|&id| id != ComponentId(row_base + 6));
+                    }
+                }
+                let (_, row_content) =
+                    self.build_tool_row_content(&next_turn.turn_key, tool, tool_expanded);
+                let _ = host.insert(detail_stack_id, row_content);
+            }
+            desired_detail_ids.push(row_container_id);
+
+            if tool_expanded {
+                let detail_changed = prev_tool.is_none_or(|p| {
+                    p.card != tool.card || p.detail_sections != tool.detail_sections
+                });
+                if detail_changed || host.get(detail_wrap_id).is_none() {
+                    if host.get(detail_wrap_id).is_some() {
+                        let _ = host.remove(detail_wrap_id);
+                    }
+                    let (_, detail_content) = self.build_tool_detail_content(tool, row_base);
+                    let _ = host.insert(detail_stack_id, detail_content);
+                }
+                desired_detail_ids.push(detail_wrap_id);
+            } else if host.get(detail_wrap_id).is_some() {
+                let _ = host.remove(detail_wrap_id);
+            }
+        }
+
+        let _ = host.reorder(detail_stack_id, &desired_detail_ids);
     }
 
     fn build_turn_content(
@@ -1113,22 +1943,30 @@ impl TranscriptSurface {
         let activity_title = turn.activity_title(self.locale);
         if !activity_title.is_empty() {
             let toggle_id = ComponentId(base + 5);
+            let chevron_id = ComponentId(base + 42);
             self.turn_toggle_ids
                 .insert(turn.turn_key.clone(), toggle_id);
+            self.turn_chevron_ids
+                .insert(turn.turn_key.clone(), chevron_id);
             self.activity_toggle_targets
                 .insert(toggle_id, turn.turn_key.clone());
-            let chevron = if expanded { "⌄" } else { "›" };
-            let title_label = format!("{activity_title}  {chevron}");
+            let chev_state = self.chevron_state(format!("turn:{}", turn.turn_key), expanded);
             let toggle_inner = StackContent::horizontal(
-                0.0,
-                vec![Content::new(
-                    ComponentId(base + 6),
-                    secondary_text(title_label),
-                )],
+                Spacing::Micro.value(),
+                vec![
+                    Content::new(ComponentId(base + 6), secondary_text(activity_title.clone())),
+                    Content::new(chevron_id, RotatingChevron::new(expanded, chev_state)),
+                ],
             )
             .into_content_with_padding(ComponentId(base + 10), Insets::new(3.0, 8.0, 3.0, 8.0));
+            let toggle_help = if expanded {
+                self.locale.text("Collapse details", "收起详情")
+            } else {
+                self.locale.text("Expand details", "展开详情")
+            };
             let mut toggle_btn = Button::new(toggle_inner)
                 .with_accessible_name(activity_title)
+                .with_help(toggle_help)
                 .with_frame_policy(ButtonFramePolicy::Exact);
             toggle_btn.set_variant(ButtonVariant::Quiet);
             let toggle_row = Content::new(
@@ -1176,76 +2014,15 @@ impl TranscriptSurface {
                     ));
                 }
                 for tool in &turn.tools {
-                    let action_target = if let Some(path) = &tool.artifact_path {
-                        Some(TranscriptToolTarget::Artifact(path.clone()))
-                    } else if tool.is_subagent {
-                        Some(TranscriptToolTarget::Subagent {
-                            call_id: tool.tool_id.clone(),
-                            title: tool.header.clone(),
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(target) = action_target {
-                        let btn_id = ComponentId(self.next_tool_id);
-                        let row_id = ComponentId(self.next_tool_id + 1);
-                        let icon_id = ComponentId(self.next_tool_id + 2);
-                        let text_id = ComponentId(self.next_tool_id + 3);
-                        self.next_tool_id = self.next_tool_id.saturating_add(4);
-                        let row_content = secondary_icon_row(
-                            row_id,
-                            icon_id,
-                            text_id,
-                            &tool.icon_name,
-                            tool.header.clone(),
-                        );
-                        let mut btn = Button::new(row_content)
-                            .with_accessible_name(&tool.header)
-                            .with_frame_policy(ButtonFramePolicy::Exact);
-                        btn.set_variant(ButtonVariant::Quiet);
-                        self.tool_action_targets.insert(btn_id, target);
-                        self.turn_tool_action_ids
-                            .entry(turn.turn_key.clone())
-                            .or_default()
-                            .push(btn_id);
-                        detail_children.push(Content::new(btn_id, btn));
-                    } else {
-                        let row_id = ComponentId(self.next_tool_id);
-                        let icon_id = ComponentId(self.next_tool_id + 1);
-                        let text_id = ComponentId(self.next_tool_id + 2);
-                        self.next_tool_id = self.next_tool_id.saturating_add(4);
-                        detail_children.push(secondary_icon_row(
-                            row_id,
-                            icon_id,
-                            text_id,
-                            &tool.icon_name,
-                            tool.header.clone(),
-                        ));
-                    }
-                    if let Some(card) = &tool.card {
-                        if let Some(card_content) =
-                            build_tool_card_content(card, self.locale, &mut self.next_tool_id)
-                        {
-                            detail_children.push(card_content);
-                        }
-                    } else if !tool.detail_sections.is_empty() {
-                        let mut sec_rows = Vec::new();
-                        for (title, body) in &tool.detail_sections {
-                            let sec_id = ComponentId(self.next_tool_id);
-                            self.next_tool_id = self.next_tool_id.saturating_add(2);
-                            sec_rows.push(Content::new(
-                                sec_id,
-                                secondary_text(format!("{title}: {body}")),
-                            ));
-                        }
-                        let sec_stack_id = ComponentId(self.next_tool_id);
-                        self.next_tool_id = self.next_tool_id.saturating_add(2);
-                        detail_children.push(
-                            StackContent::vertical(4.0, sec_rows).into_content_with_padding(
-                                sec_stack_id,
-                                Insets::new(0.0, 0.0, 4.0, 20.0),
-                            ),
-                        );
+                    let tool_expanded = self.is_tool_expanded(&turn.turn_key, &tool.tool_id);
+                    let slot = self.slot_for_tool_row(&turn.turn_key, &tool.tool_id);
+                    let row_base = TRANSCRIPT_TOOL_ROW_BASE + slot * TRANSCRIPT_TOOL_ROW_STRIDE;
+                    let (_, row_content) =
+                        self.build_tool_row_content(&turn.turn_key, tool, tool_expanded);
+                    detail_children.push(row_content);
+                    if tool_expanded {
+                        let (_, detail_content) = self.build_tool_detail_content(tool, row_base);
+                        detail_children.push(detail_content);
                     }
                 }
                 let detail_stack = StackContent::vertical(6.0, detail_children)
@@ -1783,6 +2560,11 @@ impl TranscriptSurface {
     }
 
     fn sync_turns(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot, dest_key: &str) {
+        let current_dest = snapshot.selection.as_ref().map(|s| &s.destination);
+        let run_is_idle = snapshot
+            .run
+            .as_ref()
+            .is_some_and(|run| run.phase == RunPhase::Idle);
         let waiting_turn = snapshot
             .live_presentation_turn()
             .filter(|_| {
@@ -1794,13 +2576,169 @@ impl TranscriptSurface {
                         .is_some_and(|run| run.phase == RunPhase::Running && run.error.is_none())
             })
             .map(|turn| turn.id.as_str());
-        let turns = collect_turn_models(
+        let mut turns = collect_turn_models(
             snapshot,
             &self.search_query,
             self.show_reasoning,
             waiting_turn,
             self.locale,
         );
+
+        let durable_rec_ids: BTreeSet<String> = turns
+            .iter()
+            .filter(|t| !t.turn_key.starts_with("echo-turn:"))
+            .flat_map(|t| t.reconciliation_ids.iter().cloned())
+            .collect();
+        let queue_rec_ids: BTreeSet<String> = snapshot
+            .run
+            .as_ref()
+            .into_iter()
+            .flat_map(|r| r.queue.iter())
+            .filter_map(|raw| {
+                raw.get("rpcId")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        raw.get("message")
+                            .and_then(|m| m.get("rpcId"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| {
+                        let message = raw.get("message")?;
+                        if message.get("role").and_then(|v| v.as_str()) == Some("user")
+                            && message
+                                .get("source")
+                                .and_then(|s| s.get("kind"))
+                                .and_then(|v| v.as_str())
+                                == Some("user")
+                        {
+                            message
+                                .get("source")
+                                .and_then(|s| s.get("rpcId"))
+                                .and_then(|v| v.as_str())
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .map(str::to_owned)
+            .collect();
+        let has_settled_non_echo = turns
+            .iter()
+            .any(|t| !t.turn_key.starts_with("echo-turn:") && t.is_settled_output);
+
+        // Capture non-busy echo turns so a transient `run.queue` reconciliation on idle submit
+        // never makes the user bubble vanish before the durable `user/message` arrives.
+        if run_is_idle || snapshot.run.is_none() {
+            for turn in &turns {
+                if let Some(sub_id) = turn.turn_key.strip_prefix("echo-turn:") {
+                    let sub_ok = snapshot.submissions.iter().any(|s| {
+                        s.id == sub_id
+                            && !matches!(
+                                s.phase,
+                                SubmissionPhase::Failed | SubmissionPhase::Unknown
+                            )
+                    });
+                    if sub_ok {
+                        let saw_in_queue = self
+                            .bridged_echo_turns
+                            .get(sub_id)
+                            .is_some_and(|b| b.saw_in_queue)
+                            || queue_rec_ids.contains(sub_id);
+                        self.bridged_echo_turns.insert(
+                            sub_id.to_owned(),
+                            BridgedEchoTurn {
+                                dest_key: dest_key.to_owned(),
+                                source_destination: current_dest.cloned(),
+                                turn: turn.clone(),
+                                saw_in_queue,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Update / retire bridged echo turns with strict destination & submission scoping.
+        let mut to_remove_bridges = Vec::new();
+        for (sub_id, bridge) in &mut self.bridged_echo_turns {
+            if queue_rec_ids.contains(sub_id) {
+                bridge.saw_in_queue = true;
+            }
+            let same_dest = bridge.dest_key == dest_key;
+            let materialized_to_current = !same_dest
+                && matches!(
+                    (&bridge.source_destination, current_dest),
+                    (
+                        Some(old_dest @ ComposerDestination::NewThread { .. }),
+                        Some(ComposerDestination::Run { scope }),
+                    ) if snapshot.submissions.iter().any(|s| {
+                        s.id == *sub_id
+                            && s.destination == *old_dest
+                            && s.resolved_scope.as_ref() == Some(scope)
+                            && !matches!(
+                                s.phase,
+                                SubmissionPhase::Failed | SubmissionPhase::Unknown
+                            )
+                    })
+                );
+            if materialized_to_current {
+                bridge.dest_key = dest_key.to_owned();
+                bridge.source_destination = current_dest.cloned();
+            } else if !same_dest {
+                to_remove_bridges.push(sub_id.clone());
+                continue;
+            }
+            let sub_alive = snapshot.submissions.iter().any(|s| {
+                s.id == *sub_id
+                    && !matches!(
+                        s.phase,
+                        SubmissionPhase::Failed | SubmissionPhase::Unknown
+                    )
+            });
+            if durable_rec_ids.contains(sub_id)
+                || !sub_alive
+                || (bridge.saw_in_queue
+                    && run_is_idle
+                    && !queue_rec_ids.contains(sub_id)
+                    && has_settled_non_echo)
+            {
+                to_remove_bridges.push(sub_id.clone());
+            }
+        }
+        let mut migrated_echo_slot: Option<String> = None;
+        for (sub_id, bridge) in &self.bridged_echo_turns {
+            if to_remove_bridges.contains(sub_id) {
+                continue;
+            }
+            let echo_key = format!("echo-turn:{sub_id}");
+            if !turns.iter().any(|t| t.turn_key == echo_key) {
+                turns.push(bridge.turn.clone());
+                if !self.last_dest_key.is_empty() && self.last_dest_key != dest_key {
+                    migrated_echo_slot = Some(echo_key);
+                }
+            }
+        }
+        for sub_id in to_remove_bridges {
+            self.bridged_echo_turns.remove(&sub_id);
+        }
+
+        // Adopt existing echo-turn slots when their durable `turn:N` arrives so the UserBubble
+        // stays mounted in the exact same slot without unmounting/remounting.
+        for turn in &turns {
+            if turn.turn_key.starts_with("echo-turn:") {
+                continue;
+            }
+            for rec_id in &turn.reconciliation_ids {
+                let echo_key = format!("echo-turn:{rec_id}");
+                if self.turn_key_to_slot.contains_key(&echo_key)
+                    && !self.turn_key_to_slot.contains_key(&turn.turn_key)
+                {
+                    self.adopt_turn_identity(&echo_key, &turn.turn_key);
+                    break;
+                }
+            }
+        }
+
         let reading_key = format!("transcript:{dest_key}:q:{}", self.search_query);
 
         let mut desired_keys = Vec::with_capacity(turns.len());
@@ -1825,8 +2763,13 @@ impl TranscriptSurface {
             let slot = self.slot_for_turn(&turn.turn_key);
             let expanded = self.default_expand_thinking
                 ^ self.expanded_activity_turns.contains(&turn.turn_key);
+            let expanded_tools = self
+                .expanded_tool_calls
+                .get(&turn.turn_key)
+                .cloned()
+                .unwrap_or_default();
             desired_keys.push(turn.turn_key.clone());
-            desired_sigs.insert(turn.turn_key.clone(), (turn, expanded));
+            desired_sigs.insert(turn.turn_key.clone(), (turn, expanded, expanded_tools));
             turn_ids.push(ComponentId(
                 TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE,
             ));
@@ -1834,7 +2777,12 @@ impl TranscriptSurface {
 
         let switched_doc = self.selected_key != reading_key || self.doc_version.is_none();
         if switched_doc {
-            let stale_keys: Vec<String> = self.mounted_turn_sigs.keys().cloned().collect();
+            let stale_keys: Vec<String> = self
+                .mounted_turn_sigs
+                .keys()
+                .filter(|k| migrated_echo_slot.as_deref() != Some(k.as_str()))
+                .cloned()
+                .collect();
             for key in stale_keys {
                 self.release_turn_metadata(&key);
             }
@@ -1843,7 +2791,7 @@ impl TranscriptSurface {
 
             let mut built_turns = Vec::with_capacity(desired_keys.len());
             for key in &desired_keys {
-                let (turn, expanded) = &desired_sigs[key];
+                let (turn, expanded, _) = &desired_sigs[key];
                 built_turns.push(self.build_turn_content(dest_key, turn, *expanded));
             }
             let rev = self.next_doc_revision(&reading_key);
@@ -1873,6 +2821,9 @@ impl TranscriptSurface {
             return;
         }
 
+        let captured_id = host.pointer_capture().map(|(id, _)| id);
+        let following = Self::is_following_latest(host).unwrap_or(false);
+
         let removed_keys: Vec<String> = self
             .mounted_turn_order
             .iter()
@@ -1881,19 +2832,139 @@ impl TranscriptSurface {
             .collect();
 
         let mut changed_indices = Vec::new();
+        let mut inplace_title_updates = Vec::new();
+        let mut inplace_expanded_updates = Vec::new();
+        let mut deferred_keys = BTreeSet::new();
         for (idx, key) in desired_keys.iter().enumerate() {
-            let same = self
-                .mounted_turn_sigs
-                .get(key)
-                .is_some_and(|prev| prev == &desired_sigs[key]);
-            if !same {
-                changed_indices.push(idx);
+            let next_sig = &desired_sigs[key];
+            if let Some(prev_sig) = self.mounted_turn_sigs.get(key) {
+                if prev_sig == next_sig {
+                    continue;
+                }
+                let turn_captured =
+                    captured_id.is_some_and(|cid| self.turn_owns_captured_control(key, cid));
+                let (prev_turn, prev_expanded, prev_expanded_tools) = prev_sig;
+                let (next_turn, next_expanded, next_expanded_tools) = next_sig;
+                if !*prev_expanded
+                    && !*next_expanded
+                    && prev_turn.same_except_activity(next_turn)
+                {
+                    let prev_title = prev_turn.activity_title(self.locale);
+                    let next_title = next_turn.activity_title(self.locale);
+                    if !prev_title.is_empty() && !next_title.is_empty() {
+                        inplace_title_updates.push((key.clone(), next_title));
+                        continue;
+                    }
+                }
+                if *prev_expanded
+                    && *next_expanded
+                    && prev_turn.same_except_activity(next_turn)
+                    && prev_expanded_tools == next_expanded_tools
+                    && (!turn_captured || !following)
+                {
+                    let prev_title = prev_turn.activity_title(self.locale);
+                    let next_title = next_turn.activity_title(self.locale);
+                    let captured_row_action_changed = turn_captured
+                        && captured_id.is_some_and(|cid| {
+                            prev_turn.tools.iter().any(|p| {
+                                let Some(row_slot) = self
+                                    .tool_row_slots
+                                    .get(&(key.clone(), p.tool_id.clone()))
+                                    .copied()
+                                else {
+                                    return false;
+                                };
+                                let row_base =
+                                    TRANSCRIPT_TOOL_ROW_BASE + row_slot * TRANSCRIPT_TOOL_ROW_STRIDE;
+                                if cid != ComponentId(row_base + 1)
+                                    && cid != ComponentId(row_base + 6)
+                                {
+                                    return false;
+                                }
+                                next_turn
+                                    .tools
+                                    .iter()
+                                    .find(|n| n.tool_id == p.tool_id)
+                                    .is_none_or(|n| {
+                                        Self::tool_action_kind(p) != Self::tool_action_kind(n)
+                                    })
+                            })
+                        });
+                    let detail_stack_mounted = self
+                        .turn_key_to_slot
+                        .get(key)
+                        .is_some_and(|&slot| {
+                            host.get(ComponentId(
+                                TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE + 7,
+                            ))
+                            .is_some()
+                        });
+                    if !prev_title.is_empty()
+                        && !next_title.is_empty()
+                        && detail_stack_mounted
+                        && !captured_row_action_changed
+                    {
+                        inplace_expanded_updates.push((
+                            key.clone(),
+                            prev_turn.clone(),
+                            next_turn.clone(),
+                            next_expanded_tools.clone(),
+                            next_title,
+                        ));
+                        continue;
+                    }
+                }
+                if turn_captured {
+                    // Defer full turn rebuild until pointer capture releases so an active
+                    // click/press is never cancelled by a mid-press tool/result/final arrival.
+                    deferred_keys.insert(key.clone());
+                    continue;
+                }
             }
+            changed_indices.push(idx);
         }
         let order_changed = self.mounted_turn_order != desired_keys;
 
+        // Preserve previous signatures for deferred turns so the next sync after release applies them.
+        let mut next_mounted_sigs = desired_sigs.clone();
+        for key in &deferred_keys {
+            if let Some(prev) = self.mounted_turn_sigs.get(key) {
+                next_mounted_sigs.insert(key.clone(), prev.clone());
+            }
+        }
+
         if removed_keys.is_empty() && changed_indices.is_empty() && !order_changed {
+            let had_inplace =
+                !inplace_title_updates.is_empty() || !inplace_expanded_updates.is_empty();
+            for (key, next_title) in inplace_title_updates {
+                self.apply_inplace_activity_title(host, &key, &next_title);
+            }
+            for (_, prev_turn, next_turn, expanded_tools, next_title) in inplace_expanded_updates {
+                self.apply_inplace_expanded_update(
+                    host,
+                    &prev_turn,
+                    &next_turn,
+                    &expanded_tools,
+                    &next_title,
+                );
+            }
+            if had_inplace {
+                self.mounted_turn_sigs = next_mounted_sigs;
+            }
             return;
+        }
+
+        for (key, next_title) in inplace_title_updates {
+            self.apply_inplace_activity_title(host, &key, &next_title);
+        }
+        for (_, prev_turn, next_turn, expanded_tools, next_title) in inplace_expanded_updates {
+            self.apply_inplace_expanded_update(
+                host,
+                &prev_turn,
+                &next_turn,
+                &expanded_tools,
+                &next_title,
+            );
         }
 
         let mut remove_ids = Vec::new();
@@ -1906,7 +2977,7 @@ impl TranscriptSurface {
             }
         }
         for &idx in &changed_indices {
-            let (turn, _) = &desired_sigs[&desired_keys[idx]];
+            let (turn, _, _) = &desired_sigs[&desired_keys[idx]];
             if self.mounted_turn_sigs.contains_key(&turn.turn_key) {
                 self.release_turn_metadata(&turn.turn_key);
                 let slot = self.slot_for_turn(&turn.turn_key);
@@ -1917,7 +2988,7 @@ impl TranscriptSurface {
         }
         let mut insert_contents = Vec::with_capacity(changed_indices.len());
         for &idx in &changed_indices {
-            let (turn, expanded) = &desired_sigs[&desired_keys[idx]];
+            let (turn, expanded, _) = &desired_sigs[&desired_keys[idx]];
             insert_contents.push(self.build_turn_content(dest_key, turn, *expanded));
         }
 
@@ -1926,11 +2997,11 @@ impl TranscriptSurface {
         };
         let rev = self.next_doc_revision(&reading_key);
         let reorder_ids = turn_ids.clone();
-        if let Ok((ver, ())) = host.update_scroll_reading_document(
+        let update_res = host.update_scroll_reading_document(
             TRANSCRIPT_SCROLL_ID,
             &expected,
             rev,
-            turn_ids,
+            turn_ids.clone(),
             move |h| {
                 for id in remove_ids {
                     let _ = h.remove(id);
@@ -1940,15 +3011,49 @@ impl TranscriptSurface {
                 }
                 let _ = h.reorder(TRANSCRIPT_TURNS_STACK_ID, &reorder_ids);
             },
-        ) {
-            self.doc_version = Some(ver);
-            self.mounted_turn_sigs = desired_sigs;
-            self.mounted_turn_order = desired_keys;
-            self.mounted_rich_ids = self
-                .mounted_turn_order
-                .iter()
-                .filter_map(|k| self.turn_rich_ids.get(k).copied())
-                .collect();
+        );
+        match update_res {
+            Ok((ver, ())) => {
+                self.doc_version = Some(ver);
+                self.mounted_turn_sigs = next_mounted_sigs;
+                self.mounted_turn_order = desired_keys;
+                self.mounted_rich_ids = self
+                    .mounted_turn_order
+                    .iter()
+                    .filter_map(|k| self.turn_rich_ids.get(k).copied())
+                    .collect();
+            }
+            Err(_) => {
+                // Recover from a stale reading token/document error instead of leaving UI frozen.
+                let stale_keys: Vec<String> = self.mounted_turn_sigs.keys().cloned().collect();
+                for key in stale_keys {
+                    self.release_turn_metadata(&key);
+                }
+                let mut rebuilt = Vec::with_capacity(desired_keys.len());
+                for key in &desired_keys {
+                    let (turn, expanded, _) = &desired_sigs[key];
+                    rebuilt.push(self.build_turn_content(dest_key, turn, *expanded));
+                }
+                let fallback_rev = self.next_doc_revision(&reading_key);
+                if let Ok((ver, ())) = host.set_scroll_reading_document(
+                    TRANSCRIPT_SCROLL_ID,
+                    reading_key,
+                    fallback_rev,
+                    turn_ids,
+                    move |h| {
+                        replace_stack_children(h, TRANSCRIPT_TURNS_STACK_ID, rebuilt);
+                    },
+                ) {
+                    self.doc_version = Some(ver);
+                    self.mounted_turn_sigs = desired_sigs;
+                    self.mounted_turn_order = desired_keys;
+                    self.mounted_rich_ids = self
+                        .mounted_turn_order
+                        .iter()
+                        .filter_map(|k| self.turn_rich_ids.get(k).copied())
+                        .collect();
+                }
+            }
         }
     }
 
@@ -2091,6 +3196,18 @@ impl TranscriptSurface {
                     toggled_turn = true;
                     continue;
                 }
+                if let Some((turn_key, tool_id)) = self
+                    .tool_toggle_targets
+                    .get(&record.action.target)
+                    .cloned()
+                {
+                    let set = self.expanded_tool_calls.entry(turn_key).or_default();
+                    if !set.remove(&tool_id) {
+                        set.insert(tool_id);
+                    }
+                    toggled_turn = true;
+                    continue;
+                }
                 if let Some(tool_target) = self.tool_action_targets.get(&record.action.target) {
                     match tool_target {
                         TranscriptToolTarget::Artifact(path) => {
@@ -2174,6 +3291,11 @@ impl TranscriptSurface {
         }
 
         if toggled_turn {
+            // Preserve the current viewport position when expanding/collapsing a group or
+            // tool details so long tool lists open from row #1 under the header instead of
+            // jumping to the bottom (#103) under `FollowingLatest`.
+            Self::stop_following(host);
+            self.sync_jump_pill(host);
             let dest_key = snapshot
                 .selection
                 .as_ref()
@@ -2254,8 +3376,30 @@ impl TranscriptSurface {
         self.turn_toggle_ids.get(turn_key).copied()
     }
 
+    pub fn activity_chevron_id_for_turn_key(&self, turn_key: &str) -> Option<ComponentId> {
+        self.turn_chevron_ids.get(turn_key).copied()
+    }
+
     pub fn is_turn_activity_expanded(&self, turn_key: &str) -> bool {
         self.default_expand_thinking ^ self.expanded_activity_turns.contains(turn_key)
+    }
+
+    pub fn tool_toggle_id_for(&self, turn_key: &str, tool_id: &str) -> Option<ComponentId> {
+        self.turn_tool_toggle_ids
+            .get(turn_key)
+            .and_then(|m| m.get(tool_id).copied())
+    }
+
+    pub fn tool_chevron_id_for(&self, turn_key: &str, tool_id: &str) -> Option<ComponentId> {
+        self.turn_tool_chevron_ids
+            .get(turn_key)
+            .and_then(|m| m.get(tool_id).copied())
+    }
+
+    pub fn is_tool_expanded(&self, turn_key: &str, tool_id: &str) -> bool {
+        self.expanded_tool_calls
+            .get(turn_key)
+            .is_some_and(|set| set.contains(tool_id))
     }
 
     pub fn mounted_turn_keys(&self) -> &[String] {
@@ -2820,6 +3964,11 @@ fn collect_turn_models(
                     idx += 1;
                     current = Some(TurnRenderModel {
                         turn_key: key,
+                        reconciliation_ids: item
+                            .reconciliation_id
+                            .iter()
+                            .cloned()
+                            .collect(),
                         user_text: text.into_owned(),
                         input_timestamp_ms: item.time.and_then(timestamp_to_ms),
                         is_input_pending: item.is_provisional,
@@ -2832,6 +3981,7 @@ fn collect_turn_models(
                         error_text: None,
                         info_text: None,
                         show_thinking: false,
+                        is_turn_running: false,
                         is_settled_output: false,
                         is_latest_settled: false,
                         can_feedback: false,
@@ -2843,6 +3993,7 @@ fn collect_turn_models(
                         idx += 1;
                         TurnRenderModel {
                             turn_key: format!("fallback-turn-{idx}"),
+                            reconciliation_ids: Vec::new(),
                             user_text: String::new(),
                             input_timestamp_ms: None,
                             is_input_pending: false,
@@ -2855,6 +4006,7 @@ fn collect_turn_models(
                             error_text: None,
                             info_text: None,
                             show_thinking: false,
+                            is_turn_running: false,
                             is_settled_output: false,
                             is_latest_settled: false,
                             can_feedback: false,
@@ -2868,6 +4020,7 @@ fn collect_turn_models(
                         idx += 1;
                         TurnRenderModel {
                             turn_key: format!("fallback-turn-{idx}"),
+                            reconciliation_ids: Vec::new(),
                             user_text: String::new(),
                             input_timestamp_ms: None,
                             is_input_pending: false,
@@ -2880,6 +4033,7 @@ fn collect_turn_models(
                             error_text: None,
                             info_text: None,
                             show_thinking: false,
+                            is_turn_running: false,
                             is_settled_output: false,
                             is_latest_settled: false,
                             can_feedback: false,
@@ -2915,6 +4069,7 @@ fn collect_turn_models(
             };
             fallback_turns.push(TurnRenderModel {
                 turn_key: "__search-empty__".to_owned(),
+                reconciliation_ids: Vec::new(),
                 user_text: String::new(),
                 input_timestamp_ms: None,
                 is_input_pending: false,
@@ -2927,6 +4082,7 @@ fn collect_turn_models(
                 error_text: None,
                 info_text: Some(empty_msg),
                 show_thinking: false,
+                is_turn_running: false,
                 is_settled_output: false,
                 is_latest_settled: false,
                 can_feedback: false,
@@ -2943,6 +4099,7 @@ fn collect_turn_models(
         }
         models.push(TurnRenderModel {
             turn_key: format!("__notice_{idx}__"),
+            reconciliation_ids: Vec::new(),
             user_text: String::new(),
             input_timestamp_ms: None,
             is_input_pending: false,
@@ -2955,6 +4112,7 @@ fn collect_turn_models(
             error_text: Some(notice.item.text.clone()),
             info_text: None,
             show_thinking: false,
+            is_turn_running: false,
             is_settled_output: false,
             is_latest_settled: false,
             can_feedback: false,
@@ -3142,12 +4300,26 @@ fn collect_turn_models(
             continue;
         }
 
+        let run_is_active = snapshot.run.as_ref().is_some_and(|r| {
+            matches!(r.phase, RunPhase::Running | RunPhase::WaitingForInput) && r.error.is_none()
+        });
+        let is_turn_running = waiting_turn == Some(section.id)
+            || ((run_is_active || snapshot.run.is_none())
+                && section
+                    .turn
+                    .is_some_and(|t| t.status == "running" && t.ended_at.is_none()));
+        let reconciliation_ids: Vec<String> = section
+            .inputs
+            .iter()
+            .filter_map(|i| i.item.reconciliation_id.clone())
+            .collect();
         let is_settled_output = !has_provisional
             && !show_thinking
             && (!assistant_markdown.is_empty() || section.turn.and_then(|t| t.ended_at).is_some());
         provisional_flags.push(has_provisional);
         models.push(TurnRenderModel {
             turn_key,
+            reconciliation_ids,
             user_text,
             input_timestamp_ms,
             is_input_pending,
@@ -3160,6 +4332,7 @@ fn collect_turn_models(
             error_text,
             info_text: None,
             show_thinking,
+            is_turn_running,
             is_settled_output,
             is_latest_settled: false,
             can_feedback: false,
@@ -3182,6 +4355,7 @@ fn collect_turn_models(
         };
         models.push(TurnRenderModel {
             turn_key: "__search-empty__".to_owned(),
+            reconciliation_ids: Vec::new(),
             user_text: String::new(),
             input_timestamp_ms: None,
             is_input_pending: false,
@@ -3194,6 +4368,7 @@ fn collect_turn_models(
             error_text: None,
             info_text: Some(empty_msg),
             show_thinking: false,
+            is_turn_running: false,
             is_settled_output: false,
             is_latest_settled: false,
             can_feedback: false,
@@ -3981,7 +5156,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Theme::LIGHT.into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
         )
         .expect("render transcript");
 
@@ -4130,7 +5305,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Theme::LIGHT.into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
         )
         .expect("render following");
         let scroll_frame_hidden = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame();
@@ -4153,7 +5328,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Theme::LIGHT.into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
         )
         .expect("render floating jump button");
 
@@ -4248,7 +5423,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Theme::LIGHT.into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
         )
         .expect("render transcript");
 
@@ -4351,7 +5526,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Theme::LIGHT.into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
         )
         .expect("render second turn");
         let copy2_center = host.get(TRANSCRIPT_COPY_BTN_ID).unwrap().frame().center();
@@ -4361,6 +5536,903 @@ mod tests {
         assert_eq!(
             intents2,
             vec![TranscriptIntent::CopyText("second reply".to_owned())]
+        );
+    }
+
+    fn make_completed_tool(
+        id: &str,
+        turn_id: &str,
+        name: &str,
+        command: &str,
+        output: &str,
+    ) -> tekes_agent_presentation::TranscriptToolCall {
+        tekes_agent_presentation::TranscriptToolCall {
+            id: id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            name: name.to_owned(),
+            arguments: serde_json::json!({ "command": command }),
+            result: Some(serde_json::json!({ "stdout": output })),
+            result_meta: None,
+            result_error: None,
+            phase: "done".to_owned(),
+            call_view: None,
+            result_view: None,
+            source_position: None,
+            result_position: None,
+        }
+    }
+
+    fn make_run(
+        scope: &RunScope,
+        phase: RunPhase,
+        queue: Vec<serde_json::Value>,
+    ) -> tekes_agent_presentation::RunPresentation {
+        let can_cancel = phase == RunPhase::Running;
+        tekes_agent_presentation::RunPresentation {
+            scope: scope.clone(),
+            connection_epoch: 1,
+            phase,
+            connection: tekes_agent_presentation::ConnectionPresentation {
+                phase: ConnectionPhase::Connected,
+                can_submit: true,
+                history_is_stale: false,
+                read_only_reason: None,
+                message: None,
+            },
+            can_submit: true,
+            can_cancel,
+            can_update_queue: false,
+            actionables: Vec::new(),
+            queue,
+            jobs: Vec::new(),
+            error: None,
+            read_only_reason: None,
+        }
+    }
+
+    #[test]
+    fn rotating_chevron_animates_reverses_snaps_on_reduced_motion_and_falls_back() {
+        let chev_state = Rc::new(RefCell::new(ChevronRotationState::new(false)));
+        let chev = RotatingChevron::new(false, chev_state.clone());
+        // Starts requesting `tekes-chevron-right` so host-registered extension icons are used.
+        assert_eq!(chev.icon_name(), CHEVRON_ICON_PRIMARY);
+        assert!((chev.current_angle() - 0.0).abs() < 1e-6);
+        assert!(chev.semantic_hidden());
+        assert!(chev.ignores_pointer_actions());
+
+        // Verify runtime fallback to `tekes-forward` when IconRenderer rejects `tekes-chevron-right`.
+        #[derive(Default)]
+        struct UnknownChevronStub {
+            requested: Vec<String>,
+        }
+        impl tekes_ui_controls::layout_view::IconRenderer for UnknownChevronStub {
+            fn draw_icon(
+                &mut self,
+                _: &mut Scene,
+                _: &str,
+                _: Rect,
+                _: tekes_ui_tokens::Rgba,
+            ) {
+            }
+            fn prepare_icon(
+                &mut self,
+                name: &str,
+                _: f32,
+                _: f32,
+                _: tekes_ui_tokens::Rgba,
+            ) -> Result<IconImage, IconRenderError> {
+                self.requested.push(name.to_owned());
+                if name == CHEVRON_ICON_PRIMARY {
+                    Err(IconRenderError::UnknownIcon)
+                } else {
+                    Ok(IconImage::new(tekes_ui_scene::ImageId(7), Rc::new(())))
+                }
+            }
+        }
+        struct FallbackTextStub(UnknownChevronStub);
+        impl ButtonTextRenderer for FallbackTextStub {
+            fn measure(&mut self, _: &str, _: proposal::TextRole, _: f32) -> Size {
+                Size::new(12.0, 12.0)
+            }
+            fn draw(
+                &mut self,
+                _: &mut Scene,
+                _: &str,
+                _: proposal::TextRole,
+                _: Rect,
+                _: ButtonTextAlign,
+                _: tekes_ui_tokens::Rgba,
+            ) {
+            }
+            fn icon_renderer(&mut self) -> Option<&mut dyn tekes_ui_controls::layout_view::IconRenderer> {
+                Some(&mut self.0)
+            }
+        }
+        let mut fallback_chev = RotatingChevron::new(false, Rc::new(RefCell::new(ChevronRotationState::new(false))));
+        let mut fallback_text = FallbackTextStub(UnknownChevronStub::default());
+        let rect = Rect::new(0.0, 0.0, 14.0, 14.0);
+        fallback_chev.paint(
+            &mut Scene::new(),
+            &mut fallback_text,
+            rect,
+            rect,
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
+        );
+        assert_eq!(
+            fallback_text.0.requested,
+            vec![
+                CHEVRON_ICON_PRIMARY.to_owned(),
+                CHEVRON_ICON_FALLBACK.to_owned()
+            ]
+        );
+        assert_eq!(fallback_chev.icon_name(), CHEVRON_ICON_FALLBACK);
+        assert_eq!(fallback_chev.icon_error(), None);
+
+        // Start opening at t = 10ms.
+        let (a0, active0) = chev_state
+            .borrow_mut()
+            .step(true, Duration::from_millis(10), false);
+        assert!(active0, "opening transition should request frames");
+        assert!(chev_state.borrow().target_expanded());
+        assert!(a0 >= 0.0 && a0 <= CHEVRON_EXPANDED_ANGLE);
+
+        // Advance mid-flight (t = 60ms): strictly between 0 and 90 deg.
+        let (mid, active_mid) = chev_state
+            .borrow_mut()
+            .step(true, Duration::from_millis(60), false);
+        assert!(
+            mid > 0.05 && mid < CHEVRON_EXPANDED_ANGLE - 0.05,
+            "expected mid-flight angle between 0 and PI/2, got {mid}"
+        );
+        assert!(active_mid || chev_state.borrow().needs_animation());
+
+        // Reverse mid-flight toward collapsed: continuous start near `mid`.
+        let (rev_start, rev_active) = chev_state
+            .borrow_mut()
+            .step(false, Duration::from_millis(60), false);
+        assert!(
+            (rev_start - mid).abs() < 0.05,
+            "mid-flight reversal must not jump: mid={mid}, rev_start={rev_start}"
+        );
+        assert!(rev_active);
+        let (rev_later, _) = chev_state
+            .borrow_mut()
+            .step(false, Duration::from_millis(180), false);
+        assert!(rev_later < mid, "reversed chevron must move back toward 0");
+
+        // Reduced motion snaps immediately with no frame request.
+        let (snap_open, snap_active) = chev_state
+            .borrow_mut()
+            .step(true, Duration::from_millis(200), true);
+        assert!((snap_open - CHEVRON_EXPANDED_ANGLE).abs() < 1e-6);
+        assert!(!snap_active);
+        assert!(!chev_state.borrow().needs_animation());
+    }
+
+    fn run_scope_s1() -> RunScope {
+        RunScope {
+            endpoint_id: "local".to_owned(),
+            session_id: "s1".to_owned(),
+            thread_id: "s1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn two_level_tool_group_defaults_compact_preserves_state_and_anchors_viewport_for_103_tools() {
+        let mut surface = TranscriptSurface::localized(AgentLocale::En);
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        let scope = run_scope_s1();
+        snapshot.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(scope.clone()),
+            generation: 1,
+        });
+        snapshot.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "completed", Some(1_000.0), Some(10_000.0)));
+        snapshot.transcript.items.push(make_item(
+            "u1",
+            "t1",
+            TranscriptItemKind::User,
+            "Investigate across 103 commands",
+        ));
+        for i in 0..103 {
+            snapshot.transcript.tools.push(make_completed_tool(
+                &format!("tool-{i}"),
+                "t1",
+                "shell",
+                &format!("echo command-{i} with a very long argument list for tail ellipsis"),
+                &format!("output payload for tool-{i}"),
+            ));
+        }
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "Final summary after 103 tool calls.",
+        ));
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 800.0, 600.0);
+
+        let toggle_id = surface
+            .activity_toggle_id_for_turn_key("t1")
+            .expect("level-1 toggle mounted");
+        let slot_t1 = surface.turn_key_to_slot["t1"];
+        let base_t1 = TRANSCRIPT_TURN_BASE + slot_t1 * TRANSCRIPT_TURN_STRIDE;
+        let label_id = ComponentId(base_t1 + 6);
+        assert!(!surface.is_turn_activity_expanded("t1"));
+        assert!(host.get(toggle_id).unwrap().component::<Button>().is_some());
+        assert!(
+            surface.tool_toggle_id_for("t1", "tool-0").is_none(),
+            "collapsed level-1 must not mount tool rows"
+        );
+        let chev_id = surface
+            .activity_chevron_id_for_turn_key("t1")
+            .expect("level-1 chevron mounted");
+        assert_eq!(
+            host.get(chev_id)
+                .unwrap()
+                .component::<RotatingChevron>()
+                .unwrap()
+                .icon_name(),
+            CHEVRON_ICON_PRIMARY
+        );
+
+        // 1. REAL pointer click on Level-1 title text expands Level 1 (from following==true).
+        let label_center = host.get(label_id).unwrap().frame().center();
+        pointer_click(&mut host, label_center);
+        let records = host.drain_action_records();
+        assert!(
+            records.iter().any(|r| r.action.target == toggle_id
+                && matches!(r.action.kind, ContentActionKind::Activate)),
+            "real pointer down/up on Level-1 title text must produce Activate on toggle Button"
+        );
+        let _ = surface.handle_actions(&mut host, &snapshot, &records);
+        render_host(&mut host, 800.0, 600.0);
+
+        assert!(surface.is_turn_activity_expanded("t1"));
+        assert_eq!(
+            TranscriptSurface::is_following_latest(&host),
+            Some(false),
+            "expanding a tool group must stop following latest so viewport stays at header"
+        );
+
+        // 2. REAL pointer click directly on Level-1 chevron collapses Level 1.
+        let chev_center = host.get(chev_id).unwrap().frame().center();
+        pointer_click(&mut host, chev_center);
+        let chev_records = host.drain_action_records();
+        assert!(
+            chev_records.iter().any(|r| r.action.target == toggle_id
+                && matches!(r.action.kind, ContentActionKind::Activate)),
+            "real pointer down/up on Level-1 chevron must produce Activate on toggle Button"
+        );
+        let _ = surface.handle_actions(&mut host, &snapshot, &chev_records);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(!surface.is_turn_activity_expanded("t1"));
+
+        // 3. REAL AX Press re-expands Level 1 cleanly.
+        assert!(host.accessibility_action(toggle_id, None, AccessibilityAction::Press).activated);
+        let ax_records = host.drain_action_records();
+        assert!(
+            ax_records.iter().any(|r| r.action.target == toggle_id
+                && matches!(r.action.kind, ContentActionKind::Activate)),
+            "real AX Press on Level-1 toggle Button must produce Activate"
+        );
+        let _ = surface.handle_actions(&mut host, &snapshot, &ax_records);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(surface.is_turn_activity_expanded("t1"));
+
+        // All 103 rows exist as plain Buttons, NONE has Input/Output details mounted by default.
+        for i in 0..103 {
+            let tid = format!("tool-{i}");
+            let t_toggle = surface
+                .tool_toggle_id_for("t1", &tid)
+                .unwrap_or_else(|| panic!("missing tool toggle for {tid}"));
+            let slot = surface.tool_row_slots[&("t1".to_owned(), tid.clone())];
+            let detail_wrap = ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot * TRANSCRIPT_TOOL_ROW_STRIDE + 8);
+            assert!(
+                host.get(detail_wrap).is_none(),
+                "tool {tid} must not mount Input/Output details before Level-2 click"
+            );
+            assert!(host.get(t_toggle).unwrap().component::<Button>().is_some());
+        }
+
+        // Viewport must show group header + tool #0 directly underneath (NOT jump to tool #102).
+        let scroll_frame = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame();
+        let header_frame = host.get(toggle_id).unwrap().frame();
+        let first_row_id = surface.tool_toggle_id_for("t1", "tool-0").unwrap();
+        let first_row_frame = host.get(first_row_id).unwrap().frame();
+        let last_row_id = surface.tool_toggle_id_for("t1", "tool-102").unwrap();
+        let last_row_frame = host.get(last_row_id).unwrap().frame();
+        assert!(
+            header_frame.max_y() > scroll_frame.min_y()
+                && header_frame.min_y() < scroll_frame.max_y(),
+            "group header must remain visible in viewport: header={header_frame:?} scroll={scroll_frame:?}"
+        );
+        assert!(
+            first_row_frame.min_y() >= header_frame.max_y() - 2.0
+                && first_row_frame.min_y() < scroll_frame.max_y(),
+            "first tool row (#0) must appear directly under group header: first={first_row_frame:?} header={header_frame:?} scroll={scroll_frame:?}"
+        );
+        assert!(
+            last_row_frame.min_y() > scroll_frame.max_y(),
+            "103rd tool row (#102) must stay below viewport when opening long group"
+        );
+
+        // 4. REAL pointer click on Level-2 tool-0 label expands ONLY tool-0; scroll offset stays put.
+        let y_before_detail = TranscriptSurface::scroll_offset(&host).unwrap();
+        let slot0 = surface.tool_row_slots[&("t1".to_owned(), "tool-0".to_owned())];
+        let tool0_label_id = ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot0 * TRANSCRIPT_TOOL_ROW_STRIDE + 4);
+        let tool0_chev_id = ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot0 * TRANSCRIPT_TOOL_ROW_STRIDE + 5);
+        let tool0_label_center = host.get(tool0_label_id).unwrap().frame().center();
+        pointer_click(&mut host, tool0_label_center);
+        let t0_records = host.drain_action_records();
+        assert!(
+            t0_records.iter().any(|r| r.action.target == first_row_id
+                && matches!(r.action.kind, ContentActionKind::Activate)),
+            "real pointer click on tool-0 label must activate tool-0 Button"
+        );
+        let _ = surface.handle_actions(&mut host, &snapshot, &t0_records);
+        render_host(&mut host, 800.0, 600.0);
+        let y_after_detail = TranscriptSurface::scroll_offset(&host).unwrap();
+        assert!(
+            (y_after_detail - y_before_detail).abs() < 2.0,
+            "toggling tool-0 detail must preserve viewport offset: before={y_before_detail}, after={y_after_detail}"
+        );
+        assert!(surface.is_tool_expanded("t1", "tool-0"));
+        assert!(!surface.is_tool_expanded("t1", "tool-1"));
+        assert!(
+            host.get(ComponentId(
+                TRANSCRIPT_TOOL_ROW_BASE + slot0 * TRANSCRIPT_TOOL_ROW_STRIDE + 8
+            ))
+            .is_some()
+        );
+        let slot1 = surface.tool_row_slots[&("t1".to_owned(), "tool-1".to_owned())];
+        assert!(
+            host.get(ComponentId(
+                TRANSCRIPT_TOOL_ROW_BASE + slot1 * TRANSCRIPT_TOOL_ROW_STRIDE + 8
+            ))
+            .is_none()
+        );
+
+        // 5. REAL pointer click on Level-2 tool-0 chevron collapses, then clicks again to re-expand.
+        let tool0_chev_center = host.get(tool0_chev_id).unwrap().frame().center();
+        pointer_click(&mut host, tool0_chev_center);
+        let t0_collapse_records = host.drain_action_records();
+        let _ = surface.handle_actions(&mut host, &snapshot, &t0_collapse_records);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(!surface.is_tool_expanded("t1", "tool-0"));
+        let tool0_chev_center2 = host.get(tool0_chev_id).unwrap().frame().center();
+        pointer_click(&mut host, tool0_chev_center2);
+        let t0_reopen_records = host.drain_action_records();
+        let _ = surface.handle_actions(&mut host, &snapshot, &t0_reopen_records);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(surface.is_tool_expanded("t1", "tool-0"));
+
+        // 6. Scroll so tool-50 is visible mid-viewport, trigger REAL AX Press on tool-50, and
+        // verify both tool-0 and tool-50 stay open without jumping the viewport.
+        let mid_row_id = surface.tool_toggle_id_for("t1", "tool-50").unwrap();
+        let mid_scroll_delta = {
+            let scroll_top = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame().min_y();
+            let mid_y = host.get(mid_row_id).unwrap().frame().min_y();
+            (mid_y - scroll_top - 160.0).max(0.0)
+        };
+        if let Some(scroll) = host
+            .get_mut(TRANSCRIPT_SCROLL_ID)
+            .and_then(|n| n.component_mut::<ScrollContent>())
+        {
+            scroll.scroll_by(0.0, mid_scroll_delta);
+        }
+        render_host(&mut host, 800.0, 600.0);
+        let y_before_mid = TranscriptSurface::scroll_offset(&host).unwrap();
+        assert!(host.accessibility_action(mid_row_id, None, AccessibilityAction::Press).activated);
+        let t50_records = host.drain_action_records();
+        assert!(
+            t50_records.iter().any(|r| r.action.target == mid_row_id
+                && matches!(r.action.kind, ContentActionKind::Activate)),
+            "real AX Press on tool-50 Button must produce Activate"
+        );
+        let _ = surface.handle_actions(&mut host, &snapshot, &t50_records);
+        render_host(&mut host, 800.0, 600.0);
+        let y_after_mid = TranscriptSurface::scroll_offset(&host).unwrap();
+        assert!(
+            (y_after_mid - y_before_mid).abs() < 2.0,
+            "toggling mid-list tool-50 detail must preserve viewport offset: before={y_before_mid}, after={y_after_mid}"
+        );
+        assert!(surface.is_tool_expanded("t1", "tool-0"));
+        assert!(surface.is_tool_expanded("t1", "tool-50"));
+
+        // Live append of tool-103 while running must NOT auto-expand or reset tool-0 or tool-50.
+        snapshot.transcript.turns[0].status = "running".to_owned();
+        snapshot.transcript.turns[0].ended_at = None;
+        snapshot.run = Some(make_run(&scope, RunPhase::Running, Vec::new()));
+        snapshot.transcript.tools.push(make_completed_tool(
+            "tool-103",
+            "t1",
+            "shell",
+            "echo 104",
+            "out 104",
+        ));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(surface.is_turn_activity_expanded("t1"));
+        assert!(surface.is_tool_expanded("t1", "tool-0"));
+        assert!(surface.is_tool_expanded("t1", "tool-50"));
+        assert!(!surface.is_tool_expanded("t1", "tool-103"));
+    }
+
+    #[test]
+    fn running_turn_keeps_working_title_between_tools_and_updates_collapsed_title_in_place() {
+        let mut surface = TranscriptSurface::localized(AgentLocale::En);
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        let scope = run_scope_s1();
+        snapshot.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(scope.clone()),
+            generation: 1,
+        });
+        snapshot.run = Some(make_run(&scope, RunPhase::Running, Vec::new()));
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "running", Some(1_000.0), None));
+        snapshot
+            .transcript
+            .items
+            .push(make_item("u1", "t1", TranscriptItemKind::User, "Search"));
+        for i in 0..59 {
+            snapshot.transcript.tools.push(make_completed_tool(
+                &format!("tool-{i}"),
+                "t1",
+                "shell",
+                &format!("cmd-{i}"),
+                "ok",
+            ));
+        }
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        let toggle_id = surface.activity_toggle_id_for_turn_key("t1").unwrap();
+        let initial_mount = host.get(toggle_id).unwrap().mount_identity();
+        let slot = surface.turn_key_to_slot["t1"];
+        let label_id = ComponentId(TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE + 6);
+        let text_59 = host
+            .get(label_id)
+            .unwrap()
+            .component::<TextContent>()
+            .unwrap()
+            .text()
+            .to_owned();
+        assert!(
+            text_59.starts_with("Working") && text_59.contains("59 tools"),
+            "gap between tools while turn is still running must stay Working, got {text_59:?}"
+        );
+
+        // Tool #60 finishes; collapsed header updates in-place without remounting toggle.
+        snapshot.transcript.tools.push(make_completed_tool(
+            "tool-59",
+            "t1",
+            "shell",
+            "cmd-59",
+            "ok",
+        ));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            host.get(toggle_id).unwrap().mount_identity(),
+            initial_mount,
+            "collapsed tool-count update must update title in-place without remount"
+        );
+        let text_60 = host
+            .get(label_id)
+            .unwrap()
+            .component::<TextContent>()
+            .unwrap()
+            .text()
+            .to_owned();
+        assert!(
+            text_60.starts_with("Working") && text_60.contains("60 tools"),
+            "expected Working 60 tools, got {text_60:?}"
+        );
+
+        // Finish turn with 103 tools + final text -> switches to Used 103 tools.
+        for i in 60..103 {
+            snapshot.transcript.tools.push(make_completed_tool(
+                &format!("tool-{i}"),
+                "t1",
+                "shell",
+                &format!("cmd-{i}"),
+                "ok",
+            ));
+        }
+        snapshot.transcript.turns[0].status = "completed".to_owned();
+        snapshot.transcript.turns[0].ended_at = Some(20_000.0);
+        snapshot.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
+        snapshot
+            .transcript
+            .items
+            .push(make_item("a1", "t1", TranscriptItemKind::Assistant, "Done"));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        let final_text = host
+            .get(label_id)
+            .unwrap()
+            .component::<TextContent>()
+            .unwrap()
+            .text()
+            .to_owned();
+        assert!(
+            final_text.starts_with("Used 103 tools"),
+            "completed turn must show Used 103 tools, got {final_text:?}"
+        );
+    }
+
+    #[test]
+    fn idle_submit_echo_bridges_transient_queue_and_adopts_durable_slot_without_cross_session_leak()
+    {
+        let mut surface = TranscriptSurface::localized(AgentLocale::En);
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        let scope = run_scope_s1();
+        snapshot.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(scope.clone()),
+            generation: 1,
+        });
+        snapshot.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
+        snapshot.submissions.push(tekes_agent_presentation::SubmissionState {
+            id: "sub-1".to_owned(),
+            destination: ComposerDestination::run(scope.clone()),
+            resolved_scope: Some(scope.clone()),
+            phase: SubmissionPhase::Dispatched,
+            operation: "prompt".to_owned(),
+            message: None,
+            reconciled: false,
+        });
+        let mut echo_item = make_item(
+            "echo-item:sub-1",
+            "echo-turn:sub-1",
+            TranscriptItemKind::User,
+            "Hello smooth submit",
+        );
+        echo_item.reconciliation_id = Some("sub-1".to_owned());
+        echo_item.is_provisional = true;
+        snapshot.transcript.turns.push(make_turn(
+            "echo-turn:sub-1",
+            "running",
+            None,
+            None,
+        ));
+        snapshot.transcript.items.push(echo_item);
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        let echo_slot = surface.turn_key_to_slot["echo-turn:sub-1"];
+        assert_eq!(surface.mounted_turn_keys(), &["echo-turn:sub-1".to_owned()]);
+
+        // Transient idle `run.queue` reconciliation drops echo-turn from snapshot.transcript.
+        snapshot.submissions[0].reconciled = true;
+        snapshot.transcript.turns.clear();
+        snapshot.transcript.items.clear();
+        snapshot.run = Some(make_run(
+            &scope,
+            RunPhase::Idle,
+            vec![serde_json::json!({ "id": "q-1", "rpcId": "sub-1", "text": "Hello smooth submit" })],
+        ));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            surface.mounted_turn_keys(),
+            &["echo-turn:sub-1".to_owned()],
+            "bridged echo must survive transient idle queue reconciliation"
+        );
+        assert_eq!(surface.turn_key_to_slot["echo-turn:sub-1"], echo_slot);
+
+        // Durable turn:1 arrives with matching reconciliation_id -> adopts the exact same slot.
+        let mut durable_user = make_item("u1", "turn:1", TranscriptItemKind::User, "Hello smooth submit");
+        durable_user.reconciliation_id = Some("sub-1".to_owned());
+        snapshot.run = Some(make_run(&scope, RunPhase::Running, Vec::new()));
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("turn:1", "running", Some(2_000.0), None));
+        snapshot.transcript.items.push(durable_user);
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        assert_eq!(surface.mounted_turn_keys(), &["turn:1".to_owned()]);
+        assert_eq!(
+            surface.turn_key_to_slot["turn:1"], echo_slot,
+            "durable turn must adopt echo-turn slot"
+        );
+        assert!(surface.bridged_echo_turns.is_empty());
+
+        // Switching to a different session clears any bridged echo (cross-session isolation).
+        let other_scope = RunScope {
+            endpoint_id: scope.endpoint_id.clone(),
+            session_id: "s-other".to_owned(),
+            thread_id: "s-other".to_owned(),
+        };
+        let mut echo_s2 = base_snapshot();
+        echo_s2.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(scope.clone()),
+            generation: 2,
+        });
+        echo_s2.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
+        echo_s2.submissions.push(tekes_agent_presentation::SubmissionState {
+            id: "sub-2".to_owned(),
+            destination: ComposerDestination::run(scope.clone()),
+            resolved_scope: Some(scope.clone()),
+            phase: SubmissionPhase::Dispatched,
+            operation: "prompt".to_owned(),
+            message: None,
+            reconciled: false,
+        });
+        let mut item2 = make_item("echo-item:sub-2", "echo-turn:sub-2", TranscriptItemKind::User, "s1 draft");
+        item2.reconciliation_id = Some("sub-2".to_owned());
+        item2.is_provisional = true;
+        echo_s2.transcript.turns.push(make_turn("echo-turn:sub-2", "running", None, None));
+        echo_s2.transcript.items.push(item2);
+        surface.sync(&mut host, &echo_s2, &[], ResponsiveWidthMode::Expanded);
+        assert!(surface.bridged_echo_turns.contains_key("sub-2"));
+
+        let mut switch_s2 = base_snapshot();
+        switch_s2.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(other_scope.clone()),
+            generation: 3,
+        });
+        switch_s2.run = Some(make_run(&other_scope, RunPhase::Idle, Vec::new()));
+        surface.sync(&mut host, &switch_s2, &[], ResponsiveWidthMode::Expanded);
+        assert!(
+            surface.bridged_echo_turns.is_empty(),
+            "unrelated session switch must clear bridged echo turns"
+        );
+        assert!(surface.mounted_turn_keys().is_empty());
+    }
+
+    #[test]
+    fn live_tool_append_between_pointer_down_and_up_preserves_press_and_activates() {
+        use tekes_ui_controls::composition::{PointerButton, PointerEvent, PointerPhase};
+
+        let mut surface = TranscriptSurface::localized(AgentLocale::En);
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        let scope = run_scope_s1();
+        snapshot.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(scope.clone()),
+            generation: 1,
+        });
+        snapshot.run = Some(make_run(&scope, RunPhase::Running, Vec::new()));
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("t1", "running", Some(1_000.0), None));
+        snapshot
+            .transcript
+            .items
+            .push(make_item("u1", "t1", TranscriptItemKind::User, "Run tools"));
+        for i in 0..27 {
+            snapshot.transcript.tools.push(make_completed_tool(
+                &format!("tool-{i}"),
+                "t1",
+                "shell",
+                &format!("echo step-{i}"),
+                &format!("out-{i}"),
+            ));
+        }
+
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 800.0, 600.0);
+
+        // Expand Level 1 first so compact tool rows are visible.
+        let toggle_id = surface.activity_toggle_id_for_turn_key("t1").unwrap();
+        let slot_t1 = surface.turn_key_to_slot["t1"];
+        let base_t1 = TRANSCRIPT_TURN_BASE + slot_t1 * TRANSCRIPT_TURN_STRIDE;
+        let header_label_id = ComponentId(base_t1 + 6);
+        let header_center = host.get(header_label_id).unwrap().frame().center();
+        pointer_click(&mut host, header_center);
+        let expand_records = host.drain_action_records();
+        let _ = surface.handle_actions(&mut host, &snapshot, &expand_records);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(surface.is_turn_activity_expanded("t1"));
+
+        // 1. Level-2 row #2 (tool-1): PointerDown -> live append + result update -> PointerUp.
+        let tool1_toggle_id = surface.tool_toggle_id_for("t1", "tool-1").unwrap();
+        let tool1_slot = surface.tool_row_slots[&("t1".to_owned(), "tool-1".to_owned())];
+        let tool1_label_id =
+            ComponentId(TRANSCRIPT_TOOL_ROW_BASE + tool1_slot * TRANSCRIPT_TOOL_ROW_STRIDE + 4);
+        let tool1_mount_before = host.get(tool1_toggle_id).unwrap().mount_identity();
+        let tool1_center = host.get(tool1_label_id).unwrap().frame().center();
+
+        let _ = host.event(&ContentEvent::PointerMove(tool1_center));
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: tool1_center,
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        assert_eq!(
+            host.pointer_capture().map(|(id, _)| id),
+            Some(tool1_toggle_id),
+            "pointer down must capture tool-1 toggle Button"
+        );
+        assert!(
+            host.get(tool1_toggle_id)
+                .unwrap()
+                .component::<Button>()
+                .unwrap()
+                .is_pressed()
+        );
+
+        // Append tool #28 and update tool-1 header/result while mouse button is held down.
+        snapshot.transcript.tools[1].arguments = serde_json::json!({ "command": "echo step-1-updated" });
+        snapshot.transcript.tools[1].result = Some(serde_json::json!({ "stdout": "out-1-updated" }));
+        snapshot.transcript.tools.push(make_completed_tool(
+            "tool-27",
+            "t1",
+            "shell",
+            "echo step-27",
+            "out-27",
+        ));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 800.0, 600.0);
+
+        assert_eq!(
+            host.get(tool1_toggle_id).unwrap().mount_identity(),
+            tool1_mount_before,
+            "live tool append must NOT remount pressed tool-1 Button"
+        );
+        assert_eq!(
+            host.pointer_capture().map(|(id, _)| id),
+            Some(tool1_toggle_id),
+            "pointer capture on tool-1 must survive live tool append"
+        );
+        assert!(
+            surface.tool_toggle_id_for("t1", "tool-27").is_some(),
+            "new tool-27 row must append cleanly in-place"
+        );
+
+        // Release at the exact same coordinates -> must Activate and expand tool-1!
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: tool1_center,
+            phase: PointerPhase::Up,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        let tool1_records = host.drain_action_records();
+        assert!(
+            tool1_records.iter().any(|r| r.action.target == tool1_toggle_id
+                && matches!(r.action.kind, ContentActionKind::Activate)),
+            "pointer up after live tool append must still emit Activate on tool-1"
+        );
+        let _ = surface.handle_actions(&mut host, &snapshot, &tool1_records);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(surface.is_tool_expanded("t1", "tool-1"));
+
+        // 2. Level-1 header hold across 77 -> 78 -> 79 tools (simulating ~220ms hold at 1-2 tools/s).
+        for i in 28..77 {
+            snapshot.transcript.tools.push(make_completed_tool(
+                &format!("tool-{i}"),
+                "t1",
+                "shell",
+                &format!("echo step-{i}"),
+                "ok",
+            ));
+        }
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 800.0, 600.0);
+
+        let header_mount_before = host.get(toggle_id).unwrap().mount_identity();
+        let header_center_77 = host.get(header_label_id).unwrap().frame().center();
+        let _ = host.event(&ContentEvent::PointerMove(header_center_77));
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: header_center_77,
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        assert_eq!(host.pointer_capture().map(|(id, _)| id), Some(toggle_id));
+
+        for i in 77..79 {
+            snapshot.transcript.tools.push(make_completed_tool(
+                &format!("tool-{i}"),
+                "t1",
+                "shell",
+                &format!("echo step-{i}"),
+                "ok",
+            ));
+            surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+            render_host(&mut host, 800.0, 600.0);
+        }
+        assert_eq!(
+            host.get(toggle_id).unwrap().mount_identity(),
+            header_mount_before,
+            "live appends #78/#79 must NOT remount pressed Level-1 header Button"
+        );
+        assert_eq!(
+            host.pointer_capture().map(|(id, _)| id),
+            Some(toggle_id),
+            "Level-1 header pointer capture must survive multiple live appends"
+        );
+
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: header_center_77,
+            phase: PointerPhase::Up,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        let collapse_records = host.drain_action_records();
+        assert!(
+            collapse_records.iter().any(|r| r.action.target == toggle_id
+                && matches!(r.action.kind, ContentActionKind::Activate)),
+            "Level-1 release must emit Activate on the very first press"
+        );
+        let _ = surface.handle_actions(&mut host, &snapshot, &collapse_records);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(!surface.is_turn_activity_expanded("t1"));
+
+        // 3. Deferred full rebuild across mid-press `final` arrival.
+        let reopen_center = host.get(header_label_id).unwrap().frame().center();
+        pointer_click(&mut host, reopen_center);
+        let reopen_records = host.drain_action_records();
+        let _ = surface.handle_actions(&mut host, &snapshot, &reopen_records);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(surface.is_turn_activity_expanded("t1"));
+
+        let held_mount = host.get(toggle_id).unwrap().mount_identity();
+        let held_center = host.get(header_label_id).unwrap().frame().center();
+        let _ = host.event(&ContentEvent::PointerMove(held_center));
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: held_center,
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        assert_eq!(host.pointer_capture().map(|(id, _)| id), Some(toggle_id));
+
+        // Final answer + turn completion arrive mid-press -> rebuild MUST defer until PointerUp.
+        snapshot.transcript.turns[0].status = "completed".to_owned();
+        snapshot.transcript.turns[0].ended_at = Some(25_000.0);
+        snapshot.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
+        snapshot
+            .transcript
+            .items
+            .push(make_item("a1", "t1", TranscriptItemKind::Assistant, "Final answer"));
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 800.0, 600.0);
+        assert_eq!(host.get(toggle_id).unwrap().mount_identity(), held_mount);
+        assert_eq!(host.pointer_capture().map(|(id, _)| id), Some(toggle_id));
+
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: held_center,
+            phase: PointerPhase::Up,
+            button: Some(PointerButton::Primary),
+            click_count: 1,
+            modifiers: Default::default(),
+        }));
+        let final_press_records = host.drain_action_records();
+        assert!(
+            final_press_records.iter().any(|r| r.action.target == toggle_id
+                && matches!(r.action.kind, ContentActionKind::Activate)),
+            "deferred full rebuild must still let PointerUp activate"
+        );
+        let _ = surface.handle_actions(&mut host, &snapshot, &final_press_records);
+        surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 800.0, 600.0);
+        assert!(!surface.is_turn_activity_expanded("t1"));
+        assert!(
+            surface
+                .turn_rich_ids
+                .contains_key("t1"),
+            "deferred final answer must mount immediately after pointer release"
         );
     }
 }

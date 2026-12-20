@@ -877,24 +877,67 @@ impl ComposerSurface {
 
     fn sync_queued_strip(&mut self, host: &mut ContentHost, snapshot: &RunSnapshot) {
         let queued = snapshot.run.as_ref().and_then(|run| {
-            run.queue.first().map(|raw| {
-                let text = raw
-                    .get("text")
+            let is_idle = run.phase == tekes_agent_presentation::RunPhase::Idle;
+            let raw = run.queue.iter().find(|raw| {
+                // During an idle submit, Kernel may briefly list the incoming RPC in
+                // `run.queue` before emitting `turn/start` + `user/message`. Suppress
+                // that transient queued-strip flash while keeping busy queuing intact.
+                let rpc_id = raw
+                    .get("rpcId")
                     .and_then(|v| v.as_str())
-                    .or_else(|| raw.get("label").and_then(|v| v.as_str()))
-                    .unwrap_or(self.locale.text("Queued message", "排队中的消息"))
-                    .to_owned();
-                let id = raw
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("queue-0")
-                    .to_owned();
-                QueuedStripItem {
-                    id,
-                    session_id: run.scope.session_id.clone(),
-                    epoch: run.connection_epoch,
-                    text,
+                    .or_else(|| {
+                        raw.get("message")
+                            .and_then(|m| m.get("rpcId"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| {
+                        let message = raw.get("message")?;
+                        if message.get("role").and_then(|v| v.as_str()) == Some("user")
+                            && message
+                                .get("source")
+                                .and_then(|s| s.get("kind"))
+                                .and_then(|v| v.as_str())
+                                == Some("user")
+                        {
+                            message
+                                .get("source")
+                                .and_then(|s| s.get("rpcId"))
+                                .and_then(|v| v.as_str())
+                        } else {
+                            None
+                        }
+                    });
+                if is_idle
+                    && let Some(rpc_id) = rpc_id
+                    && snapshot.submissions.iter().any(|sub| {
+                        sub.id == rpc_id
+                            && !matches!(
+                                sub.phase,
+                                tekes_agent_presentation::SubmissionPhase::Failed
+                                    | tekes_agent_presentation::SubmissionPhase::Unknown
+                            )
+                    })
+                {
+                    return false;
                 }
+                true
+            })?;
+            let text = raw
+                .get("text")
+                .and_then(|v| v.as_str())
+                .or_else(|| raw.get("label").and_then(|v| v.as_str()))
+                .unwrap_or(self.locale.text("Queued message", "排队中的消息"))
+                .to_owned();
+            let id = raw
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("queue-0")
+                .to_owned();
+            Some(QueuedStripItem {
+                id,
+                session_id: run.scope.session_id.clone(),
+                epoch: run.connection_epoch,
+                text,
             })
         });
 
@@ -1258,7 +1301,23 @@ impl ComposerSurface {
             .get(COMPOSER_EDITOR_ID)
             .is_some_and(|node| node.component::<MarkdownEditorContent>().is_some());
         if (switching || formatted != self.format_composer_text) && !Self::composing(host) {
-            self.restore_editor_focus = !switching && host.focused() == Some(COMPOSER_EDITOR_ID);
+            let materializing_new_thread = match (&self.selected, &destination) {
+                (
+                    Some(old_dest @ ComposerDestination::NewThread { .. }),
+                    Some(ComposerDestination::Run { scope }),
+                ) => snapshot.submissions.iter().any(|sub| {
+                    sub.destination == *old_dest
+                        && sub.resolved_scope.as_ref() == Some(scope)
+                        && !matches!(
+                            sub.phase,
+                            tekes_agent_presentation::SubmissionPhase::Failed
+                                | tekes_agent_presentation::SubmissionPhase::Unknown
+                        )
+                }),
+                _ => false,
+            };
+            self.restore_editor_focus =
+                (!switching || materializing_new_thread) && host.focused() == Some(COMPOSER_EDITOR_ID);
             if host.focused() == Some(COMPOSER_EDITOR_ID) {
                 host.focus(None, false);
             }
@@ -2035,6 +2094,138 @@ mod tests {
             "draft project chip must keep breathing room above composer card (project_bottom={}, card_top={})",
             project_frame.max_y(),
             card_frame.min_y()
+        );
+    }
+
+    #[test]
+    fn idle_queued_strip_suppressed_for_active_submit_while_busy_queue_preserved() {
+        let mut surface = ComposerSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("composer host");
+        let scope = tekes_agent_presentation::RunScope {
+            endpoint_id: "local".to_owned(),
+            session_id: "s1".to_owned(),
+            thread_id: "s1".to_owned(),
+        };
+        let mut snapshot = base_snapshot();
+        snapshot.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(scope.clone()),
+            generation: 1,
+        });
+        snapshot.submissions.push(tekes_agent_presentation::SubmissionState {
+            id: "sub-idle".to_owned(),
+            destination: ComposerDestination::run(scope.clone()),
+            resolved_scope: Some(scope.clone()),
+            phase: tekes_agent_presentation::SubmissionPhase::Dispatched,
+            operation: "prompt".to_owned(),
+            message: None,
+            reconciled: true,
+        });
+        snapshot.run = Some(RunPresentation {
+            scope: scope.clone(),
+            connection_epoch: 1,
+            phase: RunPhase::Idle,
+            connection: ConnectionPresentation {
+                phase: ConnectionPhase::Connected,
+                can_submit: true,
+                history_is_stale: false,
+                read_only_reason: None,
+                message: None,
+            },
+            can_submit: true,
+            can_cancel: false,
+            can_update_queue: false,
+            actionables: Vec::new(),
+            queue: vec![serde_json::json!({
+                "id": "q-1",
+                "rpcId": "sub-idle",
+                "text": "transient idle submit"
+            })],
+            jobs: Vec::new(),
+            error: None,
+            read_only_reason: None,
+        });
+
+        surface.sync(&mut host, &snapshot, ResponsiveWidthMode::Expanded);
+        assert!(
+            host.get(COMPOSER_QUEUED_PANEL_ID).is_none(),
+            "idle submit rpc in run.queue must not flash queued strip"
+        );
+
+        // When busy (`RunPhase::Running`), the queued strip must remain visible.
+        if let Some(run) = snapshot.run.as_mut() {
+            run.phase = RunPhase::Running;
+            run.can_cancel = true;
+        }
+        surface.sync(&mut host, &snapshot, ResponsiveWidthMode::Expanded);
+        assert!(
+            host.get(COMPOSER_QUEUED_PANEL_ID).is_some(),
+            "busy-time queue item must render queued strip"
+        );
+    }
+
+    #[test]
+    fn focus_restored_only_on_actual_new_thread_materialization_not_existing_session_switch() {
+        let mut surface = ComposerSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("composer host");
+        let new_dest = ComposerDestination::NewThread {
+            endpoint_id: "local".to_owned(),
+            workspace_id: "ws-a".to_owned(),
+        };
+        let mut new_snap = base_snapshot();
+        new_snap.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: new_dest.clone(),
+            generation: 1,
+        });
+        surface.sync(&mut host, &new_snap, ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 920.0, 320.0);
+        assert!(host.focus(Some(COMPOSER_EDITOR_ID), true));
+
+        // Switching to an unrelated existing session on the same endpoint must NOT claim materialization.
+        let existing_scope = tekes_agent_presentation::RunScope {
+            endpoint_id: "local".to_owned(),
+            session_id: "existing-session".to_owned(),
+            thread_id: "existing-session".to_owned(),
+        };
+        let mut existing_snap = base_snapshot();
+        existing_snap.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(existing_scope),
+            generation: 2,
+        });
+        surface.sync(&mut host, &existing_snap, ResponsiveWidthMode::Expanded);
+        assert!(
+            !surface.needs_focus_after_layout(),
+            "switching to an existing session on the same endpoint must not restore focus as materialization"
+        );
+
+        // Return to NewThread, focus editor, then switch via an active materialized submission.
+        surface.sync(&mut host, &new_snap, ResponsiveWidthMode::Expanded);
+        render_host(&mut host, 920.0, 320.0);
+        assert!(host.focus(Some(COMPOSER_EDITOR_ID), true));
+        let materialized_scope = tekes_agent_presentation::RunScope {
+            endpoint_id: "local".to_owned(),
+            session_id: "new-session".to_owned(),
+            thread_id: "new-session".to_owned(),
+        };
+        let mut mat_snap = base_snapshot();
+        mat_snap.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::run(materialized_scope.clone()),
+            generation: 3,
+        });
+        mat_snap
+            .submissions
+            .push(tekes_agent_presentation::SubmissionState {
+                id: "sub-mat".to_owned(),
+                destination: new_dest,
+                resolved_scope: Some(materialized_scope),
+                phase: tekes_agent_presentation::SubmissionPhase::Dispatched,
+                operation: "prompt".to_owned(),
+                message: None,
+                reconciled: false,
+            });
+        surface.sync(&mut host, &mat_snap, ResponsiveWidthMode::Expanded);
+        assert!(
+            surface.needs_focus_after_layout(),
+            "actual NewThread -> Run materialization must preserve editor focus"
         );
     }
 }
