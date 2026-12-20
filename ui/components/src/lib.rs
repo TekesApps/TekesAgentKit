@@ -491,6 +491,7 @@ pub(crate) mod ui_helpers {
     pub(crate) struct CenteredColumn {
         children: Vec<Content>,
         arranged_child: Option<(ComponentId, u64)>,
+        measure_height_ceiling: Option<f32>,
     }
 
     impl CenteredColumn {
@@ -500,6 +501,22 @@ pub(crate) mod ui_helpers {
                 Self {
                     children: vec![child],
                     arranged_child: None,
+                    measure_height_ceiling: None,
+                },
+            )
+        }
+
+        pub(crate) fn content_with_measure_height_ceiling(
+            id: ComponentId,
+            child: Content,
+            ceiling: f32,
+        ) -> Content {
+            Content::new(
+                id,
+                Self {
+                    children: vec![child],
+                    arranged_child: None,
+                    measure_height_ceiling: Some(ceiling),
                 },
             )
         }
@@ -571,7 +588,11 @@ pub(crate) mod ui_helpers {
         fn measure(&mut self, text: &mut dyn ButtonTextRenderer, available: Size) -> MeasuredChild {
             self.arranged_child = None;
             let inner_w = Self::inner_width(available.width);
-            let child = self.children[0].measure(text, Size::new(inner_w, available.height));
+            let measure_h = match self.measure_height_ceiling {
+                Some(ceiling) if available.height > ceiling => ceiling,
+                _ => available.height,
+            };
+            let child = self.children[0].measure(text, Size::new(inner_w, measure_h));
             let outer_w = if available.width.is_finite() {
                 available.width.max(0.0)
             } else {
@@ -1127,6 +1148,23 @@ pub(crate) mod test_support {
                 }],
                 utf16_len: text.encode_utf16().count(),
             })
+        }
+
+        fn shape_label(
+            &mut self,
+            text: &str,
+            role: proposal::TextRole,
+            width: f32,
+            _options: tekes_ui_text::LabelOptions,
+        ) -> Option<Rc<tekes_ui_text::LabelLayout>> {
+            let paragraph = (*self.shape_surface(text, role, Some(width))).clone();
+            Some(Rc::new(tekes_ui_text::LabelLayout::new(
+                text,
+                paragraph,
+                f64::from(width),
+                0.0,
+                Vec::new(),
+            )))
         }
     }
 
