@@ -283,7 +283,9 @@ impl Component for RotatingChevron {
         theme: ContentTheme,
     ) {
         self.error = None;
-        if frame.intersection(&clip).is_none() || frame.size.width <= 0.0 || frame.size.height <= 0.0
+        if frame.intersection(&clip).is_none()
+            || frame.size.width <= 0.0
+            || frame.size.height <= 0.0
         {
             self.resource = None;
             return;
@@ -291,7 +293,9 @@ impl Component for RotatingChevron {
         let allow_frames = text.animation_frames_allowed();
         let (angle_f64, animate) = if let Some(motion) = text.motion_context() {
             let reduced = motion.reduced_motion || !allow_frames;
-            self.state.borrow_mut().step(self.expanded, motion.now, reduced)
+            self.state
+                .borrow_mut()
+                .step(self.expanded, motion.now, reduced)
         } else {
             let target = target_chevron_angle(self.expanded);
             let mut st = self.state.borrow_mut();
@@ -1258,7 +1262,9 @@ impl TranscriptSurface {
             return;
         }
         if let Some(slot) = self.turn_key_to_slot.remove(old_key) {
-            self.turn_key_to_slot.entry(new_key.to_owned()).or_insert(slot);
+            self.turn_key_to_slot
+                .entry(new_key.to_owned())
+                .or_insert(slot);
         }
         if let Some(sig) = self.mounted_turn_sigs.remove(old_key) {
             let (mut model, exp, exp_tools) = sig;
@@ -1393,10 +1399,8 @@ impl TranscriptSurface {
         let label_content = Content::new(tool_label_id, secondary_text(row_label.clone()))
             .with_label_layout(LabelOptions::single_line(LabelOverflow::TailEllipsis))
             .expect("TextContent supports single-line tail ellipsis");
-        let tool_chev_state = self.chevron_state(
-            format!("tool:{turn_key}:{}", tool.tool_id),
-            tool_expanded,
-        );
+        let tool_chev_state =
+            self.chevron_state(format!("tool:{turn_key}:{}", tool.tool_id), tool_expanded);
         let tool_inner = StackContent::horizontal(
             Spacing::Tight.value(),
             vec![
@@ -1409,10 +1413,7 @@ impl TranscriptSurface {
             ],
         )
         .with_flexible_child(tool_label_id)
-        .into_content_with_padding(
-            tool_toggle_inner_id,
-            Insets::new(2.0, 6.0, 2.0, 6.0),
-        );
+        .into_content_with_padding(tool_toggle_inner_id, Insets::new(2.0, 6.0, 2.0, 6.0));
         let tool_help = if tool_expanded {
             self.locale.text("Collapse tool details", "收起工具详情")
         } else {
@@ -1447,7 +1448,7 @@ impl TranscriptSurface {
                     call_id: tool.tool_id.clone(),
                     title: tool.header.clone(),
                 },
-                "tekes-subagent",
+                "tekes-open-external",
                 self.locale.text("Open subagent", "打开子代理"),
             ))
         } else {
@@ -1508,18 +1509,16 @@ impl TranscriptSurface {
         } else {
             io_rows.push(Content::new(
                 tool_detail_empty_id,
-                caption_text(self.locale.text(
-                    "No input/output details yet",
-                    "暂无输入输出明细",
-                )),
+                caption_text(
+                    self.locale
+                        .text("No input/output details yet", "暂无输入输出明细"),
+                ),
             ));
         }
         (
             tool_detail_wrap_id,
-            StackContent::vertical(4.0, io_rows).into_content_with_padding(
-                tool_detail_wrap_id,
-                Insets::new(2.0, 0.0, 6.0, 20.0),
-            ),
+            StackContent::vertical(4.0, io_rows)
+                .into_content_with_padding(tool_detail_wrap_id, Insets::new(2.0, 0.0, 6.0, 20.0)),
         )
     }
 
@@ -1610,11 +1609,7 @@ impl TranscriptSurface {
             .iter()
             .map(|t| (t.tool_id.as_str(), t))
             .collect();
-        let next_ids: BTreeSet<&str> = next_turn
-            .tools
-            .iter()
-            .map(|t| t.tool_id.as_str())
-            .collect();
+        let next_ids: BTreeSet<&str> = next_turn.tools.iter().map(|t| t.tool_id.as_str()).collect();
 
         // Remove obsolete tool rows/details whose tool_id disappeared.
         for prev_tool in &prev_turn.tools {
@@ -1954,7 +1949,10 @@ impl TranscriptSurface {
             let toggle_inner = StackContent::horizontal(
                 Spacing::Micro.value(),
                 vec![
-                    Content::new(ComponentId(base + 6), secondary_text(activity_title.clone())),
+                    Content::new(
+                        ComponentId(base + 6),
+                        secondary_text(activity_title.clone()),
+                    ),
                     Content::new(chevron_id, RotatingChevron::new(expanded, chev_state)),
                 ],
             )
@@ -2690,10 +2688,7 @@ impl TranscriptSurface {
             }
             let sub_alive = snapshot.submissions.iter().any(|s| {
                 s.id == *sub_id
-                    && !matches!(
-                        s.phase,
-                        SubmissionPhase::Failed | SubmissionPhase::Unknown
-                    )
+                    && !matches!(s.phase, SubmissionPhase::Failed | SubmissionPhase::Unknown)
             });
             if durable_rec_ids.contains(sub_id)
                 || !sub_alive
@@ -2845,10 +2840,7 @@ impl TranscriptSurface {
                     captured_id.is_some_and(|cid| self.turn_owns_captured_control(key, cid));
                 let (prev_turn, prev_expanded, prev_expanded_tools) = prev_sig;
                 let (next_turn, next_expanded, next_expanded_tools) = next_sig;
-                if !*prev_expanded
-                    && !*next_expanded
-                    && prev_turn.same_except_activity(next_turn)
-                {
+                if !*prev_expanded && !*next_expanded && prev_turn.same_except_activity(next_turn) {
                     let prev_title = prev_turn.activity_title(self.locale);
                     let next_title = next_turn.activity_title(self.locale);
                     if !prev_title.is_empty() && !next_title.is_empty() {
@@ -2874,8 +2866,8 @@ impl TranscriptSurface {
                                 else {
                                     return false;
                                 };
-                                let row_base =
-                                    TRANSCRIPT_TOOL_ROW_BASE + row_slot * TRANSCRIPT_TOOL_ROW_STRIDE;
+                                let row_base = TRANSCRIPT_TOOL_ROW_BASE
+                                    + row_slot * TRANSCRIPT_TOOL_ROW_STRIDE;
                                 if cid != ComponentId(row_base + 1)
                                     && cid != ComponentId(row_base + 6)
                                 {
@@ -2890,10 +2882,8 @@ impl TranscriptSurface {
                                     })
                             })
                         });
-                    let detail_stack_mounted = self
-                        .turn_key_to_slot
-                        .get(key)
-                        .is_some_and(|&slot| {
+                    let detail_stack_mounted =
+                        self.turn_key_to_slot.get(key).is_some_and(|&slot| {
                             host.get(ComponentId(
                                 TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE + 7,
                             ))
@@ -3196,10 +3186,8 @@ impl TranscriptSurface {
                     toggled_turn = true;
                     continue;
                 }
-                if let Some((turn_key, tool_id)) = self
-                    .tool_toggle_targets
-                    .get(&record.action.target)
-                    .cloned()
+                if let Some((turn_key, tool_id)) =
+                    self.tool_toggle_targets.get(&record.action.target).cloned()
                 {
                     let set = self.expanded_tool_calls.entry(turn_key).or_default();
                     if !set.remove(&tool_id) {
@@ -3964,11 +3952,7 @@ fn collect_turn_models(
                     idx += 1;
                     current = Some(TurnRenderModel {
                         turn_key: key,
-                        reconciliation_ids: item
-                            .reconciliation_id
-                            .iter()
-                            .cloned()
-                            .collect(),
+                        reconciliation_ids: item.reconciliation_id.iter().cloned().collect(),
                         user_text: text.into_owned(),
                         input_timestamp_ms: item.time.and_then(timestamp_to_ms),
                         is_input_pending: item.is_provisional,
@@ -5606,14 +5590,7 @@ mod tests {
             requested: Vec<String>,
         }
         impl tekes_ui_controls::layout_view::IconRenderer for UnknownChevronStub {
-            fn draw_icon(
-                &mut self,
-                _: &mut Scene,
-                _: &str,
-                _: Rect,
-                _: tekes_ui_tokens::Rgba,
-            ) {
-            }
+            fn draw_icon(&mut self, _: &mut Scene, _: &str, _: Rect, _: tekes_ui_tokens::Rgba) {}
             fn prepare_icon(
                 &mut self,
                 name: &str,
@@ -5644,11 +5621,16 @@ mod tests {
                 _: tekes_ui_tokens::Rgba,
             ) {
             }
-            fn icon_renderer(&mut self) -> Option<&mut dyn tekes_ui_controls::layout_view::IconRenderer> {
+            fn icon_renderer(
+                &mut self,
+            ) -> Option<&mut dyn tekes_ui_controls::layout_view::IconRenderer> {
                 Some(&mut self.0)
             }
         }
-        let mut fallback_chev = RotatingChevron::new(false, Rc::new(RefCell::new(ChevronRotationState::new(false))));
+        let mut fallback_chev = RotatingChevron::new(
+            false,
+            Rc::new(RefCell::new(ChevronRotationState::new(false))),
+        );
         let mut fallback_text = FallbackTextStub(UnknownChevronStub::default());
         let rect = Rect::new(0.0, 0.0, 14.0, 14.0);
         fallback_chev.paint(
@@ -5677,9 +5659,10 @@ mod tests {
         assert!(a0 >= 0.0 && a0 <= CHEVRON_EXPANDED_ANGLE);
 
         // Advance mid-flight (t = 60ms): strictly between 0 and 90 deg.
-        let (mid, active_mid) = chev_state
-            .borrow_mut()
-            .step(true, Duration::from_millis(60), false);
+        let (mid, active_mid) =
+            chev_state
+                .borrow_mut()
+                .step(true, Duration::from_millis(60), false);
         assert!(
             mid > 0.05 && mid < CHEVRON_EXPANDED_ANGLE - 0.05,
             "expected mid-flight angle between 0 and PI/2, got {mid}"
@@ -5687,9 +5670,10 @@ mod tests {
         assert!(active_mid || chev_state.borrow().needs_animation());
 
         // Reverse mid-flight toward collapsed: continuous start near `mid`.
-        let (rev_start, rev_active) = chev_state
-            .borrow_mut()
-            .step(false, Duration::from_millis(60), false);
+        let (rev_start, rev_active) =
+            chev_state
+                .borrow_mut()
+                .step(false, Duration::from_millis(60), false);
         assert!(
             (rev_start - mid).abs() < 0.05,
             "mid-flight reversal must not jump: mid={mid}, rev_start={rev_start}"
@@ -5701,9 +5685,10 @@ mod tests {
         assert!(rev_later < mid, "reversed chevron must move back toward 0");
 
         // Reduced motion snaps immediately with no frame request.
-        let (snap_open, snap_active) = chev_state
-            .borrow_mut()
-            .step(true, Duration::from_millis(200), true);
+        let (snap_open, snap_active) =
+            chev_state
+                .borrow_mut()
+                .step(true, Duration::from_millis(200), true);
         assert!((snap_open - CHEVRON_EXPANDED_ANGLE).abs() < 1e-6);
         assert!(!snap_active);
         assert!(!chev_state.borrow().needs_animation());
@@ -5816,7 +5801,10 @@ mod tests {
         assert!(!surface.is_turn_activity_expanded("t1"));
 
         // 3. REAL AX Press re-expands Level 1 cleanly.
-        assert!(host.accessibility_action(toggle_id, None, AccessibilityAction::Press).activated);
+        assert!(
+            host.accessibility_action(toggle_id, None, AccessibilityAction::Press)
+                .activated
+        );
         let ax_records = host.drain_action_records();
         assert!(
             ax_records.iter().any(|r| r.action.target == toggle_id
@@ -5834,7 +5822,8 @@ mod tests {
                 .tool_toggle_id_for("t1", &tid)
                 .unwrap_or_else(|| panic!("missing tool toggle for {tid}"));
             let slot = surface.tool_row_slots[&("t1".to_owned(), tid.clone())];
-            let detail_wrap = ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot * TRANSCRIPT_TOOL_ROW_STRIDE + 8);
+            let detail_wrap =
+                ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot * TRANSCRIPT_TOOL_ROW_STRIDE + 8);
             assert!(
                 host.get(detail_wrap).is_none(),
                 "tool {tid} must not mount Input/Output details before Level-2 click"
@@ -5867,8 +5856,10 @@ mod tests {
         // 4. REAL pointer click on Level-2 tool-0 label expands ONLY tool-0; scroll offset stays put.
         let y_before_detail = TranscriptSurface::scroll_offset(&host).unwrap();
         let slot0 = surface.tool_row_slots[&("t1".to_owned(), "tool-0".to_owned())];
-        let tool0_label_id = ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot0 * TRANSCRIPT_TOOL_ROW_STRIDE + 4);
-        let tool0_chev_id = ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot0 * TRANSCRIPT_TOOL_ROW_STRIDE + 5);
+        let tool0_label_id =
+            ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot0 * TRANSCRIPT_TOOL_ROW_STRIDE + 4);
+        let tool0_chev_id =
+            ComponentId(TRANSCRIPT_TOOL_ROW_BASE + slot0 * TRANSCRIPT_TOOL_ROW_STRIDE + 5);
         let tool0_label_center = host.get(tool0_label_id).unwrap().frame().center();
         pointer_click(&mut host, tool0_label_center);
         let t0_records = host.drain_action_records();
@@ -5930,7 +5921,10 @@ mod tests {
         }
         render_host(&mut host, 800.0, 600.0);
         let y_before_mid = TranscriptSurface::scroll_offset(&host).unwrap();
-        assert!(host.accessibility_action(mid_row_id, None, AccessibilityAction::Press).activated);
+        assert!(
+            host.accessibility_action(mid_row_id, None, AccessibilityAction::Press)
+                .activated
+        );
         let t50_records = host.drain_action_records();
         assert!(
             t50_records.iter().any(|r| r.action.target == mid_row_id
@@ -5952,11 +5946,7 @@ mod tests {
         snapshot.transcript.turns[0].ended_at = None;
         snapshot.run = Some(make_run(&scope, RunPhase::Running, Vec::new()));
         snapshot.transcript.tools.push(make_completed_tool(
-            "tool-103",
-            "t1",
-            "shell",
-            "echo 104",
-            "out 104",
+            "tool-103", "t1", "shell", "echo 104", "out 104",
         ));
         surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
         render_host(&mut host, 800.0, 600.0);
@@ -6016,11 +6006,7 @@ mod tests {
 
         // Tool #60 finishes; collapsed header updates in-place without remounting toggle.
         snapshot.transcript.tools.push(make_completed_tool(
-            "tool-59",
-            "t1",
-            "shell",
-            "cmd-59",
-            "ok",
+            "tool-59", "t1", "shell", "cmd-59", "ok",
         ));
         surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
         assert_eq!(
@@ -6053,10 +6039,12 @@ mod tests {
         snapshot.transcript.turns[0].status = "completed".to_owned();
         snapshot.transcript.turns[0].ended_at = Some(20_000.0);
         snapshot.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
-        snapshot
-            .transcript
-            .items
-            .push(make_item("a1", "t1", TranscriptItemKind::Assistant, "Done"));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "Done",
+        ));
         surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
         let final_text = host
             .get(label_id)
@@ -6085,15 +6073,17 @@ mod tests {
             generation: 1,
         });
         snapshot.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
-        snapshot.submissions.push(tekes_agent_presentation::SubmissionState {
-            id: "sub-1".to_owned(),
-            destination: ComposerDestination::run(scope.clone()),
-            resolved_scope: Some(scope.clone()),
-            phase: SubmissionPhase::Dispatched,
-            operation: "prompt".to_owned(),
-            message: None,
-            reconciled: false,
-        });
+        snapshot
+            .submissions
+            .push(tekes_agent_presentation::SubmissionState {
+                id: "sub-1".to_owned(),
+                destination: ComposerDestination::run(scope.clone()),
+                resolved_scope: Some(scope.clone()),
+                phase: SubmissionPhase::Dispatched,
+                operation: "prompt".to_owned(),
+                message: None,
+                reconciled: false,
+            });
         let mut echo_item = make_item(
             "echo-item:sub-1",
             "echo-turn:sub-1",
@@ -6102,12 +6092,10 @@ mod tests {
         );
         echo_item.reconciliation_id = Some("sub-1".to_owned());
         echo_item.is_provisional = true;
-        snapshot.transcript.turns.push(make_turn(
-            "echo-turn:sub-1",
-            "running",
-            None,
-            None,
-        ));
+        snapshot
+            .transcript
+            .turns
+            .push(make_turn("echo-turn:sub-1", "running", None, None));
         snapshot.transcript.items.push(echo_item);
 
         surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
@@ -6121,7 +6109,9 @@ mod tests {
         snapshot.run = Some(make_run(
             &scope,
             RunPhase::Idle,
-            vec![serde_json::json!({ "id": "q-1", "rpcId": "sub-1", "text": "Hello smooth submit" })],
+            vec![
+                serde_json::json!({ "id": "q-1", "rpcId": "sub-1", "text": "Hello smooth submit" }),
+            ],
         ));
         surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
         assert_eq!(
@@ -6132,7 +6122,12 @@ mod tests {
         assert_eq!(surface.turn_key_to_slot["echo-turn:sub-1"], echo_slot);
 
         // Durable turn:1 arrives with matching reconciliation_id -> adopts the exact same slot.
-        let mut durable_user = make_item("u1", "turn:1", TranscriptItemKind::User, "Hello smooth submit");
+        let mut durable_user = make_item(
+            "u1",
+            "turn:1",
+            TranscriptItemKind::User,
+            "Hello smooth submit",
+        );
         durable_user.reconciliation_id = Some("sub-1".to_owned());
         snapshot.run = Some(make_run(&scope, RunPhase::Running, Vec::new()));
         snapshot
@@ -6160,19 +6155,29 @@ mod tests {
             generation: 2,
         });
         echo_s2.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
-        echo_s2.submissions.push(tekes_agent_presentation::SubmissionState {
-            id: "sub-2".to_owned(),
-            destination: ComposerDestination::run(scope.clone()),
-            resolved_scope: Some(scope.clone()),
-            phase: SubmissionPhase::Dispatched,
-            operation: "prompt".to_owned(),
-            message: None,
-            reconciled: false,
-        });
-        let mut item2 = make_item("echo-item:sub-2", "echo-turn:sub-2", TranscriptItemKind::User, "s1 draft");
+        echo_s2
+            .submissions
+            .push(tekes_agent_presentation::SubmissionState {
+                id: "sub-2".to_owned(),
+                destination: ComposerDestination::run(scope.clone()),
+                resolved_scope: Some(scope.clone()),
+                phase: SubmissionPhase::Dispatched,
+                operation: "prompt".to_owned(),
+                message: None,
+                reconciled: false,
+            });
+        let mut item2 = make_item(
+            "echo-item:sub-2",
+            "echo-turn:sub-2",
+            TranscriptItemKind::User,
+            "s1 draft",
+        );
         item2.reconciliation_id = Some("sub-2".to_owned());
         item2.is_provisional = true;
-        echo_s2.transcript.turns.push(make_turn("echo-turn:sub-2", "running", None, None));
+        echo_s2
+            .transcript
+            .turns
+            .push(make_turn("echo-turn:sub-2", "running", None, None));
         echo_s2.transcript.items.push(item2);
         surface.sync(&mut host, &echo_s2, &[], ResponsiveWidthMode::Expanded);
         assert!(surface.bridged_echo_turns.contains_key("sub-2"));
@@ -6210,10 +6215,12 @@ mod tests {
             .transcript
             .turns
             .push(make_turn("t1", "running", Some(1_000.0), None));
-        snapshot
-            .transcript
-            .items
-            .push(make_item("u1", "t1", TranscriptItemKind::User, "Run tools"));
+        snapshot.transcript.items.push(make_item(
+            "u1",
+            "t1",
+            TranscriptItemKind::User,
+            "Run tools",
+        ));
         for i in 0..27 {
             snapshot.transcript.tools.push(make_completed_tool(
                 &format!("tool-{i}"),
@@ -6269,8 +6276,10 @@ mod tests {
         );
 
         // Append tool #28 and update tool-1 header/result while mouse button is held down.
-        snapshot.transcript.tools[1].arguments = serde_json::json!({ "command": "echo step-1-updated" });
-        snapshot.transcript.tools[1].result = Some(serde_json::json!({ "stdout": "out-1-updated" }));
+        snapshot.transcript.tools[1].arguments =
+            serde_json::json!({ "command": "echo step-1-updated" });
+        snapshot.transcript.tools[1].result =
+            Some(serde_json::json!({ "stdout": "out-1-updated" }));
         snapshot.transcript.tools.push(make_completed_tool(
             "tool-27",
             "t1",
@@ -6306,8 +6315,10 @@ mod tests {
         }));
         let tool1_records = host.drain_action_records();
         assert!(
-            tool1_records.iter().any(|r| r.action.target == tool1_toggle_id
-                && matches!(r.action.kind, ContentActionKind::Activate)),
+            tool1_records
+                .iter()
+                .any(|r| r.action.target == tool1_toggle_id
+                    && matches!(r.action.kind, ContentActionKind::Activate)),
             "pointer up after live tool append must still emit Activate on tool-1"
         );
         let _ = surface.handle_actions(&mut host, &snapshot, &tool1_records);
@@ -6402,10 +6413,12 @@ mod tests {
         snapshot.transcript.turns[0].status = "completed".to_owned();
         snapshot.transcript.turns[0].ended_at = Some(25_000.0);
         snapshot.run = Some(make_run(&scope, RunPhase::Idle, Vec::new()));
-        snapshot
-            .transcript
-            .items
-            .push(make_item("a1", "t1", TranscriptItemKind::Assistant, "Final answer"));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "t1",
+            TranscriptItemKind::Assistant,
+            "Final answer",
+        ));
         surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
         render_host(&mut host, 800.0, 600.0);
         assert_eq!(host.get(toggle_id).unwrap().mount_identity(), held_mount);
@@ -6420,8 +6433,10 @@ mod tests {
         }));
         let final_press_records = host.drain_action_records();
         assert!(
-            final_press_records.iter().any(|r| r.action.target == toggle_id
-                && matches!(r.action.kind, ContentActionKind::Activate)),
+            final_press_records
+                .iter()
+                .any(|r| r.action.target == toggle_id
+                    && matches!(r.action.kind, ContentActionKind::Activate)),
             "deferred full rebuild must still let PointerUp activate"
         );
         let _ = surface.handle_actions(&mut host, &snapshot, &final_press_records);
@@ -6429,9 +6444,7 @@ mod tests {
         render_host(&mut host, 800.0, 600.0);
         assert!(!surface.is_turn_activity_expanded("t1"));
         assert!(
-            surface
-                .turn_rich_ids
-                .contains_key("t1"),
+            surface.turn_rich_ids.contains_key("t1"),
             "deferred final answer must mount immediately after pointer release"
         );
     }
