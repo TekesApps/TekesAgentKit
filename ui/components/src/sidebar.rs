@@ -459,24 +459,30 @@ impl SidebarSurface {
             .expect("valid sidebar view menu entries");
 
         let new_label = self.locale.text("New thread", "新建对话");
-        let new_row = Content::new(
-            SIDEBAR_NEW_ROW_ID,
+        let new_leading = Content::new(
+            SIDEBAR_NEW_LEADING_ID,
             StackContent::horizontal(
                 Spacing::Tight.value(),
                 vec![
                     plain_icon(SIDEBAR_NEW_ICON_ID, "tekes-new"),
                     Content::new(SIDEBAR_NEW_LABEL_ID, label_text(new_label)),
-                    Content::new(SIDEBAR_NEW_SHORTCUT_ID, caption_text("⌘N")),
                 ],
-            )
-            .with_flexible_child(SIDEBAR_NEW_LABEL_ID),
+            ),
         );
+        let new_row = StackContent::horizontal(
+            Spacing::Tight.value(),
+            vec![
+                new_leading,
+                Content::new(SIDEBAR_NEW_SHORTCUT_ID, caption_text("⌘N")),
+            ],
+        )
+        .into_content_with_distribution(SIDEBAR_NEW_ROW_ID, MainAxisDistribution::SpaceBetween);
         let mut new_btn = Button::new(new_row)
             .with_accessible_name(new_label)
             .with_help(format!("{new_label} (⌘N)"));
         new_btn.set_variant(ButtonVariant::Quiet);
         new_btn.set_fill_width(true);
-        new_btn.set_content_alignment(MainAxisDistribution::Start);
+        new_btn.set_content_alignment(MainAxisDistribution::SpaceBetween);
 
         let mut search_field = SearchFieldContent::new(
             self.locale.text("Search threads", "搜索对话"),
@@ -506,7 +512,7 @@ impl SidebarSurface {
             "tekes-folder",
             self.locale.text("Open project", "打开项目"),
         );
-        let projects_header = StackContent::horizontal(
+        let projects_row = StackContent::horizontal(
             Spacing::Tight.value(),
             vec![
                 Content::new(
@@ -519,11 +525,15 @@ impl SidebarSurface {
                 Content::new(SIDEBAR_OPEN_PROJECT_BTN_ID, open_project_btn),
             ],
         )
-        .with_flexible_child(SIDEBAR_PROJECTS_CAPTION_ID)
-        .into_content_with_padding(
-            SIDEBAR_PROJECTS_HEADER_ID,
-            Insets::new(4.0, nav_row_inset, 0.0, nav_row_inset),
+        .into_content_with_distribution(
+            SIDEBAR_PROJECTS_ROW_ID,
+            MainAxisDistribution::SpaceBetween,
         );
+        let projects_header = StackContent::vertical(0.0, vec![projects_row])
+            .into_content_with_padding(
+                SIDEBAR_PROJECTS_HEADER_ID,
+                Insets::new(4.0, 0.0, 0.0, nav_row_inset),
+            );
 
         let groups_stack = Content::new(
             SIDEBAR_GROUPS_STACK_ID,
@@ -2819,6 +2829,22 @@ mod tests {
                 "S1 control {always_mounted:?} must be mounted by default"
             );
         }
+
+        let _ = render_host(&mut host, 260.0, 720.0);
+        let shortcut_max_x = host.get(SIDEBAR_NEW_SHORTCUT_ID).unwrap().frame().max_x();
+        let open_proj_max_x = host
+            .get(SIDEBAR_OPEN_PROJECT_BTN_ID)
+            .unwrap()
+            .frame()
+            .max_x();
+        assert!(
+            shortcut_max_x > 200.0,
+            "⌘N shortcut must pin to trailing edge (got max_x={shortcut_max_x})"
+        );
+        assert!(
+            open_proj_max_x > 220.0,
+            "open-project icon must pin to trailing edge (got max_x={open_proj_max_x})"
+        );
 
         let root = host
             .get(SIDEBAR_ROOT_ID)
