@@ -7,9 +7,9 @@ use anyhow::Result;
 use tekes_agent_components_ui::shortcuts::{SHORTCUT_LAYER, ShortcutLayer};
 use tekes_agent_components_ui::{
     COMPOSER_CARD_ID, COMPOSER_EDITOR_ID, ComposerIntent, ComposerSurface, DraftProjectBarModel,
-    DraftProjectOption, DraftSessionPresetBarModel, DraftSessionPresetOption,
-    RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID, ResponsiveWidthMode, TRANSCRIPT_ROOT_ID,
-    TranscriptIntent, TranscriptSurface,
+    DraftProjectOption, DraftSessionPresetBarModel, DraftSessionPresetOption, RUN_BOTTOM_DOCK_ID,
+    RUN_COMPOSER_FADE_ID, RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID, RUN_LATEST_ROW_ID,
+    ResponsiveWidthMode, TRANSCRIPT_LATEST_SLOT_ID, TranscriptIntent, TranscriptSurface,
 };
 use tekes_agent_presentation::{ActionableApprovalLabels, ActionablePrompt, ComposerDestination};
 use tekes_agent_ui_bindings::{
@@ -21,9 +21,11 @@ use tekes_ui_app_host::{
     LocalToolbarItem, LocalToolbarMenu, LocalToolbarTone, NavigationActivation,
 };
 use tekes_ui_controls::composition::{
-    Content, ContentActionRecord, ContentHost, MenuEntry, StackContent,
+    Content, ContentActionRecord, ContentHost, FloatingOverlayContent, GradientFadeContent,
+    MenuEntry, OverlayAnchor, StackContent,
 };
-use tekes_ui_tokens::Spacing;
+use tekes_ui_controls::layout::Insets;
+use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
 
 pub const FOCUS_SWITCH_COMMAND: u64 = 9001;
 pub const RUN_TOOLBAR_SETUP_GROUP_ID: u64 = 9100;
@@ -889,16 +891,30 @@ impl AgentRunContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
         let locale = workbench.locale();
         let adapter = AgentRunAdapter::new(locale, true, false, false);
+        let latest_slot = Content::new(
+            TRANSCRIPT_LATEST_SLOT_ID,
+            StackContent::horizontal(0.0, Vec::new()),
+        );
+        let centered_latest = StackContent::horizontal(0.0, vec![latest_slot])
+            .into_content_with_distribution(RUN_LATEST_ROW_ID, MainAxisDistribution::Center);
+        let composer_faded = Content::new(
+            RUN_COMPOSER_FADE_ID,
+            GradientFadeContent::new(adapter.composer.content_floating(), 28.0, 0.0, 0.94),
+        )
+        .with_surface("canvas")
+        .expect("canvas surface is declared");
+        let bottom_dock = Content::new(
+            RUN_BOTTOM_DOCK_ID,
+            StackContent::vertical(Spacing::Tight.value(), vec![centered_latest, composer_faded]),
+        );
         let root = Content::new(
             RUN_CONTAINER_STACK_ID,
-            StackContent::vertical(
-                Spacing::Regular.value(),
-                vec![
-                    TranscriptSurface::build_content(),
-                    adapter.composer.content(),
-                ],
-            )
-            .with_flexible_child(TRANSCRIPT_ROOT_ID),
+            FloatingOverlayContent::new(
+                TranscriptSurface::build_content_for_floating_composer(),
+                bottom_dock,
+                OverlayAnchor::BottomFill,
+                Insets::ZERO,
+            ),
         );
         let container = ManagedAgentContainer::build_local(
             id,
@@ -1430,16 +1446,30 @@ mod tests {
         wb.begin_new_thread_in_project("fixture", "/project-a", false);
 
         let mut adapter = AgentRunAdapter::new(wb.locale(), true, false, false);
+        let latest_slot = Content::new(
+            TRANSCRIPT_LATEST_SLOT_ID,
+            StackContent::horizontal(0.0, Vec::new()),
+        );
+        let centered_latest = StackContent::horizontal(0.0, vec![latest_slot])
+            .into_content_with_distribution(RUN_LATEST_ROW_ID, MainAxisDistribution::Center);
+        let composer_faded = Content::new(
+            RUN_COMPOSER_FADE_ID,
+            GradientFadeContent::new(adapter.composer.content_floating(), 28.0, 0.0, 0.94),
+        )
+        .with_surface("canvas")
+        .expect("canvas surface is declared");
+        let bottom_dock = Content::new(
+            RUN_BOTTOM_DOCK_ID,
+            StackContent::vertical(Spacing::Tight.value(), vec![centered_latest, composer_faded]),
+        );
         let root = Content::new(
             RUN_CONTAINER_STACK_ID,
-            StackContent::vertical(
-                Spacing::Regular.value(),
-                vec![
-                    TranscriptSurface::build_content(),
-                    adapter.composer.content(),
-                ],
-            )
-            .with_flexible_child(TRANSCRIPT_ROOT_ID),
+            FloatingOverlayContent::new(
+                TranscriptSurface::build_content_for_floating_composer(),
+                bottom_dock,
+                OverlayAnchor::BottomFill,
+                Insets::ZERO,
+            ),
         );
         let mut host = ContentHost::with_actions(ShortcutLayer::wrap(root)).unwrap();
         adapter.sync_from_workbench(&mut host, &wb, ResponsiveWidthMode::Expanded);
@@ -1985,16 +2015,30 @@ mod tests {
         );
 
         let mut adapter = AgentRunAdapter::new(wb.locale(), true, false, false);
+        let latest_slot = Content::new(
+            TRANSCRIPT_LATEST_SLOT_ID,
+            StackContent::horizontal(0.0, Vec::new()),
+        );
+        let centered_latest = StackContent::horizontal(0.0, vec![latest_slot])
+            .into_content_with_distribution(RUN_LATEST_ROW_ID, MainAxisDistribution::Center);
+        let composer_faded = Content::new(
+            RUN_COMPOSER_FADE_ID,
+            GradientFadeContent::new(adapter.composer.content_floating(), 28.0, 0.0, 0.94),
+        )
+        .with_surface("canvas")
+        .expect("canvas surface is declared");
+        let bottom_dock = Content::new(
+            RUN_BOTTOM_DOCK_ID,
+            StackContent::vertical(Spacing::Tight.value(), vec![centered_latest, composer_faded]),
+        );
         let root = Content::new(
             RUN_CONTAINER_STACK_ID,
-            StackContent::vertical(
-                Spacing::Regular.value(),
-                vec![
-                    TranscriptSurface::build_content(),
-                    adapter.composer.content(),
-                ],
-            )
-            .with_flexible_child(TRANSCRIPT_ROOT_ID),
+            FloatingOverlayContent::new(
+                TranscriptSurface::build_content_for_floating_composer(),
+                bottom_dock,
+                OverlayAnchor::BottomFill,
+                Insets::ZERO,
+            ),
         );
         let shell = tekes_agent_components_ui::AgentContainerShell::new(
             ShortcutLayer::wrap(root),
@@ -2135,5 +2179,31 @@ mod tests {
             navigated,
             "Fork click must create a forked session and navigate to it"
         );
+    }
+
+    #[test]
+    fn agent_run_container_mounts_floating_composer_gradient_fade_and_latest_slot() {
+        let wb = SharedAgentWorkbench::new();
+        let mut container = AgentRunContainer::build("run-floating", wb).expect("run container");
+        let mut visited = false;
+        container.with_host(&mut |host| {
+            visited = true;
+            let overlay = host
+                .get(RUN_CONTAINER_STACK_ID)
+                .and_then(|n| n.component::<FloatingOverlayContent>())
+                .expect("RUN_CONTAINER_STACK_ID must be FloatingOverlayContent");
+            assert_eq!(overlay.anchor(), OverlayAnchor::BottomFill);
+            assert!(
+                host.get(RUN_COMPOSER_FADE_ID)
+                    .and_then(|n| n.component::<GradientFadeContent>())
+                    .is_some(),
+                "composer must be wrapped in GradientFadeContent"
+            );
+            assert!(
+                host.get(TRANSCRIPT_LATEST_SLOT_ID).is_some(),
+                "TRANSCRIPT_LATEST_SLOT_ID must remain mounted above the floating composer"
+            );
+        });
+        assert!(visited);
     }
 }

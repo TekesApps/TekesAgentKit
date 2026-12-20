@@ -13,9 +13,8 @@ use std::sync::{
 use tekes_agent_apphost::SharedAgentWorkbench;
 use tekes_agent_components_ui::{
     ResponsiveWidthMode, SIDEBAR_LOAD_MORE_BTN_ID, SIDEBAR_ROW_DECOR_BASE, SIDEBAR_SEARCH_ID,
-    SIDEBAR_SEARCH_RETRY_BTN_ID, SIDEBAR_SEARCH_STATUS_TEXT_ID, SIDEBAR_SEARCH_TOGGLE_BTN_ID,
-    SidebarIntent, SidebarSearchRetryTargetModel, SidebarSearchStatusModel, SidebarSurface,
-    SidebarViewModel,
+    SIDEBAR_SEARCH_RETRY_BTN_ID, SIDEBAR_SEARCH_STATUS_TEXT_ID, SidebarIntent,
+    SidebarSearchRetryTargetModel, SidebarSearchStatusModel, SidebarSurface, SidebarViewModel,
 };
 use tekes_agent_contract::{
     EndpointCapabilities, EndpointConnector, Error as AgentError, FrameStream, HistoryPage,
@@ -481,14 +480,6 @@ fn sidebar_search_publishes_only_committed_input() {
     host.set_action_events(true);
     let mut surface = SidebarSurface::new();
     let mut text = TestTextBackend::new();
-    render_host(&mut host, &mut text);
-    host.accessibility_action(
-        SIDEBAR_SEARCH_TOGGLE_BTN_ID,
-        None,
-        AccessibilityAction::Press,
-    );
-    let records = host.drain_action_records();
-    surface.handle_actions(&mut host, None, &records);
     render_host(&mut host, &mut text);
     host.focus(Some(SIDEBAR_SEARCH_ID), true);
 

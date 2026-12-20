@@ -761,6 +761,17 @@ impl TranscriptSurface {
     }
 
     pub fn build_content() -> Content {
+        Self::build_content_inner(false)
+    }
+
+    /// Build a transcript surface sized for a floating bottom composer overlay.
+    /// Scroll content gets extra bottom inset (`112pt`), and the Jump-to-Bottom slot
+    /// is omitted so the parent `AgentRunContainer` can dock it above the floating composer.
+    pub fn build_content_for_floating_composer() -> Content {
+        Self::build_content_inner(true)
+    }
+
+    fn build_content_inner(floating_composer: bool) -> Content {
         let search_row = Content::new(
             TRANSCRIPT_SEARCH_ROW_ID,
             StackContent::horizontal(Spacing::Tight.value(), Vec::new()),
@@ -783,6 +794,7 @@ impl TranscriptSurface {
 
         let centered_column = CenteredColumn::content(TRANSCRIPT_SCROLL_COLUMN_ID, scroll_inner);
 
+        let bottom_inset = if floating_composer { 112.0 } else { 16.0 };
         let scroll_content = Content::new(
             TRANSCRIPT_SCROLL_ID,
             ScrollContent::new(ScrollArea::default(), centered_column)
@@ -790,30 +802,35 @@ impl TranscriptSurface {
                 .content_insets(Insets::new(
                     12.0,
                     CONVERSATION_GUTTER,
-                    16.0,
+                    bottom_inset,
                     CONVERSATION_GUTTER,
                 )),
         );
 
-        let latest_slot = Content::new(
-            TRANSCRIPT_LATEST_SLOT_ID,
-            StackContent::horizontal(0.0, Vec::new()),
-        );
+        let (body, flex_id) = if floating_composer {
+            (scroll_content, TRANSCRIPT_SCROLL_ID)
+        } else {
+            let latest_slot = Content::new(
+                TRANSCRIPT_LATEST_SLOT_ID,
+                StackContent::horizontal(0.0, Vec::new()),
+            );
 
-        let scroll_overlay = Content::new(
-            TRANSCRIPT_SCROLL_OVERLAY_ID,
-            FloatingOverlayContent::new(
-                scroll_content,
-                latest_slot,
-                OverlayAnchor::BottomCenter,
-                Insets::new(0.0, 0.0, Spacing::Regular.value(), 0.0),
-            ),
-        );
+            let scroll_overlay = Content::new(
+                TRANSCRIPT_SCROLL_OVERLAY_ID,
+                FloatingOverlayContent::new(
+                    scroll_content,
+                    latest_slot,
+                    OverlayAnchor::BottomCenter,
+                    Insets::new(0.0, 0.0, Spacing::Regular.value(), 0.0),
+                ),
+            );
+            (scroll_overlay, TRANSCRIPT_SCROLL_OVERLAY_ID)
+        };
 
         Content::new(
             TRANSCRIPT_ROOT_ID,
-            StackContent::vertical(Spacing::Tight.value(), vec![search_row, scroll_overlay])
-                .with_flexible_child(TRANSCRIPT_SCROLL_OVERLAY_ID),
+            StackContent::vertical(Spacing::Tight.value(), vec![search_row, body])
+                .with_flexible_child(flex_id),
         )
         .with_surface("canvas")
         .expect("canvas surface is declared")

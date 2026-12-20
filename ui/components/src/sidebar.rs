@@ -7,7 +7,7 @@
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{
-    caption_text, card_panel, heading_text, icon_button, icon_text_button, plain_icon,
+    caption_text, card_panel, heading_text, icon_button, icon_text_button, label_text, plain_icon,
     secondary_text,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,7 +29,7 @@ use tekes_ui_controls::{
     extended::{KeyedListItem, KeyedListSnapshot, ListBudget, ListDatasetKey, ListItemKey},
     layout::Insets,
 };
-use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
+use tekes_ui_tokens::{Spacing, proposal, proposal::layout::MainAxisDistribution};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,7 +257,7 @@ impl SidebarSurface {
             last_fallback_menu_targets: BTreeMap::new(),
             last_mode: ResponsiveWidthMode::Expanded,
             search_query: String::new(),
-            search_open: false,
+            search_open: true,
             renaming_session: None,
             archived_notice_target: None,
             last_connection_sig: None,
@@ -401,11 +401,40 @@ impl SidebarSurface {
         ]
     }
 
+    fn nav_container_inset() -> f32 {
+        proposal::metric("spacing", "space-nav-container-inset").unwrap_or(8.0)
+    }
+
+    fn nav_row_inset() -> f32 {
+        proposal::metric("spacing", "space-nav-row-inset").unwrap_or(8.0)
+    }
+
+    fn nav_group_gap() -> f32 {
+        proposal::metric("spacing", "space-nav-group-gap").unwrap_or(6.0)
+    }
+
+    fn nav_child_indent() -> f32 {
+        proposal::metric("size", "size-icon-standard").unwrap_or(16.0) + Spacing::Tight.value()
+    }
+
+    fn section_header_label(locale: crate::AgentLocale, group_by: SidebarGroupBy) -> &'static str {
+        match group_by {
+            SidebarGroupBy::Folder => locale.text("PROJECTS", "项目"),
+            SidebarGroupBy::Time | SidebarGroupBy::None => locale.text("THREADS", "对话"),
+            SidebarGroupBy::Activity => locale.text("STATUS", "状态"),
+            SidebarGroupBy::Endpoint => locale.text("ENDPOINTS", "端点"),
+        }
+    }
+
     pub fn build_content() -> Content {
         Self::new().content()
     }
 
     pub fn content(&self) -> Content {
+        let nav_container_inset = Self::nav_container_inset();
+        let nav_row_inset = Self::nav_row_inset();
+        let nav_group_gap = Self::nav_group_gap();
+
         let mut view_menu =
             MenuContent::new(self.locale.text("View options", "显示选项"), Vec::new())
                 .with_trigger_content(
@@ -429,40 +458,76 @@ impl SidebarSurface {
             ))
             .expect("valid sidebar view menu entries");
 
+        let new_label = self.locale.text("New thread", "新建对话");
+        let new_row = Content::new(
+            SIDEBAR_NEW_ROW_ID,
+            StackContent::horizontal(
+                Spacing::Tight.value(),
+                vec![
+                    plain_icon(SIDEBAR_NEW_ICON_ID, "tekes-new"),
+                    Content::new(SIDEBAR_NEW_LABEL_ID, label_text(new_label)),
+                    Content::new(SIDEBAR_NEW_SHORTCUT_ID, caption_text("⌘N")),
+                ],
+            )
+            .with_flexible_child(SIDEBAR_NEW_LABEL_ID),
+        );
+        let mut new_btn = Button::new(new_row)
+            .with_accessible_name(new_label)
+            .with_help(format!("{new_label} (⌘N)"));
+        new_btn.set_variant(ButtonVariant::Quiet);
+        new_btn.set_fill_width(true);
+        new_btn.set_content_alignment(MainAxisDistribution::Start);
+
+        let mut search_field = SearchFieldContent::new(
+            self.locale.text("Search threads", "搜索对话"),
+            &self.search_query,
+        );
+        search_field.set_placeholder(Some(
+            self.locale
+                .text("Search threads\u{2026}", "搜索对话…")
+                .to_owned(),
+        ));
+        let search_row = Content::new(
+            SIDEBAR_SEARCH_ROW_ID,
+            StackContent::horizontal(
+                Spacing::Tight.value(),
+                vec![
+                    Content::new(SIDEBAR_SEARCH_ID, search_field),
+                    Content::new(SIDEBAR_VIEW_MENU_ID, view_menu),
+                ],
+            )
+            .with_flexible_child(SIDEBAR_SEARCH_ID),
+        );
+
+        let top_bar = self.build_top_bar(Content::new(SIDEBAR_NEW_BTN_ID, new_btn), search_row);
+
         let open_project_btn = icon_button(
             SIDEBAR_OPEN_PROJECT_ICON_ID,
             "tekes-folder",
             self.locale.text("Open project", "打开项目"),
         );
-        let new_btn = icon_button(
-            SIDEBAR_NEW_ICON_ID,
-            "tekes-new",
-            self.locale.text("New thread", "新建对话"),
+        let projects_header = StackContent::horizontal(
+            Spacing::Tight.value(),
+            vec![
+                Content::new(
+                    SIDEBAR_PROJECTS_CAPTION_ID,
+                    caption_text(Self::section_header_label(
+                        self.locale,
+                        SidebarGroupBy::Folder,
+                    )),
+                ),
+                Content::new(SIDEBAR_OPEN_PROJECT_BTN_ID, open_project_btn),
+            ],
+        )
+        .with_flexible_child(SIDEBAR_PROJECTS_CAPTION_ID)
+        .into_content_with_padding(
+            SIDEBAR_PROJECTS_HEADER_ID,
+            Insets::new(4.0, nav_row_inset, 0.0, nav_row_inset),
         );
-        let search_toggle = icon_button(
-            SIDEBAR_SEARCH_ICON_ID,
-            "tekes-search",
-            self.locale.text("Search threads", "搜索对话"),
-        );
-
-        let top_actions = Content::new(
-            SIDEBAR_TOP_ACTIONS_ID,
-            StackContent::horizontal(
-                Spacing::Micro.value(),
-                vec![
-                    Content::new(SIDEBAR_VIEW_MENU_ID, view_menu),
-                    Content::new(SIDEBAR_OPEN_PROJECT_BTN_ID, open_project_btn),
-                    Content::new(SIDEBAR_NEW_BTN_ID, new_btn),
-                    Content::new(SIDEBAR_SEARCH_TOGGLE_BTN_ID, search_toggle),
-                ],
-            ),
-        );
-
-        let top_bar = self.build_top_bar(top_actions);
 
         let groups_stack = Content::new(
             SIDEBAR_GROUPS_STACK_ID,
-            StackContent::vertical(Spacing::Relaxed.value(), Vec::new()),
+            StackContent::vertical(nav_group_gap, Vec::new()),
         );
 
         let list_scroll = ScrollContent::new(ScrollArea::default(), groups_stack).scrollbar(true);
@@ -493,6 +558,7 @@ impl SidebarSurface {
             Spacing::Regular.value(),
             vec![
                 top_bar,
+                projects_header,
                 Content::new(SIDEBAR_LIST_SCROLL_ID, list_scroll),
                 Content::new(SIDEBAR_SETTINGS_BTN_ID, settings_btn),
                 context_menu,
@@ -500,7 +566,10 @@ impl SidebarSurface {
             ],
         )
         .with_flexible_child(SIDEBAR_LIST_SCROLL_ID)
-        .into_content_with_padding(SIDEBAR_ROOT_ID, Insets::new(12.0, 10.0, 12.0, 10.0))
+        .into_content_with_padding(
+            SIDEBAR_ROOT_ID,
+            Insets::new(8.0, nav_container_inset, 10.0, nav_container_inset),
+        )
         .with_surface("sidebar")
         .expect("valid sidebar surface")
     }
@@ -510,6 +579,7 @@ impl SidebarSurface {
             SIDEBAR_TOP_BAR_ID,
             SIDEBAR_SEARCH_SLOT_ID,
             SIDEBAR_SEARCH_STATUS_SLOT_ID,
+            SIDEBAR_PROJECTS_HEADER_ID,
             SIDEBAR_LIST_SCROLL_ID,
             SIDEBAR_PAGINATION_SLOT_ID,
             SIDEBAR_ARCHIVED_NOTICE_ROW_ID,
@@ -545,24 +615,24 @@ impl SidebarSurface {
         }
     }
 
-    fn build_top_bar(&self, top_actions: Content) -> Content {
+    fn build_top_bar(&self, new_btn: Content, search_row: Content) -> Content {
+        let mut children = Vec::with_capacity(3);
         if self.show_brand_header {
             let brand_label = self
                 .brand_name
                 .as_deref()
                 .unwrap_or_else(|| self.locale.text("Threads", "对话"));
-            StackContent::horizontal(
-                Spacing::Tight.value(),
-                vec![
-                    Content::new(SIDEBAR_BRAND_LABEL_ID, heading_text(brand_label)),
-                    top_actions,
-                ],
-            )
-            .into_content_with_distribution(SIDEBAR_TOP_BAR_ID, MainAxisDistribution::SpaceBetween)
-        } else {
-            StackContent::horizontal(Spacing::Tight.value(), vec![top_actions])
-                .into_content_with_distribution(SIDEBAR_TOP_BAR_ID, MainAxisDistribution::End)
+            children.push(Content::new(
+                SIDEBAR_BRAND_LABEL_ID,
+                heading_text(brand_label),
+            ));
         }
+        children.push(new_btn);
+        children.push(search_row);
+        Content::new(
+            SIDEBAR_TOP_BAR_ID,
+            StackContent::vertical(Spacing::Tight.value(), children),
+        )
     }
 
     fn sync_brand_header(&self, host: &mut ContentHost) {
@@ -585,13 +655,26 @@ impl SidebarSurface {
             }
             return;
         }
-        if self.show_brand_header != mounted_brand
-            && host.get(SIDEBAR_TOP_BAR_ID).is_some()
-            && let Ok(top_actions) = host.remove(SIDEBAR_TOP_ACTIONS_ID)
-        {
-            let _ = host.remove(SIDEBAR_TOP_BAR_ID);
-            let _ = host.insert(SIDEBAR_ROOT_ID, self.build_top_bar(top_actions));
-            Self::reorder_root_slots(host);
+        if self.show_brand_header && !mounted_brand {
+            if host
+                .insert(
+                    SIDEBAR_TOP_BAR_ID,
+                    Content::new(SIDEBAR_BRAND_LABEL_ID, heading_text(desired_label)),
+                )
+                .is_ok()
+            {
+                let order: Vec<ComponentId> = [
+                    SIDEBAR_BRAND_LABEL_ID,
+                    SIDEBAR_NEW_BTN_ID,
+                    SIDEBAR_SEARCH_ROW_ID,
+                ]
+                .into_iter()
+                .filter(|id| host.get(*id).is_some())
+                .collect();
+                let _ = host.reorder(SIDEBAR_TOP_BAR_ID, &order);
+            }
+        } else if !self.show_brand_header && mounted_brand {
+            let _ = host.remove(SIDEBAR_BRAND_LABEL_ID);
         }
     }
 
@@ -914,7 +997,7 @@ impl SidebarSurface {
         let top_row = StackContent::horizontal(Spacing::Tight.value(), top_children)
             .with_flexible_child(title_id);
         let left_indent = if is_folder_child && leading_icon.is_none() {
-            Insets::new(0.0, 0.0, 0.0, 22.0)
+            Insets::new(0.0, 0.0, 0.0, Self::nav_child_indent())
         } else {
             Insets::ZERO
         };
@@ -938,6 +1021,9 @@ impl SidebarSurface {
     }
 
     fn set_search_visible(&self, host: &mut ContentHost, visible: bool) {
+        if visible && host.get(SIDEBAR_SEARCH_ID).is_some() {
+            return;
+        }
         let is_mounted = host.get(SIDEBAR_SEARCH_ID).is_some();
         if visible && !is_mounted {
             let mut search = SearchFieldContent::new(
@@ -954,8 +1040,6 @@ impl SidebarSurface {
                 StackContent::vertical(0.0, vec![Content::new(SIDEBAR_SEARCH_ID, search)]),
             );
             Self::sync_optional_slot(host, SIDEBAR_SEARCH_SLOT_ID, Some(slot));
-        } else if !visible && (is_mounted || host.get(SIDEBAR_SEARCH_SLOT_ID).is_some()) {
-            Self::sync_optional_slot(host, SIDEBAR_SEARCH_SLOT_ID, None);
         }
     }
 
@@ -1540,6 +1624,15 @@ impl SidebarSurface {
 
         let show_search = self.search_open || !self.search_query.is_empty();
         self.set_search_visible(host, show_search);
+
+        let section_label = Self::section_header_label(self.locale, view_model.projection.group_by);
+        if let Some(caption) = host
+            .get_mut(SIDEBAR_PROJECTS_CAPTION_ID)
+            .and_then(|c| c.component_mut::<TextContent>())
+            && caption.text() != section_label
+        {
+            caption.set_text(section_label);
+        }
 
         let menu_state = (
             view_model.projection.group_by,
@@ -2352,9 +2445,6 @@ impl SidebarSurface {
                     SearchCommandKind::Clear => String::new(),
                 };
                 self.search_query = q.clone();
-                if q.is_empty() {
-                    self.search_open = false;
-                }
                 out.push(SidebarIntent::SearchChanged(q));
                 continue;
             }
@@ -2718,6 +2808,18 @@ mod tests {
         assert_eq!(brand, "Threads");
         assert!(!brand.contains("Tekes"));
 
+        for always_mounted in [
+            SIDEBAR_NEW_BTN_ID,
+            SIDEBAR_SEARCH_ID,
+            SIDEBAR_VIEW_MENU_ID,
+            SIDEBAR_OPEN_PROJECT_BTN_ID,
+        ] {
+            assert!(
+                host.get(always_mounted).is_some(),
+                "S1 control {always_mounted:?} must be mounted by default"
+            );
+        }
+
         let root = host
             .get(SIDEBAR_ROOT_ID)
             .and_then(|c| c.component::<StackContent>())
@@ -2737,8 +2839,7 @@ mod tests {
             );
         }
 
-        // Enabling search and connection banner mounts only those slots.
-        surface.set_search_visible(&mut host, true);
+        // Enabling connection banner mounts only that optional slot; search remains inline.
         let status = SidebarConnectionStatus {
             endpoint_id: "local".to_owned(),
             message: "unconfigured".to_owned(),
@@ -2750,7 +2851,6 @@ mod tests {
             .and_then(|c| c.component::<StackContent>())
             .expect("sidebar root stack");
         let root_ids: Vec<ComponentId> = root.children().iter().map(|c| c.id()).collect();
-        assert!(root_ids.contains(&SIDEBAR_SEARCH_SLOT_ID));
         assert!(root_ids.contains(&SIDEBAR_CONNECTION_SLOT_ID));
 
         let status_text = host

@@ -17,8 +17,9 @@ use tekes_ui_controls::{
         TreeContentNode, TreeDisplayUpdate, TreeIntentKind,
     },
     extended::{EmptyState, KeyedTreeNode, TreeDatasetKey, TreeNodeKey},
+    layout::Insets,
 };
-use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
+use tekes_ui_tokens::{Spacing, proposal, proposal::layout::MainAxisDistribution};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileTreeRowModel {
@@ -206,18 +207,21 @@ impl WorkspaceFilesSurface {
             .expect("valid files context menu"),
         );
 
-        Content::new(
+        let nav_container_inset =
+            proposal::metric("spacing", "space-nav-container-inset").unwrap_or(8.0);
+        StackContent::vertical(
+            Spacing::Regular.value(),
+            vec![
+                Content::new(FILES_SEARCH_ID, search),
+                header_row,
+                body_slot,
+                context_menu,
+            ],
+        )
+        .with_flexible_child(FILES_BODY_SLOT_ID)
+        .into_content_with_padding(
             FILES_ROOT_ID,
-            StackContent::vertical(
-                Spacing::Regular.value(),
-                vec![
-                    Content::new(FILES_SEARCH_ID, search),
-                    header_row,
-                    body_slot,
-                    context_menu,
-                ],
-            )
-            .with_flexible_child(FILES_BODY_SLOT_ID),
+            Insets::new(8.0, nav_container_inset, 8.0, nav_container_inset),
         )
         .with_surface("canvas")
         .expect("valid canvas surface")
