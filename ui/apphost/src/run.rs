@@ -61,6 +61,7 @@ impl ToolbarCacheKey {
 
 struct AgentRunAdapter {
     transcript: TranscriptSurface,
+    last_reply_fallback: Option<String>,
     preview: Option<tekes_agent_ui_bindings::HistoryPreview>,
     preview_renderer: Option<u64>,
     composer: ComposerSurface,
@@ -86,6 +87,7 @@ impl AgentRunAdapter {
     ) -> Self {
         Self {
             transcript: TranscriptSurface::localized(locale),
+            last_reply_fallback: None,
             preview: None,
             preview_renderer: None,
             composer: ComposerSurface::localized(locale),
@@ -305,6 +307,8 @@ impl AgentContainerAdapter for AgentRunAdapter {
     ) {
         workbench.pump_composer_requests();
         let Some(run) = workbench.run_binding() else {
+            self.transcript.set_a2ui_scope(None);
+            self.last_reply_fallback = None;
             return;
         };
         if let Some(addr) = run.take_pending_fork_navigation() {
@@ -312,6 +316,27 @@ impl AgentContainerAdapter for AgentRunAdapter {
         }
         let snapshot = composer_snapshot(&run, workbench);
         if !self.composer_only {
+            let fallback = run.a2ui_fallback_reason();
+            if self.last_reply_fallback != fallback {
+                if let Some(reason) = &fallback
+                    && workbench.navigation_notice().is_none()
+                {
+                    let label = workbench.locale().text(
+                        "Interactive replies unavailable for this session.",
+                        "此会话使用普通文字回复。",
+                    );
+                    workbench.set_navigation_notice(Some(format!("{label} {reason}")));
+                }
+                self.last_reply_fallback = fallback;
+            }
+            self.transcript
+                .set_a2ui_scope(run.a2ui_scope().filter(|(scope, _)| {
+                    snapshot
+                        .run
+                        .as_ref()
+                        .is_some_and(|visible| &visible.scope == scope)
+                        && workbench.panel_parent_is_current(scope)
+                }));
             self.preview = run.attachment_preview(&snapshot).filter(|_| {
                 snapshot
                     .run
@@ -493,6 +518,15 @@ impl AgentContainerAdapter for AgentRunAdapter {
         };
         if let Some(addr) = run.take_pending_fork_navigation() {
             workbench.select_session(addr);
+        }
+        // Nested ContentHosts can produce actions without a top-level record.
+        // Consume once and never redirect a delayed click to a new selection.
+        for (scope, epoch, key, json) in self.transcript.drain_a2ui_actions() {
+            if workbench.panel_parent_is_current(&scope)
+                && let Err(error) = run.submit_a2ui_action(&scope, epoch, &key, &json)
+            {
+                workbench.set_navigation_notice(Some(error.user_facing_message()));
+            }
         }
         self.transcript.sync_jump_pill(host);
         self.transcript.clear_expired_copy_confirmation(host);

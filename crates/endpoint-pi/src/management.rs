@@ -309,6 +309,7 @@ impl PiSessionEndpoint {
         manifest.sessions.insert(child.clone(), row);
         self.context.save(&manifest).await?;
         drop(manifest);
+        self.context.a2ui.block_session(&child);
         self.context.notify_row(&child).await;
         self.context.notify_workspaces().await;
         Ok(json!({"sessionId":child}))
@@ -325,6 +326,7 @@ impl PiSessionEndpoint {
         if let Some(rpc) = self.context.processes.lock().await.remove(id) {
             rpc.close();
         }
+        let _ = self.context.a2ui.revoke_and_block(id);
         // A scratch file is owned by this endpoint; adopted files can never be discarded.
         if row.file.exists() {
             tokio::fs::remove_file(&row.file).await.map_err(io_error)?;

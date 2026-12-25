@@ -9,6 +9,10 @@ use crate::ui_helpers::{
     AccentPanel, CONVERSATION_GUTTER, CenteredColumn, UserBubble, caption_text, card_panel,
     icon_button, label_text, plain_icon, secondary_icon_row, secondary_text,
 };
+mod a2ui_mount;
+#[cfg(test)]
+mod a2ui_tests;
+use a2ui_mount::*;
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -727,6 +731,7 @@ struct TurnRenderModel {
     reasoning_duration: Option<String>,
     tools: Vec<TurnToolModel>,
     assistant_markdown: String,
+    output_messages: Vec<TurnOutputMessage>,
     output_ended_at_ms: Option<i64>,
     error_text: Option<String>,
     info_text: Option<String>,
@@ -749,6 +754,7 @@ impl TurnRenderModel {
             && self.reasoning_parts == other.reasoning_parts
             && self.reasoning_duration == other.reasoning_duration
             && self.assistant_markdown == other.assistant_markdown
+            && self.output_messages == other.output_messages
             && self.output_ended_at_ms == other.output_ended_at_ms
             && self.error_text == other.error_text
             && self.info_text == other.info_text
@@ -817,6 +823,14 @@ impl TurnRenderModel {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MountedTurnSig {
+    turn: TurnRenderModel,
+    expanded: bool,
+    expanded_tools: BTreeSet<String>,
+    a2ui: Option<TurnA2uiSig>,
+}
+
 #[derive(Debug)]
 pub struct TranscriptSurface {
     attachment_targets: BTreeMap<ComponentId, AttachmentKey>,
@@ -828,17 +842,34 @@ pub struct TranscriptSurface {
     next_turn_slot: u64,
     next_tool_row_slot: u64,
     next_tool_id: u64,
+    next_body_part_id: u64,
+    next_a2ui_slot: u64,
     turn_key_to_slot: BTreeMap<String, u64>,
     tool_row_slots: BTreeMap<(String, String), u64>,
+    a2ui_block_slots: BTreeMap<String, u64>,
     doc_revisions: BTreeMap<String, u64>,
     seen_doc_keys: BTreeSet<String>,
     doc_version: Option<ReadingDocumentVersion>,
-    mounted_turn_sigs: BTreeMap<String, (TurnRenderModel, bool, BTreeSet<String>)>,
+    mounted_turn_sigs: BTreeMap<String, MountedTurnSig>,
     mounted_turn_order: Vec<String>,
     turn_toggle_ids: BTreeMap<String, ComponentId>,
     turn_chevron_ids: BTreeMap<String, ComponentId>,
     turn_rich_ids: BTreeMap<String, ComponentId>,
+    turn_all_rich_ids: BTreeMap<String, Vec<ComponentId>>,
     mounted_rich_ids: Vec<ComponentId>,
+    a2ui_scope: Option<(RunScope, u64)>,
+    active_a2ui_scope: Option<(RunScope, u64)>,
+    active_a2ui_interactive: bool,
+    a2ui_reset_generation: u64,
+    a2ui_surfaces: A2uiSurfaceStore,
+    pending_a2ui_actions: Vec<(RunScope, u64, String, String)>,
+    turn_a2ui_slots: BTreeMap<String, Vec<u64>>,
+    turn_a2ui_keys: BTreeMap<String, Vec<String>>,
+    turn_a2ui_interactive_ids: BTreeMap<String, Vec<ComponentId>>,
+    turn_a2ui_blocks: BTreeMap<String, Vec<(String, String)>>,
+    mounted_a2ui_blocks: Vec<(String, String)>,
+    mounted_a2ui_keys: BTreeSet<String>,
+    mounted_interactive_a2ui_ids: BTreeSet<ComponentId>,
     activity_toggle_targets: BTreeMap<ComponentId, String>,
     tool_toggle_targets: BTreeMap<ComponentId, (String, String)>,
     turn_tool_toggle_ids: BTreeMap<String, BTreeMap<String, ComponentId>>,
@@ -904,8 +935,11 @@ impl TranscriptSurface {
             next_turn_slot: 0,
             next_tool_row_slot: 0,
             next_tool_id: TRANSCRIPT_TOOL_DETAIL_BASE,
+            next_body_part_id: TRANSCRIPT_BODY_PART_BASE,
+            next_a2ui_slot: 0,
             turn_key_to_slot: BTreeMap::new(),
             tool_row_slots: BTreeMap::new(),
+            a2ui_block_slots: BTreeMap::new(),
             doc_revisions: BTreeMap::new(),
             seen_doc_keys: BTreeSet::new(),
             doc_version: None,
@@ -914,7 +948,21 @@ impl TranscriptSurface {
             turn_toggle_ids: BTreeMap::new(),
             turn_chevron_ids: BTreeMap::new(),
             turn_rich_ids: BTreeMap::new(),
+            turn_all_rich_ids: BTreeMap::new(),
             mounted_rich_ids: Vec::new(),
+            a2ui_scope: None,
+            active_a2ui_scope: None,
+            active_a2ui_interactive: false,
+            a2ui_reset_generation: 0,
+            a2ui_surfaces: A2uiSurfaceStore::new(),
+            pending_a2ui_actions: Vec::new(),
+            turn_a2ui_slots: BTreeMap::new(),
+            turn_a2ui_keys: BTreeMap::new(),
+            turn_a2ui_interactive_ids: BTreeMap::new(),
+            turn_a2ui_blocks: BTreeMap::new(),
+            mounted_a2ui_blocks: Vec::new(),
+            mounted_a2ui_keys: BTreeSet::new(),
+            mounted_interactive_a2ui_ids: BTreeSet::new(),
             activity_toggle_targets: BTreeMap::new(),
             tool_toggle_targets: BTreeMap::new(),
             turn_tool_toggle_ids: BTreeMap::new(),
@@ -983,6 +1031,138 @@ impl TranscriptSurface {
 
     pub fn set_feedback_eligible_turns(&mut self, eligible: Option<BTreeSet<String>>) {
         self.feedback_eligible_turns = eligible;
+    }
+
+    pub fn set_a2ui_scope(&mut self, scope: Option<(RunScope, u64)>) {
+        if self.a2ui_scope == scope {
+            return;
+        }
+        self.a2ui_scope = scope;
+        self.reset_a2ui_runtime();
+    }
+
+    pub fn drain_a2ui_actions(&mut self) -> Vec<(RunScope, u64, String, String)> {
+        if self.active_a2ui_scope.is_none()
+            || self.active_a2ui_scope != self.a2ui_scope
+            || !self.active_a2ui_interactive
+        {
+            self.pending_a2ui_actions.clear();
+            let _ = self.a2ui_surfaces.0.drain_actions();
+            return Vec::new();
+        }
+        self.harvest_pending_a2ui_actions();
+        std::mem::take(&mut self.pending_a2ui_actions)
+    }
+
+    fn reset_a2ui_runtime(&mut self) {
+        self.a2ui_surfaces.0.reset();
+        let _ = self.a2ui_surfaces.0.drain_actions();
+        self.active_a2ui_scope = None;
+        self.active_a2ui_interactive = false;
+        self.pending_a2ui_actions.clear();
+        self.mounted_a2ui_blocks.clear();
+        self.mounted_a2ui_keys.clear();
+        self.mounted_interactive_a2ui_ids.clear();
+        self.a2ui_reset_generation = self.a2ui_reset_generation.saturating_add(1);
+    }
+
+    fn harvest_pending_a2ui_actions(&mut self) {
+        let Some((scope, epoch)) = &self.active_a2ui_scope else {
+            let _ = self.a2ui_surfaces.0.drain_actions();
+            return;
+        };
+        if !self.active_a2ui_interactive {
+            let _ = self.a2ui_surfaces.0.drain_actions();
+            return;
+        }
+        for (key, json) in self.a2ui_surfaces.0.drain_actions() {
+            if self.mounted_a2ui_keys.contains(&key) {
+                self.pending_a2ui_actions
+                    .push((scope.clone(), *epoch, key, json));
+            }
+        }
+    }
+
+    fn slot_for_a2ui_block(&mut self, block_key: &str) -> u64 {
+        if let Some(&slot) = self.a2ui_block_slots.get(block_key) {
+            return slot;
+        }
+        let slot = self.next_a2ui_slot;
+        self.next_a2ui_slot = self.next_a2ui_slot.saturating_add(1);
+        self.a2ui_block_slots.insert(block_key.to_owned(), slot);
+        slot
+    }
+
+    fn alloc_body_part_id(&mut self) -> ComponentId {
+        let id = ComponentId(self.next_body_part_id);
+        self.next_body_part_id = self.next_body_part_id.saturating_add(1);
+        id
+    }
+
+    fn refresh_mounted_turn_indices(&mut self) {
+        self.mounted_rich_ids = self
+            .mounted_turn_order
+            .iter()
+            .flat_map(|k| {
+                self.turn_all_rich_ids
+                    .get(k)
+                    .into_iter()
+                    .flat_map(|ids| ids.iter().copied())
+            })
+            .collect();
+        self.mounted_a2ui_blocks = self
+            .mounted_turn_order
+            .iter()
+            .flat_map(|k| {
+                self.turn_a2ui_blocks
+                    .get(k)
+                    .into_iter()
+                    .flat_map(|blocks| blocks.iter().cloned())
+            })
+            .collect();
+        self.mounted_a2ui_keys = self
+            .mounted_turn_order
+            .iter()
+            .flat_map(|k| {
+                self.turn_a2ui_keys
+                    .get(k)
+                    .into_iter()
+                    .flat_map(|keys| keys.iter().cloned())
+            })
+            .collect();
+        self.mounted_interactive_a2ui_ids = self
+            .mounted_turn_order
+            .iter()
+            .flat_map(|k| {
+                self.turn_a2ui_interactive_ids
+                    .get(k)
+                    .into_iter()
+                    .flat_map(|ids| ids.iter().copied())
+            })
+            .collect();
+        self.pending_a2ui_actions
+            .retain(|(_, _, key, _)| self.mounted_a2ui_keys.contains(key));
+    }
+
+    #[cfg(test)]
+    fn a2ui_surface_ids_for_turn(&self, turn_key: &str) -> Vec<ComponentId> {
+        self.turn_a2ui_slots
+            .get(turn_key)
+            .into_iter()
+            .flat_map(|slots| {
+                slots.iter().map(|&slot| {
+                    ComponentId(TRANSCRIPT_A2UI_BLOCK_BASE + slot * TRANSCRIPT_A2UI_BLOCK_STRIDE)
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn a2ui_keys_for_turn(&self, turn_key: &str) -> Vec<String> {
+        self.turn_a2ui_keys
+            .get(turn_key)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn apply_turn_feedback_rating(
@@ -1276,12 +1456,11 @@ impl TranscriptSurface {
                 .entry(new_key.to_owned())
                 .or_insert(slot);
         }
-        if let Some(sig) = self.mounted_turn_sigs.remove(old_key) {
-            let (mut model, exp, exp_tools) = sig;
-            model.turn_key = new_key.to_owned();
+        if let Some(mut sig) = self.mounted_turn_sigs.remove(old_key) {
+            sig.turn.turn_key = new_key.to_owned();
             self.mounted_turn_sigs
                 .entry(new_key.to_owned())
-                .or_insert((model, exp, exp_tools));
+                .or_insert(sig);
         }
         for key in &mut self.mounted_turn_order {
             if key == old_key {
@@ -1298,6 +1477,22 @@ impl TranscriptSurface {
         }
         if let Some(rich_id) = self.turn_rich_ids.remove(old_key) {
             self.turn_rich_ids.insert(new_key.to_owned(), rich_id);
+        }
+        if let Some(rich_ids) = self.turn_all_rich_ids.remove(old_key) {
+            self.turn_all_rich_ids.insert(new_key.to_owned(), rich_ids);
+        }
+        if let Some(slots) = self.turn_a2ui_slots.remove(old_key) {
+            self.turn_a2ui_slots.insert(new_key.to_owned(), slots);
+        }
+        if let Some(keys) = self.turn_a2ui_keys.remove(old_key) {
+            self.turn_a2ui_keys.insert(new_key.to_owned(), keys);
+        }
+        if let Some(ids) = self.turn_a2ui_interactive_ids.remove(old_key) {
+            self.turn_a2ui_interactive_ids
+                .insert(new_key.to_owned(), ids);
+        }
+        if let Some(blocks) = self.turn_a2ui_blocks.remove(old_key) {
+            self.turn_a2ui_blocks.insert(new_key.to_owned(), blocks);
         }
         if let Some(tool_toggles) = self.turn_tool_toggle_ids.remove(old_key) {
             let mut moved = BTreeMap::new();
@@ -1381,6 +1576,11 @@ impl TranscriptSurface {
         }
         self.turn_feedback_controls.remove(turn_key);
         self.turn_rich_ids.remove(turn_key);
+        self.turn_all_rich_ids.remove(turn_key);
+        self.turn_a2ui_slots.remove(turn_key);
+        self.turn_a2ui_keys.remove(turn_key);
+        self.turn_a2ui_interactive_ids.remove(turn_key);
+        self.turn_a2ui_blocks.remove(turn_key);
     }
 
     fn build_tool_row_content(
@@ -1555,6 +1755,21 @@ impl TranscriptSurface {
             .get(turn_key)
             .is_some_and(|ids| ids.contains(&captured))
         {
+            return true;
+        }
+        if self
+            .turn_all_rich_ids
+            .get(turn_key)
+            .is_some_and(|ids| ids.contains(&captured))
+        {
+            return true;
+        }
+        if self.turn_a2ui_slots.get(turn_key).is_some_and(|slots| {
+            slots.iter().any(|&slot| {
+                let block_base = TRANSCRIPT_A2UI_BLOCK_BASE + slot * TRANSCRIPT_A2UI_BLOCK_STRIDE;
+                captured.0 >= block_base && captured.0 < block_base + TRANSCRIPT_A2UI_BLOCK_STRIDE
+            })
+        }) {
             return true;
         }
         if let Some(&slot) = self.turn_key_to_slot.get(turn_key) {
@@ -1749,11 +1964,140 @@ impl TranscriptSurface {
         let _ = host.reorder(detail_stack_id, &desired_detail_ids);
     }
 
+    fn build_assistant_body(
+        &mut self,
+        dest_key: &str,
+        turn: &TurnRenderModel,
+        base: u64,
+        parsed_body: Option<&ParsedTurnBody>,
+    ) -> Option<Content> {
+        let make_rich = |surface: &mut Self, id: ComponentId, markdown: &str, suffix: &str| {
+            surface.rich_doc_revision = surface.rich_doc_revision.saturating_add(1).max(1);
+            let doc = RichDocument::from_styled_markdown(markdown);
+            let rich = RichContent::new(
+                format!("turn-rich-{dest_key}-{}{suffix}", turn.turn_key),
+                surface.rich_doc_revision,
+                doc,
+            )
+            .expect("valid turn RichContent")
+            .with_markdown_preferences();
+            Content::new(id, rich)
+        };
+
+        let Some(parsed) = parsed_body.filter(|p| p.has_a2ui) else {
+            let markdown = match parsed_body {
+                Some(parsed) => parsed.single_markdown.as_deref()?,
+                None if !turn.assistant_markdown.is_empty() => turn.assistant_markdown.as_str(),
+                None => return None,
+            };
+            let rich_id = ComponentId(base + 16);
+            let content = make_rich(self, rich_id, markdown, "");
+            self.turn_rich_ids.insert(turn.turn_key.clone(), rich_id);
+            self.turn_all_rich_ids
+                .insert(turn.turn_key.clone(), vec![rich_id]);
+            return Some(content);
+        };
+
+        let mut body_parts = Vec::with_capacity(parsed.parts.len());
+        let mut all_rich_ids = Vec::new();
+        let mut a2ui_slots = Vec::new();
+        let mut a2ui_keys = Vec::new();
+        let mut a2ui_interactive_ids = Vec::new();
+        let mut a2ui_blocks = Vec::new();
+
+        for (part_idx, part) in parsed.parts.iter().enumerate() {
+            match part {
+                ParsedBodyPart::Markdown(md) => {
+                    let is_first = all_rich_ids.is_empty();
+                    let rich_id = if is_first {
+                        ComponentId(base + 16)
+                    } else {
+                        self.alloc_body_part_id()
+                    };
+                    let suffix = if is_first {
+                        String::new()
+                    } else {
+                        format!("-part-{part_idx}")
+                    };
+                    body_parts.push(make_rich(self, rich_id, md, &suffix));
+                    if is_first {
+                        self.turn_rich_ids.insert(turn.turn_key.clone(), rich_id);
+                    }
+                    all_rich_ids.push(rich_id);
+                }
+                ParsedBodyPart::A2ui {
+                    key,
+                    raw,
+                    interactive,
+                } => {
+                    let slot = self.slot_for_a2ui_block(key);
+                    let surface_id = ComponentId(
+                        TRANSCRIPT_A2UI_BLOCK_BASE + slot * TRANSCRIPT_A2UI_BLOCK_STRIDE,
+                    );
+                    match self
+                        .a2ui_surfaces
+                        .0
+                        .render(key, raw, surface_id, *interactive)
+                    {
+                        Ok(content) => {
+                            body_parts.push(content);
+                            a2ui_slots.push(slot);
+                            a2ui_keys.push(key.clone());
+                            if *interactive {
+                                a2ui_interactive_ids.push(surface_id);
+                            }
+                        }
+                        Err(err) => {
+                            let error_content =
+                                build_a2ui_error_content(self.locale, &err, raw, &mut || {
+                                    self.alloc_body_part_id()
+                                });
+                            body_parts.push(error_content);
+                        }
+                    }
+                    a2ui_blocks.push((key.clone(), raw.clone()));
+                }
+            }
+        }
+
+        if !all_rich_ids.is_empty() {
+            self.turn_all_rich_ids
+                .insert(turn.turn_key.clone(), all_rich_ids);
+        }
+        if !a2ui_slots.is_empty() {
+            self.turn_a2ui_slots
+                .insert(turn.turn_key.clone(), a2ui_slots);
+        }
+        if !a2ui_keys.is_empty() {
+            self.turn_a2ui_keys.insert(turn.turn_key.clone(), a2ui_keys);
+        }
+        if !a2ui_interactive_ids.is_empty() {
+            self.turn_a2ui_interactive_ids
+                .insert(turn.turn_key.clone(), a2ui_interactive_ids);
+        }
+        if !a2ui_blocks.is_empty() {
+            self.turn_a2ui_blocks
+                .insert(turn.turn_key.clone(), a2ui_blocks);
+        }
+
+        if body_parts.is_empty() {
+            None
+        } else if body_parts.len() == 1 {
+            body_parts.pop()
+        } else {
+            Some(Content::new(
+                ComponentId(base + 43),
+                StackContent::vertical(Spacing::Regular.value(), body_parts),
+            ))
+        }
+    }
+
     fn build_turn_content(
         &mut self,
         dest_key: &str,
         turn: &TurnRenderModel,
         expanded: bool,
+        parsed_body: Option<&ParsedTurnBody>,
     ) -> Content {
         let slot = self.slot_for_turn(&turn.turn_key);
         let base = TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE;
@@ -2042,23 +2386,12 @@ impl TranscriptSurface {
             }
         }
 
-        let mut assistant_rich: Option<Content> = None;
-        if !turn.assistant_markdown.is_empty() {
-            self.rich_doc_revision = self.rich_doc_revision.saturating_add(1).max(1);
-            let rich_id = ComponentId(base + 16);
-            let doc = RichDocument::from_styled_markdown(&turn.assistant_markdown);
-            let rich = RichContent::new(
-                format!("turn-rich-{dest_key}-{}", turn.turn_key),
-                self.rich_doc_revision,
-                doc,
-            )
-            .expect("valid turn RichContent")
-            .with_markdown_preferences();
-            self.turn_rich_ids.insert(turn.turn_key.clone(), rich_id);
+        let mut assistant_body: Option<Content> = None;
+        if let Some(body) = self.build_assistant_body(dest_key, turn, base, parsed_body) {
             if turn.is_settled_output {
-                assistant_rich = Some(Content::new(rich_id, rich));
+                assistant_body = Some(body);
             } else {
-                children.push(Content::new(rich_id, rich));
+                children.push(body);
             }
         }
 
@@ -2222,10 +2555,10 @@ impl TranscriptSurface {
                 row_id,
                 StackContent::horizontal(Spacing::Tight.value(), row_items),
             );
-            if let Some(rich_node) = assistant_rich {
+            if let Some(body_node) = assistant_body {
                 let wrap = Content::new(
                     ComponentId(base + 40),
-                    HoverRevealContent::new(rich_node, footnote_row, 2.0),
+                    HoverRevealContent::new(body_node, footnote_row, 2.0),
                 );
                 let insert_at = if turn.error_text.is_some() || turn.info_text.is_some() {
                     children.len().saturating_sub(1)
@@ -2745,9 +3078,49 @@ impl TranscriptSurface {
         }
 
         let reading_key = format!("transcript:{dest_key}:q:{}", self.search_query);
+        let auth_scope = authorized_a2ui_scope(self.a2ui_scope.as_ref(), snapshot);
+        let a2ui_interactive = auth_scope.is_some() && is_a2ui_interactive(snapshot);
+        let switched_doc = self.selected_key != reading_key || self.doc_version.is_none();
+
+        let mut parsed_bodies: BTreeMap<String, ParsedTurnBody> = BTreeMap::new();
+        let mut desired_a2ui_seq: Vec<(String, String)> = Vec::new();
+        if auth_scope.is_some() {
+            for turn in &turns {
+                let parsed =
+                    parse_turn_body(&turn.turn_key, &turn.output_messages, a2ui_interactive);
+                if parsed.has_a2ui {
+                    for part in &parsed.parts {
+                        if let ParsedBodyPart::A2ui { key, raw, .. } = part {
+                            desired_a2ui_seq.push((key.clone(), raw.clone()));
+                        }
+                    }
+                }
+                parsed_bodies.insert(turn.turn_key.clone(), parsed);
+            }
+        }
+
+        let auth_changed = self.active_a2ui_scope != auth_scope;
+        let interactivity_lost = self.active_a2ui_interactive && !a2ui_interactive;
+        let non_monotonic_a2ui = !switched_doc
+            && !auth_changed
+            && auth_scope.is_some()
+            && !is_monotonic_a2ui_sequence(&self.mounted_a2ui_blocks, &desired_a2ui_seq);
+        if switched_doc || auth_changed || interactivity_lost || non_monotonic_a2ui {
+            self.reset_a2ui_runtime();
+        } else if auth_scope.is_some() && a2ui_interactive {
+            self.harvest_pending_a2ui_actions();
+        }
+        let turn_a2ui_sig = auth_scope.as_ref().map(|(scope, epoch)| TurnA2uiSig {
+            scope: scope.clone(),
+            epoch: *epoch,
+            interactive: a2ui_interactive,
+            reset_generation: self.a2ui_reset_generation,
+        });
+        self.active_a2ui_scope = auth_scope.clone();
+        self.active_a2ui_interactive = a2ui_interactive;
 
         let mut desired_keys = Vec::with_capacity(turns.len());
-        let mut desired_sigs = BTreeMap::new();
+        let mut desired_sigs: BTreeMap<String, MountedTurnSig> = BTreeMap::new();
         let mut turn_ids = Vec::with_capacity(turns.len());
 
         for mut turn in turns {
@@ -2774,13 +3147,20 @@ impl TranscriptSurface {
                 .cloned()
                 .unwrap_or_default();
             desired_keys.push(turn.turn_key.clone());
-            desired_sigs.insert(turn.turn_key.clone(), (turn, expanded, expanded_tools));
+            desired_sigs.insert(
+                turn.turn_key.clone(),
+                MountedTurnSig {
+                    turn,
+                    expanded,
+                    expanded_tools,
+                    a2ui: turn_a2ui_sig.clone(),
+                },
+            );
             turn_ids.push(ComponentId(
                 TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE,
             ));
         }
 
-        let switched_doc = self.selected_key != reading_key || self.doc_version.is_none();
         if switched_doc {
             let stale_keys: Vec<String> = self
                 .mounted_turn_sigs
@@ -2796,9 +3176,16 @@ impl TranscriptSurface {
 
             let mut built_turns = Vec::with_capacity(desired_keys.len());
             for key in &desired_keys {
-                let (turn, expanded, _) = &desired_sigs[key];
-                built_turns.push(self.build_turn_content(dest_key, turn, *expanded));
+                let sig = &desired_sigs[key];
+                let parsed = parsed_bodies.get(key);
+                built_turns.push(self.build_turn_content(
+                    dest_key,
+                    &sig.turn,
+                    sig.expanded,
+                    parsed,
+                ));
             }
+            let _ = self.a2ui_surfaces.0.drain_actions();
             let rev = self.next_doc_revision(&reading_key);
             if let Ok((ver, ())) = host.set_scroll_reading_document(
                 TRANSCRIPT_SCROLL_ID,
@@ -2814,11 +3201,7 @@ impl TranscriptSurface {
                 self.last_dest_key = dest_key.to_owned();
                 self.mounted_turn_sigs = desired_sigs;
                 self.mounted_turn_order = desired_keys;
-                self.mounted_rich_ids = self
-                    .mounted_turn_order
-                    .iter()
-                    .filter_map(|k| self.turn_rich_ids.get(k).copied())
-                    .collect();
+                self.refresh_mounted_turn_indices();
                 if self.seen_doc_keys.insert(reading_key) {
                     Self::follow_latest(host);
                 }
@@ -2827,6 +3210,9 @@ impl TranscriptSurface {
         }
 
         let captured_id = host.pointer_capture().map(|(id, _)| id);
+        let focused_a2ui = host
+            .focused()
+            .filter(|id| self.mounted_interactive_a2ui_ids.contains(id));
         let following = Self::is_following_latest(host).unwrap_or(false);
 
         let removed_keys: Vec<String> = self
@@ -2848,9 +3234,14 @@ impl TranscriptSurface {
                 }
                 let turn_captured =
                     captured_id.is_some_and(|cid| self.turn_owns_captured_control(key, cid));
-                let (prev_turn, prev_expanded, prev_expanded_tools) = prev_sig;
-                let (next_turn, next_expanded, next_expanded_tools) = next_sig;
-                if !*prev_expanded && !*next_expanded && prev_turn.same_except_activity(next_turn) {
+                let same_a2ui_sig = prev_sig.a2ui == next_sig.a2ui;
+                let prev_turn = &prev_sig.turn;
+                let next_turn = &next_sig.turn;
+                if same_a2ui_sig
+                    && !prev_sig.expanded
+                    && !next_sig.expanded
+                    && prev_turn.same_except_activity(next_turn)
+                {
                     let prev_title = prev_turn.activity_title(self.locale);
                     let next_title = next_turn.activity_title(self.locale);
                     if !prev_title.is_empty() && !next_title.is_empty() {
@@ -2858,10 +3249,11 @@ impl TranscriptSurface {
                         continue;
                     }
                 }
-                if *prev_expanded
-                    && *next_expanded
+                if same_a2ui_sig
+                    && prev_sig.expanded
+                    && next_sig.expanded
                     && prev_turn.same_except_activity(next_turn)
-                    && prev_expanded_tools == next_expanded_tools
+                    && prev_sig.expanded_tools == next_sig.expanded_tools
                     && (!turn_captured || !following)
                 {
                     let prev_title = prev_turn.activity_title(self.locale);
@@ -2908,13 +3300,13 @@ impl TranscriptSurface {
                             key.clone(),
                             prev_turn.clone(),
                             next_turn.clone(),
-                            next_expanded_tools.clone(),
+                            next_sig.expanded_tools.clone(),
                             next_title,
                         ));
                         continue;
                     }
                 }
-                if turn_captured {
+                if turn_captured && same_a2ui_sig {
                     // Defer full turn rebuild until pointer capture releases so an active
                     // click/press is never cancelled by a mid-press tool/result/final arrival.
                     deferred_keys.insert(key.clone());
@@ -2977,10 +3369,10 @@ impl TranscriptSurface {
             }
         }
         for &idx in &changed_indices {
-            let (turn, _, _) = &desired_sigs[&desired_keys[idx]];
-            if self.mounted_turn_sigs.contains_key(&turn.turn_key) {
-                self.release_turn_metadata(&turn.turn_key);
-                let slot = self.slot_for_turn(&turn.turn_key);
+            let key = &desired_keys[idx];
+            if self.mounted_turn_sigs.contains_key(key) {
+                self.release_turn_metadata(key);
+                let slot = self.slot_for_turn(key);
                 remove_ids.push(ComponentId(
                     TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE,
                 ));
@@ -2988,9 +3380,17 @@ impl TranscriptSurface {
         }
         let mut insert_contents = Vec::with_capacity(changed_indices.len());
         for &idx in &changed_indices {
-            let (turn, expanded, _) = &desired_sigs[&desired_keys[idx]];
-            insert_contents.push(self.build_turn_content(dest_key, turn, *expanded));
+            let key = &desired_keys[idx];
+            let sig = &desired_sigs[key];
+            let parsed = parsed_bodies.get(key);
+            insert_contents.push(self.build_turn_content(
+                dest_key,
+                &sig.turn,
+                sig.expanded,
+                parsed,
+            ));
         }
+        let _ = self.a2ui_surfaces.0.drain_actions();
 
         let Some(expected) = self.doc_version.clone() else {
             return;
@@ -3017,11 +3417,13 @@ impl TranscriptSurface {
                 self.doc_version = Some(ver);
                 self.mounted_turn_sigs = next_mounted_sigs;
                 self.mounted_turn_order = desired_keys;
-                self.mounted_rich_ids = self
-                    .mounted_turn_order
-                    .iter()
-                    .filter_map(|k| self.turn_rich_ids.get(k).copied())
-                    .collect();
+                self.refresh_mounted_turn_indices();
+                if let Some(prev_focus) = focused_a2ui
+                    && host.focused().is_none()
+                    && self.mounted_interactive_a2ui_ids.contains(&prev_focus)
+                {
+                    let _ = host.focus_preserving_modality(Some(prev_focus));
+                }
             }
             Err(_) => {
                 // Recover from a stale reading token/document error instead of leaving UI frozen.
@@ -3029,11 +3431,21 @@ impl TranscriptSurface {
                 for key in stale_keys {
                     self.release_turn_metadata(&key);
                 }
+                if auth_scope.is_some() {
+                    self.a2ui_surfaces.0.reset();
+                }
                 let mut rebuilt = Vec::with_capacity(desired_keys.len());
                 for key in &desired_keys {
-                    let (turn, expanded, _) = &desired_sigs[key];
-                    rebuilt.push(self.build_turn_content(dest_key, turn, *expanded));
+                    let sig = &desired_sigs[key];
+                    let parsed = parsed_bodies.get(key);
+                    rebuilt.push(self.build_turn_content(
+                        dest_key,
+                        &sig.turn,
+                        sig.expanded,
+                        parsed,
+                    ));
                 }
+                let _ = self.a2ui_surfaces.0.drain_actions();
                 let fallback_rev = self.next_doc_revision(&reading_key);
                 if let Ok((ver, ())) = host.set_scroll_reading_document(
                     TRANSCRIPT_SCROLL_ID,
@@ -3047,11 +3459,7 @@ impl TranscriptSurface {
                     self.doc_version = Some(ver);
                     self.mounted_turn_sigs = desired_sigs;
                     self.mounted_turn_order = desired_keys;
-                    self.mounted_rich_ids = self
-                        .mounted_turn_order
-                        .iter()
-                        .filter_map(|k| self.turn_rich_ids.get(k).copied())
-                        .collect();
+                    self.refresh_mounted_turn_indices();
                 }
             }
         }
@@ -3937,6 +4345,8 @@ fn collect_turn_models(
         let mut fallback_turns = Vec::new();
         let mut current: Option<TurnRenderModel> = None;
         let mut idx = 0usize;
+        let mut seen_fallback_msg_keys = BTreeSet::new();
+        let mut fallback_msg_counter = 0usize;
         for item in &snapshot.transcript.items {
             if !item.is_visible {
                 continue;
@@ -3971,6 +4381,7 @@ fn collect_turn_models(
                         reasoning_duration: None,
                         tools: Vec::new(),
                         assistant_markdown: String::new(),
+                        output_messages: Vec::new(),
                         output_ended_at_ms: None,
                         error_text: None,
                         info_text: None,
@@ -3996,6 +4407,7 @@ fn collect_turn_models(
                             reasoning_duration: None,
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
+                            output_messages: Vec::new(),
                             output_ended_at_ms: None,
                             error_text: None,
                             info_text: None,
@@ -4023,6 +4435,7 @@ fn collect_turn_models(
                             reasoning_duration: None,
                             tools: Vec::new(),
                             assistant_markdown: String::new(),
+                            output_messages: Vec::new(),
                             output_ended_at_ms: None,
                             error_text: None,
                             info_text: None,
@@ -4045,6 +4458,32 @@ fn collect_turn_models(
                             entry.assistant_markdown.push_str("\n\n");
                         }
                         entry.assistant_markdown.push_str(&item.text);
+                        let base_key = if item.id.trim().is_empty() {
+                            format!("fallback-msg-{fallback_msg_counter}")
+                        } else {
+                            format!("fallback-item:{}", item.id)
+                        };
+                        let mut message_key = base_key.clone();
+                        let mut dup = 1usize;
+                        while !seen_fallback_msg_keys.insert(message_key.clone()) {
+                            message_key = format!("{base_key}#{dup}");
+                            dup += 1;
+                        }
+                        fallback_msg_counter = fallback_msg_counter.saturating_add(1);
+                        let allow_a2ui = item.kind == TranscriptItemKind::Assistant
+                            && item.is_visible
+                            && item.metadata["hidden"] != true;
+                        let aborted_or_errored = matches!(
+                            item.metadata["stopReason"].as_str(),
+                            Some("error" | "aborted")
+                        ) || item.failure_message().is_some();
+                        entry.output_messages.push(TurnOutputMessage {
+                            message_key,
+                            text: item.text.clone(),
+                            allow_a2ui,
+                            settled: !item.is_provisional && item.is_final,
+                            aborted_or_errored,
+                        });
                         if !item.is_provisional {
                             entry.output_ended_at_ms = item.time.and_then(timestamp_to_ms);
                             entry.is_settled_output = true;
@@ -4072,6 +4511,7 @@ fn collect_turn_models(
                 reasoning_duration: None,
                 tools: Vec::new(),
                 assistant_markdown: String::new(),
+                output_messages: Vec::new(),
                 output_ended_at_ms: None,
                 error_text: None,
                 info_text: Some(empty_msg),
@@ -4102,6 +4542,7 @@ fn collect_turn_models(
             reasoning_duration: None,
             tools: Vec::new(),
             assistant_markdown: String::new(),
+            output_messages: Vec::new(),
             output_ended_at_ms: None,
             error_text: Some(notice.item.text.clone()),
             info_text: None,
@@ -4205,12 +4646,37 @@ fn collect_turn_models(
             });
         }
 
+        let run_is_active = snapshot.run.as_ref().is_some_and(|r| {
+            matches!(r.phase, RunPhase::Running | RunPhase::WaitingForInput) && r.error.is_none()
+        });
+        let is_turn_running = waiting_turn == Some(section.id)
+            || ((run_is_active || snapshot.run.is_none())
+                && section
+                    .turn
+                    .is_some_and(|t| t.status == "running" && t.ended_at.is_none()));
+        let turn_failed = section
+            .turn
+            .is_some_and(|t| matches!(t.status.as_str(), "error" | "aborted"));
+        let last_assistant_idx = section
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| {
+                output.item.kind == TranscriptItemKind::Assistant
+                    && output.item.is_visible
+                    && output.item.metadata["hidden"] != true
+                    && !output.item.text.trim().is_empty()
+            })
+            .map(|(i, _)| i)
+            .next_back();
+
         let mut reasoning_parts = Vec::new();
         let mut assistant_chunks = Vec::new();
+        let mut output_messages = Vec::new();
         let mut error_chunks = Vec::new();
         let mut has_provisional = false;
         let mut last_settled_assistant_time: Option<f64> = None;
-        for output in &section.outputs {
+        for (output_idx, output) in section.outputs.iter().enumerate() {
             if output.item.is_provisional {
                 has_provisional = true;
             }
@@ -4231,6 +4697,25 @@ fn collect_turn_models(
                 if !output.item.is_provisional && output.item.time.is_some() {
                     last_settled_assistant_time = output.item.time;
                 }
+                let allow_a2ui = output.item.kind == TranscriptItemKind::Assistant
+                    && output.item.is_visible
+                    && output.item.metadata["hidden"] != true;
+                let stop_failed = matches!(
+                    output.item.metadata["stopReason"].as_str(),
+                    Some("error" | "aborted")
+                );
+                let aborted_or_errored =
+                    turn_failed || stop_failed || output.item.failure_message().is_some();
+                let is_last_assistant = last_assistant_idx == Some(output_idx);
+                let settled = !output.item.is_provisional
+                    && (output.item.is_final || !is_turn_running || !is_last_assistant);
+                output_messages.push(TurnOutputMessage {
+                    message_key: message_key_from_doc(output.key),
+                    text: output.item.text.clone(),
+                    allow_a2ui,
+                    settled,
+                    aborted_or_errored,
+                });
             }
         }
         let input_timestamp_ms = section
@@ -4294,14 +4779,6 @@ fn collect_turn_models(
             continue;
         }
 
-        let run_is_active = snapshot.run.as_ref().is_some_and(|r| {
-            matches!(r.phase, RunPhase::Running | RunPhase::WaitingForInput) && r.error.is_none()
-        });
-        let is_turn_running = waiting_turn == Some(section.id)
-            || ((run_is_active || snapshot.run.is_none())
-                && section
-                    .turn
-                    .is_some_and(|t| t.status == "running" && t.ended_at.is_none()));
         let reconciliation_ids: Vec<String> = section
             .inputs
             .iter()
@@ -4322,6 +4799,7 @@ fn collect_turn_models(
             reasoning_duration,
             tools,
             assistant_markdown,
+            output_messages,
             output_ended_at_ms,
             error_text,
             info_text: None,
@@ -4358,6 +4836,7 @@ fn collect_turn_models(
             reasoning_duration: None,
             tools: Vec::new(),
             assistant_markdown: String::new(),
+            output_messages: Vec::new(),
             output_ended_at_ms: None,
             error_text: None,
             info_text: Some(empty_msg),

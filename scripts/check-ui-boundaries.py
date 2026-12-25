@@ -128,6 +128,11 @@ EXPECTED_MEMBERS = ["components", "bindings", "apphost", "demo", "consumer"]
 
 EXPECTED_DEPS = {
     "components": {
+        # Only this native adapter may mount a verified reply. No dynamic UI
+        # or renderer dependency is permitted in headless crates or bindings.
+        "tekes-ui-a2ui",
+        "tekes-ui-dynamic",
+        "serde_json",
         "tekes-agent-contract",
         "tekes-agent-presentation",
         "tekes-ui-controls",

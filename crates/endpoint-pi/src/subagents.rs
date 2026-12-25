@@ -148,6 +148,7 @@ impl Context {
         self.save(&next).await?;
         *manifest = next;
         drop(manifest);
+        self.a2ui.block_session(&id);
         self.notify_row(&id).await;
         self.notify_workspaces().await;
         Ok(json!({"childSessionId":id,"sessionId":id}))

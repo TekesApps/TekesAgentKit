@@ -92,9 +92,22 @@ impl Rpc {
         session: Option<&Path>,
         permission_file: Option<&Path>,
     ) -> Result<Arc<Self>> {
+        Self::start_with_a2ui(config, cwd, session, permission_file, None).await
+    }
+    pub(crate) async fn start_with_a2ui(
+        config: &PiConfiguration,
+        cwd: &Path,
+        session: Option<&Path>,
+        permission_file: Option<&Path>,
+        a2ui: Option<&crate::a2ui::A2uiLaunch>,
+    ) -> Result<Arc<Self>> {
         require(
             session.is_none() || permission_file.is_some(),
             "Pi session launch requires its owned approval policy path",
+        )?;
+        require(
+            session.is_some() || a2ui.is_none(),
+            "Pi A2UI requires a bound session and cannot run with --no-session",
         )?;
         let control_token = uuid::Uuid::new_v4().to_string();
         let mut command = Command::new(&config.executable);
@@ -104,6 +117,9 @@ impl Rpc {
         command
             .arg("-e")
             .arg(config.data_root.join("agentkit-control.mjs"));
+        if let Some(a2ui) = a2ui {
+            command.arg("-e").arg(&a2ui.extension_path);
+        }
         command
             .arg("--session-dir")
             .arg(config.data_root.join("sessions"));
@@ -118,10 +134,17 @@ impl Rpc {
         command
             .current_dir(cwd)
             .env_clear()
-            .envs(&config.environment)
+            .envs(
+                config
+                    .environment
+                    .iter()
+                    .filter(|(key, _)| !crate::a2ui::is_reserved_env_key(key)),
+            )
             // This is an AgentKit-owned, session-scoped authority. A host-wide
             // environment setting must never select another session's policy.
             .env_remove("AGENTKIT_PERMISSION_FILE")
+            .env_remove(crate::a2ui::BINDING_FILE_ENV)
+            .env_remove(crate::a2ui::TOKEN_ENV)
             .env("PI_CODING_AGENT_DIR", config.data_root.join("agent"))
             .env("AGENTKIT_CONTROL_TOKEN", &control_token)
             .stdin(std::process::Stdio::piped())
@@ -130,6 +153,11 @@ impl Rpc {
             .kill_on_drop(true);
         if let Some(permission_file) = permission_file {
             command.env("AGENTKIT_PERMISSION_FILE", permission_file);
+        }
+        if let Some(a2ui) = a2ui {
+            command
+                .env(crate::a2ui::BINDING_FILE_ENV, &a2ui.binding_file)
+                .env(crate::a2ui::TOKEN_ENV, &control_token);
         }
         let mut child = command
             .spawn()
@@ -249,6 +277,9 @@ impl Rpc {
                 .as_str()
                 .is_some_and(|s| s.starts_with("subagents.")))
         .then_some(value)
+    }
+    pub(crate) fn a2ui_notice(&self, event: &Value) -> Option<crate::a2ui::A2uiObservation> {
+        crate::a2ui::parse_notice(event, &self.control_token)
     }
     pub(crate) fn alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
@@ -753,5 +784,120 @@ mod tests {
         assert!(matches!(request.await.unwrap(), Err(Error::Disconnected)));
         wait_for_pending(&actor, 0).await;
         actor.task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a2ui_launch_orders_extensions_strips_ambient_env_and_rejects_no_session() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("agentkit-rpc-a2ui-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let executable = root.join("fake-pi");
+        tokio::fs::write(
+            &executable,
+            "#!/bin/sh\n{\nprintf 'ARGS=%s\\n' \"$*\"\nprintf 'BINDING=%s\\n' \"$AGENTKIT_A2UI_BINDING_FILE\"\nprintf 'TOKEN_SET=%s\\n' \"${AGENTKIT_A2UI_TOKEN:+yes}\"\nprintf 'CONTROL_SET=%s\\n' \"${AGENTKIT_CONTROL_TOKEN:+yes}\"\n} > \"$AGENTKIT_CAPTURE\"\nexec /bin/sleep 5\n",
+        )
+        .await
+        .unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+
+        let capture = root.join("captured.txt");
+        let user_ext = root.join("user-ext.mjs");
+        let a2ui_ext = root.join("data/agentkit-a2ui.mjs");
+        let binding_file = root.join("data/a2ui-runtime/s1.json");
+        let mut config = PiConfiguration::new(executable, root.join("data"));
+        config.extensions.push(user_ext.clone());
+        config.environment.insert(
+            "AGENTKIT_A2UI_BINDING_FILE".into(),
+            "/ambient/override.json".into(),
+        );
+        config
+            .environment
+            .insert("AGENTKIT_A2UI_TOKEN".into(), "ambient-token".into());
+        config
+            .environment
+            .insert("AGENTKIT_CAPTURE".into(), capture.display().to_string());
+
+        let launch = crate::a2ui::A2uiLaunch {
+            extension_path: a2ui_ext.clone(),
+            binding_file: binding_file.clone(),
+        };
+        assert!(
+            Rpc::start_with_a2ui(&config, &root, None, None, Some(&launch))
+                .await
+                .is_err(),
+            "A2UI launch must reject --no-session"
+        );
+
+        let session_file = root.join("session.jsonl");
+        let policy_file = root.join("owned.json");
+        let rpc = Rpc::start_with_a2ui(
+            &config,
+            &root,
+            Some(&session_file),
+            Some(&policy_file),
+            Some(&launch),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tokio::fs::read_to_string(&capture)
+                    .await
+                    .is_ok_and(|text| text.contains("CONTROL_SET=yes"))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fake Pi captured A2UI launch args and env");
+        let captured = tokio::fs::read_to_string(&capture).await.unwrap();
+        rpc.close();
+
+        let control_pos = captured.find("-e ").unwrap();
+        let a2ui_pos = captured
+            .find(&format!("-e {}", a2ui_ext.display()))
+            .expect("explicit -e agentkit-a2ui.mjs");
+        let user_pos = captured
+            .find(&format!("-e {}", user_ext.display()))
+            .expect("explicit -e user-ext.mjs");
+        assert!(captured.contains("--no-extensions"));
+        assert!(control_pos < a2ui_pos && a2ui_pos < user_pos);
+        assert!(captured.contains(&format!("BINDING={}", binding_file.display())));
+        assert!(captured.contains("TOKEN_SET=yes"));
+        assert!(!captured.contains("/ambient/override.json"));
+        assert!(!captured.contains("ambient-token"));
+
+        let capture_plain = root.join("captured-plain.txt");
+        config.environment.insert(
+            "AGENTKIT_CAPTURE".into(),
+            capture_plain.display().to_string(),
+        );
+        let plain = Rpc::start(&config, &root, None, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tokio::fs::read_to_string(&capture_plain)
+                    .await
+                    .is_ok_and(|text| text.contains("CONTROL_SET=yes"))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fake Pi captured plain launch args and env");
+        let captured_plain = tokio::fs::read_to_string(&capture_plain).await.unwrap();
+        plain.close();
+        assert!(!captured_plain.contains("agentkit-a2ui.mjs"));
+        assert!(captured_plain.contains("BINDING=\n"));
+        assert!(captured_plain.contains("TOKEN_SET=\n"));
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }

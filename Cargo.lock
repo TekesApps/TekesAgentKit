@@ -1449,6 +1449,7 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 
@@ -1462,6 +1463,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tekes-agent-contract",
  "tekes-agent-session",
  "tokio",

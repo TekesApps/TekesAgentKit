@@ -1,6 +1,7 @@
 //! UI-friendly bindings over `SessionRuntime`, `RunController`, `ActionablePrompt`,
 //! `SummaryFacts`, and Sidebar session inventory/preferences.
 
+mod a2ui;
 pub mod shortcuts;
 use crate::UiWakeNotifier;
 use serde::{Deserialize, Serialize};
@@ -419,6 +420,7 @@ struct RunUiState {
     feedback_loaded: BTreeMap<String, u64>,
     next_feedback_op_id: u64,
     pending_fork_navigation: Option<SessionAddress>,
+    a2ui: a2ui::A2uiState,
     revision: u64,
 }
 
@@ -774,8 +776,12 @@ struct NewThreadSubmissionPreparation {
     skip_initial_model_select: bool,
     runtime: Arc<SessionRuntime>,
     ui: Arc<Mutex<RunUiState>>,
+    wake: Arc<dyn UiWakeNotifier>,
     cwd: String,
     default_controls: SessionControlState,
+    a2ui_start_epoch: u64,
+    a2ui_config: a2ui::A2uiConfigSnapshot,
+    a2ui_kernel_prompt_applied: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -789,11 +795,11 @@ impl SubmissionPreparation for NewThreadSubmissionPreparation {
         self.staging.follow_creation(ticket.destination(), scope);
         let lease = self.runtime.acquire_history(&scope.session_id).await?;
         let epoch = runtime.inspect(|s| s.connection_epoch);
+        let is_selected = current_selected_session_id(&self.controller).as_deref()
+            == Some(scope.session_id.as_str());
         let old_lease = {
             let mut guard = self.ui.lock().expect("run ui lock");
-            if current_selected_session_id(&self.controller).as_deref()
-                != Some(scope.session_id.as_str())
-            {
+            if !is_selected {
                 None
             } else {
                 guard.active_draft_target = None;
@@ -815,6 +821,21 @@ impl SubmissionPreparation for NewThreadSubmissionPreparation {
             }
         };
         drop(old_lease);
+        if is_selected {
+            let prompt_applied = self
+                .a2ui_kernel_prompt_applied
+                .load(std::sync::atomic::Ordering::Acquire);
+            a2ui::authorize_created_foreground_session(
+                runtime,
+                &self.controller,
+                &self.ui,
+                self.wake.as_ref(),
+                scope,
+                self.a2ui_start_epoch,
+                &self.a2ui_config,
+                prompt_applied,
+            );
+        }
         if self.skip_initial_model_select {
             let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
             if caps.supports("approvals.select")
@@ -855,14 +876,22 @@ pub struct RunWorkbenchBinding {
 impl Drop for RunWorkbenchBinding {
     fn drop(&mut self) {
         self._watcher.abort();
-        let old_lease = self.ui.lock().ok().and_then(|mut guard| {
-            guard.dropped = true;
-            guard.desired_history_session = None;
-            guard.history_acquire_attempted = None;
-            guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
-            guard.history_lease.take()
-        });
+        let (old_lease, a2ui_revoke) = self
+            .ui
+            .lock()
+            .ok()
+            .map(|mut guard| {
+                guard.dropped = true;
+                guard.desired_history_session = None;
+                guard.history_acquire_attempted = None;
+                guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
+                let old_lease = guard.history_lease.take();
+                let a2ui_revoke = guard.a2ui.revoke_all_on_drop_locked();
+                (old_lease, a2ui_revoke)
+            })
+            .unwrap_or((None, None));
         drop(old_lease);
+        a2ui::invoke_revoke(a2ui_revoke);
     }
 }
 
@@ -946,6 +975,7 @@ impl RunWorkbenchBinding {
             feedback_loaded: BTreeMap::new(),
             next_feedback_op_id: 0,
             pending_fork_navigation: None,
+            a2ui: a2ui::A2uiState::default(),
             revision: 1,
         }));
         let selection_publish = Arc::new(Mutex::new(()));
@@ -961,6 +991,15 @@ impl RunWorkbenchBinding {
                 tokio::select! {
                     changed = run_rx.changed() => {
                         if changed.is_err() {
+                            break;
+                        }
+                        if let Some(ui_strong) = ui_weak.upgrade() {
+                            a2ui::reconcile_a2ui_authorization(
+                                &runtime_w,
+                                &controller_w,
+                                &ui_strong,
+                            );
+                        } else {
                             break;
                         }
                         wake_clone.wake();
@@ -991,6 +1030,11 @@ impl RunWorkbenchBinding {
                             );
                             sync_default_cwd_from_active_summary(&runtime_w, &ui_strong);
                             reconcile_preset_catalog_epoch(&runtime_w, &ui_strong);
+                            a2ui::reconcile_a2ui_authorization(
+                                &runtime_w,
+                                &controller_w,
+                                &ui_strong,
+                            );
                         } else {
                             break;
                         }
@@ -1798,7 +1842,10 @@ impl RunWorkbenchBinding {
     }
 
     pub fn clear_error(&self) {
-        self.ui.lock().expect("run ui lock").last_error = None;
+        let mut guard = self.ui.lock().expect("run ui lock");
+        guard.last_error = None;
+        guard.a2ui.last_fallback_reason = None;
+        drop(guard);
         self.bump_ui();
     }
 
@@ -1812,7 +1859,8 @@ impl RunWorkbenchBinding {
     }
 
     /// Returns the active error to display for `session_id`: session-scoped failures
-    /// first, falling back to endpoint-level failures (`last_error`).
+    /// first, falling back to endpoint-level failures (`last_error`), then any active
+    /// A2UI session-opening fallback notice.
     pub fn error_for_session(&self, session_id: Option<&str>) -> Option<String> {
         let guard = self.ui.lock().expect("run ui lock");
         session_id
@@ -1823,6 +1871,13 @@ impl RunWorkbenchBinding {
                     .map(|entry| entry.message.clone())
             })
             .or_else(|| guard.last_error.clone())
+            .or_else(|| {
+                guard
+                    .a2ui
+                    .last_fallback_reason
+                    .as_deref()
+                    .map(|reason| format!("A2UI disabled for this session: {reason}"))
+            })
     }
 
     pub fn clear_session_error(&self, session_id: &str) {
@@ -1945,7 +2000,13 @@ impl RunWorkbenchBinding {
             return Err(err);
         }
         drop(pub_guard);
+        let a2ui_revoke = {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            guard.a2ui.last_fallback_reason = None;
+            guard.a2ui.take_revoke_locked()
+        };
         drop(prev_lease);
+        a2ui::invoke_revoke(a2ui_revoke);
         reconcile_uncertain_cancels(&self.runtime, &self.ui);
         self.wake.wake();
         Ok(())
@@ -2088,7 +2149,7 @@ impl RunWorkbenchBinding {
             endpoint_id: target.endpoint_id.clone(),
             workspace_id: target.workspace_id.clone(),
         };
-        let old_lease = {
+        let (old_lease, a2ui_revoke) = {
             let mut guard = self.ui.lock().expect("run ui lock");
             if guard.dropped {
                 return;
@@ -2098,15 +2159,18 @@ impl RunWorkbenchBinding {
             guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
             guard.published_lease_generation = guard.history_lease_generation;
             let prev = guard.history_lease.take();
+            guard.a2ui.last_fallback_reason = None;
+            let a2ui_revoke = guard.a2ui.take_revoke_locked();
             guard.active_draft_target = Some(target.clone());
             if !target.cwd.trim().is_empty() {
                 guard.default_cwd = target.cwd.clone();
             }
             guard.restore_draft_approval();
             guard.revision = guard.revision.saturating_add(1);
-            prev
+            (prev, a2ui_revoke)
         };
         drop(old_lease);
+        a2ui::invoke_revoke(a2ui_revoke);
         let pub_guard = self
             .selection_publish
             .lock()
@@ -2516,7 +2580,7 @@ impl RunWorkbenchBinding {
     /// `SessionRuntime` becomes `Ready`.
     pub fn select_session(&self, session_id: &str) {
         let resolved_cwd = self.session_cwd(session_id);
-        let (need_acquire, old_lease) = {
+        let (need_acquire, old_lease, a2ui_revoke) = {
             let mut guard = self.ui.lock().expect("run ui lock");
             if guard.dropped {
                 return;
@@ -2529,6 +2593,7 @@ impl RunWorkbenchBinding {
             if let Some(cwd) = resolved_cwd {
                 guard.default_cwd = cwd;
             }
+            let switching_session = guard.desired_history_session.as_deref() != Some(session_id);
             guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
             guard.desired_history_session = Some(session_id.to_owned());
             guard.history_acquire_attempted = None;
@@ -2542,9 +2607,14 @@ impl RunWorkbenchBinding {
             } else {
                 guard.history_lease.take()
             };
-            (!same_lease, old_lease)
+            if switching_session {
+                guard.a2ui.last_fallback_reason = None;
+            }
+            let a2ui_revoke = guard.a2ui.revoke_if_session_differs_locked(session_id);
+            (!same_lease, old_lease, a2ui_revoke)
         };
         drop(old_lease);
+        a2ui::invoke_revoke(a2ui_revoke);
         let pub_guard = self
             .selection_publish
             .lock()
@@ -2579,6 +2649,7 @@ impl RunWorkbenchBinding {
         let ui = Arc::clone(&self.ui);
         let selection_publish = Arc::clone(&self.selection_publish);
         let wake = Arc::clone(&self.wake);
+        let harness_kind = self.harness_kind();
         let cwd = cwd.to_owned();
         self.handle.spawn(async move {
             match create_session_async(
@@ -2587,6 +2658,7 @@ impl RunWorkbenchBinding {
                 Arc::clone(&ui),
                 selection_publish,
                 Arc::clone(&wake),
+                harness_kind,
                 cwd,
             )
             .await
@@ -2616,6 +2688,7 @@ impl RunWorkbenchBinding {
         let ui = Arc::clone(&self.ui);
         let selection_publish = Arc::clone(&self.selection_publish);
         let wake = Arc::clone(&self.wake);
+        let harness_kind = self.harness_kind();
         let cwd = cwd.to_owned();
         self.handle.block_on(create_session_async(
             runtime,
@@ -2623,6 +2696,7 @@ impl RunWorkbenchBinding {
             ui,
             selection_publish,
             wake,
+            harness_kind,
             cwd,
         ))
     }
@@ -2835,7 +2909,7 @@ impl RunWorkbenchBinding {
                 endpoint_id: _,
                 workspace_id,
             } => {
-                let (target_cwd, live_tools, default_controls_snap, preset_resolution) = {
+                let (target_cwd, live_tools, default_controls_snap, preset_resolution, a2ui_config) = {
                     let guard = self.ui.lock().expect("run ui lock");
                     let cwd = guard
                         .active_draft_target
@@ -2849,6 +2923,7 @@ impl RunWorkbenchBinding {
                         guard.live_kernel_tools,
                         guard.default_controls.clone(),
                         resolved_preset,
+                        guard.a2ui.snapshot_config(),
                     )
                 };
                 let submission = match preset_resolution {
@@ -2896,6 +2971,10 @@ impl RunWorkbenchBinding {
                     preset,
                     execution,
                 };
+                let a2ui_start_epoch = snap.connection_epoch;
+                let a2ui_harness_kind = self.harness_kind();
+                let a2ui_kernel_prompt_applied =
+                    Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let new_prep = NewThreadSubmissionPreparation {
                     staging: self.staging.clone(),
                     controller: Arc::clone(&controller),
@@ -2903,18 +2982,34 @@ impl RunWorkbenchBinding {
                     skip_initial_model_select,
                     runtime: Arc::clone(&runtime),
                     ui: Arc::clone(&ui),
+                    wake: Arc::clone(&wake),
                     cwd: target_cwd,
                     default_controls: default_controls_snap,
+                    a2ui_start_epoch,
+                    a2ui_config: a2ui_config.clone(),
+                    a2ui_kernel_prompt_applied: Arc::clone(&a2ui_kernel_prompt_applied),
                 };
                 let controller_ref = Arc::clone(&controller);
                 let runtime_ref = Arc::clone(&runtime);
                 let ui_ref = Arc::clone(&ui);
                 let wake_ref = Arc::clone(&wake);
                 self.handle.spawn(async move {
+                    let (effective_create_req, prompt_applied) =
+                        a2ui::prepare_create_request_for_a2ui(
+                            &runtime,
+                            &ui,
+                            &a2ui_harness_kind,
+                            a2ui_start_epoch,
+                            &a2ui_config,
+                            create_req,
+                        )
+                        .await;
+                    a2ui_kernel_prompt_applied
+                        .store(prompt_applied, std::sync::atomic::Ordering::Release);
                     let outcome = crate::attachments::dispatch(
                         &controller,
                         ticket,
-                        Some(create_req),
+                        Some(effective_create_req),
                         &new_prep,
                         batch.as_ref(),
                     )
@@ -3478,7 +3573,7 @@ impl RunWorkbenchBinding {
                         });
                     let mut hints_to_save = Vec::new();
                     let mut hint_to_remove: Option<(String, String)> = None;
-                    let (hint_store, retired_lease) = {
+                    let (hint_store, retired_lease, a2ui_revoke) = {
                         let mut guard = ui.lock().expect("run ui lock");
                         guard.uncertain_archives.remove(&sid);
                         let is_latest =
@@ -3543,6 +3638,11 @@ impl RunWorkbenchBinding {
                                 start_error_seq,
                             );
                         }
+                        let a2ui_revoke = if target == ArchiveTargetState::Archived {
+                            guard.a2ui.revoke_if_session_matches_locked(&sid)
+                        } else {
+                            None
+                        };
                         let lease = if target == ArchiveTargetState::Archived
                             && guard
                                 .history_lease
@@ -3558,9 +3658,10 @@ impl RunWorkbenchBinding {
                             None
                         };
                         guard.revision = guard.revision.saturating_add(1);
-                        (guard.archived_hint_store.clone(), lease)
+                        (guard.archived_hint_store.clone(), lease, a2ui_revoke)
                     };
                     drop(retired_lease);
+                    a2ui::invoke_revoke(a2ui_revoke);
                     persist_archive_hints(hint_store.as_deref(), hints_to_save, hint_to_remove);
                 }
                 Err(err) => {
@@ -3590,7 +3691,7 @@ impl RunWorkbenchBinding {
                     };
                     let mut hints_to_save = Vec::new();
                     let mut hint_to_remove: Option<(String, String)> = None;
-                    let (hint_store, retired_lease) = {
+                    let (hint_store, retired_lease, a2ui_revoke) = {
                         let mut guard = ui.lock().expect("run ui lock");
                         let is_latest =
                             finish_sidebar_op(&mut guard.archive_op_tracking, &sid, op_id);
@@ -3630,13 +3731,18 @@ impl RunWorkbenchBinding {
                                     start_error_seq,
                                 );
                             }
+                            let a2ui_revoke = if target == ArchiveTargetState::Archived {
+                                guard.a2ui.revoke_if_session_matches_locked(&sid)
+                            } else {
+                                None
+                            };
                             let lease = if target == ArchiveTargetState::Archived {
                                 retire_session_history_lease_locked(&mut guard, &sid)
                             } else {
                                 None
                             };
                             guard.revision = guard.revision.saturating_add(1);
-                            (guard.archived_hint_store.clone(), lease)
+                            (guard.archived_hint_store.clone(), lease, a2ui_revoke)
                         } else if is_latest {
                             if is_uncertain {
                                 let uncertain = UncertainArchive {
@@ -3671,15 +3777,16 @@ impl RunWorkbenchBinding {
                                     Some(format!("{prefix}: {err}")),
                                 );
                             }
-                            (None, None)
+                            (None, None, None)
                         } else {
                             if changed {
                                 guard.revision = guard.revision.saturating_add(1);
                             }
-                            (None, None)
+                            (None, None, None)
                         }
                     };
                     drop(retired_lease);
+                    a2ui::invoke_revoke(a2ui_revoke);
                     persist_archive_hints(hint_store.as_deref(), hints_to_save, hint_to_remove);
                     if is_uncertain && !already_confirmed {
                         reconcile_uncertain_archives(&runtime, &ui);
@@ -5440,6 +5547,7 @@ fn reconcile_uncertain_archives(runtime: &SessionRuntime, ui: &Mutex<RunUiState>
         return false;
     }
     let mut retired_leases = Vec::new();
+    let mut a2ui_revokes = Vec::new();
     let mut hints_to_save = Vec::new();
     let mut hint_to_remove: Option<(String, String)> = None;
     let mut changed = false;
@@ -5465,6 +5573,9 @@ fn reconcile_uncertain_archives(runtime: &SessionRuntime, ui: &Mutex<RunUiState>
                             current_epoch,
                             !present || auth_archived,
                         ));
+                        if let Some(revoke) = guard.a2ui.revoke_if_session_matches_locked(&sid) {
+                            a2ui_revokes.push(revoke);
+                        }
                         if let Some(lease) = retire_session_history_lease_locked(&mut guard, &sid) {
                             retired_leases.push(lease);
                         }
@@ -5486,6 +5597,9 @@ fn reconcile_uncertain_archives(runtime: &SessionRuntime, ui: &Mutex<RunUiState>
         changed.then(|| guard.archived_hint_store.clone()).flatten()
     };
     drop(retired_leases);
+    for revoke in a2ui_revokes {
+        a2ui::invoke_revoke(Some(revoke));
+    }
     persist_archive_hints(hint_store.as_deref(), hints_to_save, hint_to_remove);
     changed
 }
@@ -5843,6 +5957,11 @@ fn locked_preset_title_for_summary(
                     .filter_map(|layer| {
                         let kind = layer.get("kind").and_then(Value::as_str)?;
                         let id = layer.get("id").and_then(Value::as_str)?;
+                        if kind == "inline"
+                            && id == tekes_agent_contract::a2ui::KERNEL_A2UI_LAYER_ID
+                        {
+                            return None;
+                        }
                         Some((kind, id))
                     })
                     .collect()
@@ -5866,6 +5985,11 @@ fn locked_preset_title_for_summary(
         if let Some(arr) = preset.get("layers").and_then(Value::as_array) {
             for layer in arr {
                 if layer.get("kind").and_then(Value::as_str) == Some("inline") {
+                    if layer.get("id").and_then(Value::as_str)
+                        == Some(tekes_agent_contract::a2ui::KERNEL_A2UI_LAYER_ID)
+                    {
+                        continue;
+                    }
                     if let Some(ident) = layer
                         .get("identity")
                         .and_then(Value::as_str)
@@ -6036,36 +6160,79 @@ async fn create_session_async(
     ui: Arc<Mutex<RunUiState>>,
     selection_publish: Arc<Mutex<()>>,
     wake: Arc<dyn UiWakeNotifier>,
+    harness_kind: String,
     cwd: String,
 ) -> Result<String> {
-    let (endpoint_id, live_tools, default_controls_snap, prep) = {
+    let a2ui_start_epoch = runtime.inspect(|s| s.connection_epoch);
+    let (endpoint_id, live_tools, default_controls_snap, prep, a2ui_config, preset_resolution) = {
         let guard = ui.lock().expect("run ui lock");
+        let resolved_preset = if guard.draft_selected_preset_id.is_some() {
+            Some(resolve_draft_preset_for_submission(&guard))
+        } else {
+            None
+        };
         (
             guard.endpoint_id.clone(),
             guard.live_kernel_tools,
             guard.default_controls.clone(),
             guard.default_controls.to_preparation(),
+            guard.a2ui.snapshot_config(),
+            resolved_preset,
         )
     };
+    let submission = match preset_resolution {
+        Some(std::result::Result::Ok(sub)) => sub,
+        Some(std::result::Result::Err(msg)) => {
+            return Err(tekes_agent_contract::Error::Protocol(msg));
+        }
+        None => SessionPresetSubmission::Auto,
+    };
+    let (identity_profile, preset, preset_has_defaults) = match &submission {
+        SessionPresetSubmission::Auto => (None, None, false),
+        SessionPresetSubmission::IdentityProfile(profile) => (Some(profile.clone()), None, false),
+        SessionPresetSubmission::Structured(p) => (None, Some(p.clone()), p.has_defaults()),
+    };
+    let skip_initial_model_select =
+        preset_has_defaults && !default_controls_snap.user_chose_model_controls;
+    let execution = if live_tools {
+        Some(json!({
+            "cwd": cwd,
+            "read_roots": [cwd],
+            "writable_roots": [cwd],
+            "toolchain_roots": ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"],
+            "network": false,
+            "allowed_tools": ["read", "write", "edit", "shell"],
+            "mcp": []
+        }))
+    } else {
+        None
+    };
+    let base_req = tekes_agent_contract::CreateSessionRequest {
+        cwd: Some(cwd.clone()),
+        workspace_id: None,
+        session_id: None,
+        agent_preset: None,
+        identity_profile,
+        preset,
+        execution,
+    };
+    let (effective_req, a2ui_prompt_applied) = a2ui::prepare_create_request_for_a2ui(
+        &runtime,
+        &ui,
+        &harness_kind,
+        a2ui_start_epoch,
+        &a2ui_config,
+        base_req,
+    )
+    .await;
     let rpc_id = format!("create-{}", uuid::Uuid::new_v4());
-    let session_id = if live_tools {
-        let res = runtime
-            .call(
-                "session.create",
-                json!({
-                    "execution": {
-                        "cwd": cwd,
-                        "read_roots": [cwd],
-                        "writable_roots": [cwd],
-                        "toolchain_roots": ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"],
-                        "network": false,
-                        "allowed_tools": ["read", "write", "edit", "shell"],
-                        "mcp": []
-                    }
-                }),
-                &rpc_id,
-            )
-            .await?;
+    let session_id = if live_tools
+        || a2ui_prompt_applied
+        || effective_req.identity_profile.is_some()
+        || effective_req.preset.is_some()
+    {
+        let payload = serde_json::to_value(&effective_req)?;
+        let res = runtime.call("session.create", payload, &rpc_id).await?;
         tekes_agent_contract::string(&res, "sessionId")?.to_owned()
     } else {
         runtime.create_session(&cwd, &rpc_id).await?
@@ -6078,7 +6245,8 @@ async fn create_session_async(
             .or_insert(default_controls_snap);
     }
     let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
-    if caps.supports("session.selectModel")
+    if !skip_initial_model_select
+        && caps.supports("session.selectModel")
         && let Some(provider) = &prep.provider
         && !provider.is_empty()
         && !prep.model.is_empty()
@@ -6112,12 +6280,13 @@ async fn create_session_async(
             .await;
     }
     let epoch = runtime.inspect(|s| s.connection_epoch);
-    let (lease_gen, old_lease) = {
+    let created_scope = RunScope::main(endpoint_id.clone(), session_id.clone());
+    let (lease_gen, old_lease, prev_a2ui_revoke) = {
         let mut guard = ui.lock().expect("run ui lock");
         if guard.dropped {
             return Err(tekes_agent_contract::Error::Disconnected);
         }
-        RunScope::main(endpoint_id, session_id.clone()).validate()?;
+        created_scope.validate()?;
         guard.history_lease_generation = guard.history_lease_generation.saturating_add(1);
         let lease_gen = guard.history_lease_generation;
         guard.desired_history_session = Some(session_id.clone());
@@ -6132,13 +6301,25 @@ async fn create_session_async(
         } else {
             guard.history_lease.take()
         };
-        (lease_gen, old)
+        let prev_a2ui_revoke = guard.a2ui.revoke_if_session_differs_locked(&session_id);
+        (lease_gen, old, prev_a2ui_revoke)
     };
     drop(old_lease);
+    a2ui::invoke_revoke(prev_a2ui_revoke);
     {
         let pub_guard = selection_publish.lock().expect("selection publish lock");
         let _ = publish_latest_selection_locked(&pub_guard, &ui, &controller);
     }
+    a2ui::authorize_created_foreground_session(
+        &runtime,
+        &controller,
+        &ui,
+        wake.as_ref(),
+        &created_scope,
+        a2ui_start_epoch,
+        &a2ui_config,
+        a2ui_prompt_applied,
+    );
     if let Ok(lease) = runtime.acquire_history(&session_id).await {
         let displaced = {
             let mut guard = ui.lock().expect("run ui lock");

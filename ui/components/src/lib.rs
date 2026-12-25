@@ -1,4 +1,5 @@
 //! Agent-owned composition of public TekesUI controls. No endpoint or Run state machine.
+pub mod a2ui;
 pub mod artifact;
 pub mod changes;
 pub mod child_run;
@@ -6,6 +7,8 @@ pub mod composer;
 pub mod files;
 pub mod ids;
 pub mod layout_mode;
+mod reply_prompt;
+pub use reply_prompt::native_reply_prompt;
 pub mod settings;
 pub mod shell;
 pub mod shortcuts;
