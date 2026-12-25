@@ -1,6 +1,16 @@
 # 模型回复中的 A2UI 1.0 与 Transcript
 
-2026-12-25 · 设计提案 · 待办。上级为 [Rust Agent UI #14](https://github.com/TekesApps/TekesAgentKit/issues/14) 和 [Transcript #17](https://github.com/TekesApps/TekesAgentKit/issues/17)。宿主接入见 [Tekes 设计](https://github.com/TekesApps/Tekes/blob/docs/a2ui-transcript/docs/design-a2ui-transcript-host.md)。本文没有改变[现有端点能力矩阵](session-endpoints.md)。
+2026-12-25 · 隔离开发中 · 尚未发布。上级为 [Rust Agent UI #14](https://github.com/TekesApps/TekesAgentKit/issues/14) 和 [Transcript #17](https://github.com/TekesApps/TekesAgentKit/issues/17)。宿主接入见 [Tekes 设计](https://github.com/TekesApps/Tekes/blob/docs/a2ui-transcript/docs/design-a2ui-transcript-host.md)。试验范围见[端点能力矩阵](session-endpoints.md)。
+
+## 候选实现入口
+
+原生消费者向 `tekes_agent_components_ui::native_reply_prompt` 传入字节上限。当前采用已注册的 basic-core-v3、16 KiB 预算和本地交互策略。无原生渲染能力时不调用此入口。字体、布局、主题、组件树和事件执行完全沿用 TekesUI。根工作区只接触数据，`contract::a2ui` 负责指令、摘要和预设校验，`presentation::a2ui` 保留原始消息范围，适配器和进程扩展由各 endpoint 维护。
+
+宿主通过 `RunWorkbenchBinding::set_a2ui` 给一个连接提供可选 Kernel 指令和授权回调。仅本窗口新建的前台会话可以匹配 `a2ui_scope`。AppHost 在同步 Transcript 和提交前检查目标，bindings 再核对连接代次、会话和动作身份。离开会话、换连接、归档和撤销都会失去操作权。旧记录缺少可信授权时按普通文字保留。已进入模型上下文的提示词不会被追溯删除。
+
+流式关闭标签直到换行或终态才能确定独占一行。分段上限是单条回复 64 块、单块 1 MiB，原生挂载再收紧到 128 KiB，嵌套和总资源另受 TekesUI 配额限制。单块只处理一个完整的 v1.0 信封。格式错误不执行，已确认的文字与原始消息仍保留。动作经可见的后续输入回原会话，禁止直接执行工具。重复提交不自动重发。
+
+开发验收使用 `ui/consumer/tests/apphost_topology_b.rs` 中的独立工单及 `a2ui_capture.rs` 中的宽、窄 Transcript。后者需可用的 Metal 窗口和独立输出目录 `TEKES_A2UI_CAPTURE_DIR`。程序化事件不代表物理输入法、VoiceOver 或性能验收。
 
 ## 用户路径
 
@@ -36,7 +46,7 @@
 ```text
 请填写工单摘要。
 <a2ui-json>
-{"version":"1.0","createSurface":{"surfaceId":"ticket-1","catalogId":"https://tekes.app/a2ui/v1_0/catalogs/basic-core-v3/catalog.json","dataModel":{"summary":""},"components":[{"id":"root","component":"TextField","label":"工单摘要","text":{"@path":"/summary"}}]}}
+{"version":"1.0","createSurface":{"surfaceId":"ticket-1","catalogId":"https://tekes.app/a2ui/v1_0/catalogs/basic-core-v3/catalog.json","dataModel":{"summary":""},"components":[{"id":"root","component":"TextField","label":"工单摘要","value":{"@path":"/summary"}}]}}
 </a2ui-json>
 ```
 
@@ -83,7 +93,7 @@ TekesUI 产生标准 action 等出站消息。AgentKit 捕获原 SessionEndpoint
 - 合同与端点在先。以同一工单验证有无能力、提示词预算、目录不匹配、冲突和撤销。各端分别捕获脱敏的实际模型入参和真实回复，单元测试不替代真实协议验收。
 - 对同一混排样本逐字切分，含多块、围栏源码、取消、重复键、错误后续文字、终态更正、历史分页与并发同名表面。断线、重复点击、旧回执、跨窗口和 fork 均不串发。普通 Markdown、工具、推理和无 UI 构建回归。
 - [原生 UI 工作区](../ui/README.md) 与 Tekes 使用同一已发布 TekesUI 修订。AgentKit 根工作区保持独立。更新 [session-endpoints.md](session-endpoints.md) 时只填实测能力。真实 Tekes 和第二个公开 API 消费端分别验证，保留 Web 兼容性。
-- 依据 [Gold7](https://github.com/TekesApps/TekesUI/blob/v0.6.0/docs/design/gold7.md) 的 G1–G7，分列设计契约、接入与实际体验。回放、离屏、原生键鼠、中文 IME、辅助功能与性能各自记录。实现、验收、合并和发版分别记账。本设计不授权实施或发布。
+- 依据 [Gold7](https://github.com/TekesApps/TekesUI/blob/v0.6.0/docs/design/gold7.md) 的 G1–G7，分列设计契约、接入与实际体验。回放、离屏、原生键鼠、中文 IME、辅助功能与性能各自记录。实现、验收、合并和发版分别记账。本次实施授权限隔离候选与验收。
 
 ## 关联任务
 

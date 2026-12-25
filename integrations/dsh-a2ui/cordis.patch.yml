@@ -1,0 +1,3 @@
+- insert:
+    - id: tekes-agentkit-dsh-a2ui
+      name: ./index.mjs

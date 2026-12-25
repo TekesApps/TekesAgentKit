@@ -218,3 +218,56 @@ fn topology_b_domain_first_cad_viewer_and_zero_rebuild_focus_swap() {
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+/// A second consumer, independent of Tekes and the Gallery. Exercise the actual
+/// example that a model sees through the public parser and native host APIs.
+#[test]
+fn a2ui_public_prompt_to_native_ticket_and_one_action() {
+    use tekes_agent_components_ui::{a2ui::ReplySurfaces, native_reply_prompt};
+    use tekes_agent_presentation::a2ui::{Part, split_reply};
+    let prompt = native_reply_prompt(16384).unwrap();
+    let raw = split_reply(&prompt, true)
+        .into_iter()
+        .find_map(|part| match part {
+            Part::A2ui(raw) if raw.contains("createSurface") => Some(raw),
+            _ => None,
+        })
+        .expect("native form example");
+    let id = ComponentId(700);
+    let mut surfaces = ReplySurfaces::new();
+    let widget = surfaces.render("consumer:1", raw, id, true).unwrap();
+    let mut host = ContentHost::with_actions(Content::new(
+        ComponentId(1),
+        StackContent::vertical(8.0, vec![widget]),
+    ))
+    .unwrap();
+    let click = |host: &mut ContentHost, label: &str| {
+        layout_host_for_focus(host);
+        let point = host
+            .semantics()
+            .into_iter()
+            .find(|node| node.id == id)
+            .unwrap()
+            .parts
+            .iter()
+            .find(|part| part.semantics.name.contains(label))
+            .unwrap_or_else(|| panic!("missing semantic part {label}"))
+            .frame
+            .center();
+        host.event(&ContentEvent::PointerDown(point));
+        host.event(&ContentEvent::PointerUp(point));
+    };
+    click(&mut host, "工单摘要");
+    host.event(&ContentEvent::Commit {
+        text: "无法打开月报".into(),
+        replacement: None,
+    });
+    assert!(surfaces.drain_actions().is_empty());
+    click(&mut host, "提交工单");
+    let actions = surfaces.drain_actions();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].0, "consumer:1");
+    let event: serde_json::Value = serde_json::from_str(&actions[0].1).unwrap();
+    assert_eq!(event["action"]["context"]["summary"], "无法打开月报");
+    assert!(surfaces.drain_actions().is_empty());
+}

@@ -1,4 +1,5 @@
 //! Independent DSH SessionEndpoint adapter for the authenticated Remote HTTP/mux protocol.
+pub mod a2ui;
 mod attachments;
 mod extensions;
 mod history;

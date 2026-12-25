@@ -39,6 +39,7 @@ SessionRuntime actor 继续接收；重开复用其内存投影。权威终态�
 
 | 能力 | Native | Pi | DSH |
 |---|---|---|---|
+| [A2UI 1.0 可选指令](a2ui-transcript.md)（2026-12-25 隔离候选） | 0.9.26 本机托管，显式 Coding 经 preset 预检 | 1.5.0，前台会话授权与显式扩展 | 0.2.2-rc.1，Managed Local 的独立 Cordis 插件。外部实例默认关闭 |
 | 生命周期 | 显式 URL / bearer，host 启动 Kernel | 显式可执行文件/参数/env，每会话一个 stdio 子进程 | 显式 URL / cookie 或 header，host 启动 DSH |
 | 版本证据 | v4 host description | CLI `--version`，只接受配置允许版本 | `/api/tekes/harness-version` 官方 runtime version probe |
 | 会话 inventory/control | 权威原生流 | 宿主指针 inventory；原生 state 保存在 conversation；共享 control 基线为空 | `$events` + 分页 list；session/control |

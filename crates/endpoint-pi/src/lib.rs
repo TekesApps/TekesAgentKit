@@ -1,4 +1,5 @@
 //! Pi 1.3/1.4 native stdio RPC adapter. Native session-tree records never masquerade as journal events.
+pub mod a2ui;
 mod attachments;
 mod extensions;
 mod files;
@@ -120,13 +121,27 @@ struct Context {
     notifications: broadcast::Sender<Value>,
     gates: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
     armed_goals: Mutex<BTreeSet<String>>,
+    a2ui: Arc<a2ui::A2uiController>,
 }
 #[derive(Clone)]
 pub struct PiConnector {
     context: Arc<Context>,
 }
 impl PiConnector {
-    pub async fn new(mut config: PiConfiguration) -> Result<Self> {
+    pub async fn new(config: PiConfiguration) -> Result<Self> {
+        Self::new_inner(config, None).await
+    }
+    pub async fn new_with_a2ui(config: PiConfiguration, prompt: &str) -> Result<Self> {
+        let configured = a2ui::ConfiguredA2ui::new(&config, prompt)?;
+        Self::new_inner(config, Some(configured)).await
+    }
+    async fn new_inner(
+        mut config: PiConfiguration,
+        configured_a2ui: Option<a2ui::ConfiguredA2ui>,
+    ) -> Result<Self> {
+        config
+            .environment
+            .retain(|key, _| !a2ui::is_reserved_env_key(key));
         require(
             config.executable.is_absolute() && config.data_root.is_absolute(),
             "Pi executable/data root must be explicit absolute paths",
@@ -221,6 +236,9 @@ impl PiConnector {
                 "invalid owned Pi session pointer",
             )?;
         }
+        let a2ui = Arc::new(
+            a2ui::A2uiController::initialize(config.data_root.clone(), configured_a2ui).await?,
+        );
         let (notifications, _) = broadcast::channel(1024);
         Ok(Self {
             context: Arc::new(Context {
@@ -232,8 +250,16 @@ impl PiConnector {
                 gates: Mutex::new(BTreeMap::new()),
                 armed_goals: Mutex::new(BTreeSet::new()),
                 actionables: Arc::new(Mutex::new(BTreeMap::new())),
+                a2ui,
             }),
         })
+    }
+    pub fn a2ui_grant(&self) -> impl Fn(&str, bool) -> bool + Clone + Send + Sync + 'static {
+        let controller = self.context.a2ui.clone();
+        move |session_id: &str, enabled: bool| controller.grant(session_id, enabled)
+    }
+    pub fn a2ui_observation(&self, session_id: &str) -> Option<a2ui::A2uiObservation> {
+        self.context.a2ui.observation(session_id)
     }
 }
 fn io_error(error: std::io::Error) -> Error {
@@ -316,11 +342,13 @@ impl Context {
             }
             self.validate_pointer(&row).await?;
             let permission_file = self.permission_file(&row.id);
-            let rpc = Rpc::start(
+            let a2ui_launch = self.a2ui.launch_for_session(&row)?;
+            let rpc = Rpc::start_with_a2ui(
                 &self.config,
                 &row.cwd,
                 Some(&row.file),
                 Some(&permission_file),
+                a2ui_launch.as_ref(),
             )
             .await?;
             let mut events = rpc.events();
@@ -352,6 +380,9 @@ impl Context {
                 require(!native_id.is_empty(), "missing native session identity")?;
                 if let Some(expected) = &row.native_session_id {
                     require(expected == native_id, "Pi native session identity changed")?;
+                }
+                if a2ui_launch.is_some() {
+                    self.a2ui.lock_native_session_id(id, &row.file, native_id)?;
                 }
                 // Blank sessions may not have a native file until their first persisted entry.
                 if row.file.is_file() {
@@ -394,11 +425,20 @@ impl Context {
                     // public event streams already omit them.
                     if event["type"] == "extension_ui_request"
                         && event["method"] == "notify"
-                        && event["message"]
-                            .as_str()
-                            .is_some_and(|text| text.starts_with("agentkit-control/v1:"))
+                        && let Some(text) = event["message"].as_str()
                     {
-                        continue;
+                        if text.starts_with("agentkit-control/v1:") {
+                            continue;
+                        }
+                        if text.starts_with(a2ui::NOTICE_PREFIX) {
+                            if let Some(rpc) = weak_rpc.upgrade()
+                                && let Some(observation) = rpc.a2ui_notice(&event)
+                                && let Some(context) = weak_context.upgrade()
+                            {
+                                context.a2ui.record_observation(&id_owned, observation);
+                            }
+                            continue;
+                        }
                     }
                     if event["type"] == "extension_ui_request"
                         && matches!(
@@ -494,7 +534,11 @@ impl EndpointConnector for PiConnector {
             .args(&c.arguments)
             .arg("--version")
             .env_clear()
-            .envs(&c.environment)
+            .envs(
+                c.environment
+                    .iter()
+                    .filter(|(key, _)| !a2ui::is_reserved_env_key(key)),
+            )
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(15), command.output())
             .await
@@ -512,6 +556,7 @@ impl EndpointConnector for PiConnector {
             c.supported_versions.contains(&version),
             "unsupported Pi runtime version",
         )?;
+        self.context.a2ui.record_runtime_version(&version);
         let host = HostDescription {
             protocol_version: 3,
             product: Product {
@@ -788,6 +833,7 @@ impl SessionEndpoint for PiSessionEndpoint {
                     if event["event"]["message"].as_str().is_some_and(|text| {
                         text.starts_with("agentkit-control/v1:")
                             || text.starts_with("agentkit-host/v1:")
+                            || text.starts_with(a2ui::NOTICE_PREFIX)
                     }) {
                         continue;
                     }
@@ -828,6 +874,7 @@ impl SessionEndpoint for PiSessionEndpoint {
                                     if v["message"].as_str().is_some_and(|text| {
                                         text.starts_with("agentkit-control/v1:")
                                             || text.starts_with("agentkit-host/v1:")
+                                            || text.starts_with(a2ui::NOTICE_PREFIX)
                                     }) =>
                                 {
                                     continue;
@@ -1282,6 +1329,7 @@ impl SessionEndpoint for PiSessionEndpoint {
                 );
                 self.context.save(&manifest).await?;
                 drop(manifest);
+                self.context.a2ui.block_session(&id);
                 self.context.notify_row(&id).await;
                 self.context.notify_workspaces().await;
                 Ok(json!({"sessionId":id,"created":true}))
@@ -1315,6 +1363,9 @@ impl SessionEndpoint for PiSessionEndpoint {
                             "cannot archive a running session",
                         )?;
                     }
+                }
+                if archived {
+                    self.context.a2ui.revoke_and_block(id)?;
                 }
                 if archived && let Some(rpc) = self.context.processes.lock().await.remove(id) {
                     rpc.close();
