@@ -15,7 +15,6 @@ use tekes_ui_controls::{
     layout::{Insets, MeasuredChild},
 };
 use tekes_ui_scene::{Rect, Size};
-use tekes_ui_tokens::proposal::layout::MainAxisDistribution;
 
 pub const SHORTCUT_LAYER: ComponentId = ComponentId(435);
 pub const SHORTCUT_PANEL: ComponentId = ComponentId(436);
@@ -180,27 +179,28 @@ impl ShortcutLayer {
                 text.push_str("   ·   ");
                 text.push_str(detail)
             }
-            let mut label = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if let Some((cut, _)) = label.char_indices().nth(96) {
-                let prefix = &label[..cut];
-                let boundary = prefix
-                    .rfind(". ")
-                    .map(|i| i + 1)
-                    .or_else(|| prefix.rfind(' ').filter(|&i| i > cut / 2))
-                    .unwrap_or(cut);
-                label.truncate(boundary);
-                if !label.ends_with('.') {
-                    label.push('…');
-                }
+            let full_label = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let base = 520 + index as u64 * 4;
+            let row_stack_id = ComponentId(base);
+            let icon_id = ComponentId(base + 1);
+            let text_id = ComponentId(base + 2);
+            let mut row_children = Vec::with_capacity(2);
+            if let Ok(icon) = IconContent::new(icon_name) {
+                row_children.push(Content::new(icon_id, icon));
             }
-            let mut button = Button::icon_label(icon_name, label.clone())
-                .unwrap_or_else(|_| Button::new(label))
+            row_children.push(
+                Content::new(text_id, TextContent::new(full_label.clone()))
+                    .with_single_line_ellipsis(),
+            );
+            let custom = Content::new(
+                row_stack_id,
+                StackContent::horizontal(NavigationMetrics::current().icon_gap, row_children)
+                    .with_flexible_child(text_id),
+            );
+            let mut button = Button::new(custom)
                 .with_accessible_name(row.title.clone())
-                .with_content_alignment(MainAxisDistribution::Start)
-                .with_fill_width(true);
-            if button.label() != text {
-                button.set_help(Some(text));
-            }
+                .with_navigation_row();
+            button.set_help(Some(text));
             button.set_variant(ButtonVariant::Quiet);
             button.set_selected(Some(index) == selected);
             button.set_selection_fill_only(true);

@@ -299,6 +299,7 @@ fn catalog_component_names(catalog: &Value) -> BTreeSet<String> {
 
 fn base_create_req() -> CreateSessionRequest {
     CreateSessionRequest {
+        project_folders: Vec::new(),
         cwd: Some("/project".to_owned()),
         workspace_id: Some("ws-1".to_owned()),
         session_id: Some("sess-1".to_owned()),

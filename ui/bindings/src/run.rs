@@ -60,6 +60,15 @@ pub struct ModelCatalogEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelToolbarOption {
+    pub value: String,
+    pub provider: String,
+    pub model_id: String,
+    pub display_label: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalModeOption {
     pub value: String,
     pub label: String,
@@ -376,6 +385,7 @@ struct RunUiState {
     endpoint_id: String,
     default_cwd: String,
     active_draft_target: Option<DraftProjectTarget>,
+    active_draft_project_folders: Option<(String, String, String, Vec<String>)>,
     project_approval_modes: BTreeMap<String, String>,
     pending_project_approvals: BTreeMap<String, u64>,
     live_approval_hook: Option<LiveApprovalHook>,
@@ -560,6 +570,19 @@ fn effort_label(raw: &str) -> String {
     }
 }
 
+fn encode_model_option_key(provider: &str, model_id: &str) -> String {
+    serde_json::to_string(&[provider, model_id]).unwrap_or_default()
+}
+
+fn decode_model_option_key(raw: &str) -> Option<(String, String)> {
+    let parsed: Vec<String> = serde_json::from_str(raw).ok()?;
+    if parsed.len() == 2 {
+        Some((parsed[0].clone(), parsed[1].clone()))
+    } else {
+        None
+    }
+}
+
 fn effort_id_from_label(label: &str, catalog_efforts: &[String]) -> Option<String> {
     if label.trim().eq_ignore_ascii_case("Default") {
         return None;
@@ -724,6 +747,129 @@ struct RunSubmissionPreparation {
     approval_mode: Option<String>,
 }
 
+impl RunSubmissionPreparation {
+    async fn apply_model_if_needed(
+        &self,
+        runtime: &SessionRuntime,
+        session_id: &str,
+        diag: bool,
+    ) -> Result<bool> {
+        let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
+        let Some(provider) = self.provider.as_deref().filter(|p| !p.is_empty()) else {
+            return Ok(false);
+        };
+        if !caps.supports("session.selectModel") || self.model.is_empty() {
+            return Ok(false);
+        }
+        if caps.supports("session.models") {
+            let t_q = diag.then(std::time::Instant::now);
+            let val = runtime
+                .call(
+                    "session.models",
+                    json!({ "sessionId": session_id }),
+                    &format!("verify-model-{}", uuid::Uuid::new_v4()),
+                )
+                .await?;
+            let (_, cur_provider, cur_model, cur_effort) = parse_models_catalog(&val);
+            if cur_provider.as_deref() == Some(provider)
+                && cur_model.as_deref() == Some(self.model.as_str())
+                && cur_effort == self.effort_id
+            {
+                if let Some(t_q) = t_q {
+                    eprintln!(
+                        "TEKES_SUBMIT_DIAG stage=select_model live_verified_skip=true ms={:.2}",
+                        t_q.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                return Ok(false);
+            }
+            if let Some(t_q) = t_q {
+                eprintln!(
+                    "TEKES_SUBMIT_DIAG stage=verify_model_mismatch ms={:.2}",
+                    t_q.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        let mut payload = json!({
+            "sessionId": session_id,
+            "provider": provider,
+            "model": self.model,
+        });
+        if let Some(effort) = &self.effort_id {
+            payload["reasoningEffort"] = json!(effort);
+        }
+        let rpc = format!("select-model-{}", uuid::Uuid::new_v4());
+        let t_sm = diag.then(std::time::Instant::now);
+        runtime.call("session.selectModel", payload, &rpc).await?;
+        if let Some(t_sm) = t_sm {
+            eprintln!(
+                "TEKES_SUBMIT_DIAG stage=select_model live_verified_skip=false ms={:.2}",
+                t_sm.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(true)
+    }
+
+    async fn apply_approval_if_needed(
+        &self,
+        runtime: &SessionRuntime,
+        session_id: &str,
+        diag: bool,
+    ) -> Result<bool> {
+        let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
+        let Some(mode) = self.approval_mode.as_deref().filter(|m| !m.is_empty()) else {
+            return Ok(false);
+        };
+        if !caps.supports("approvals.select") {
+            return Ok(false);
+        }
+        if caps.supports("approvals.mode") {
+            let t_q = diag.then(std::time::Instant::now);
+            let val = runtime
+                .call(
+                    "approvals.mode",
+                    json!({ "sessionId": session_id }),
+                    &format!("verify-approval-{}", uuid::Uuid::new_v4()),
+                )
+                .await?;
+            if val.get("mode").and_then(Value::as_str) == Some(mode) {
+                if let Some(t_q) = t_q {
+                    eprintln!(
+                        "TEKES_SUBMIT_DIAG stage=approvals_select live_verified_skip=true ms={:.2}",
+                        t_q.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                return Ok(false);
+            }
+            if let Some(t_q) = t_q {
+                eprintln!(
+                    "TEKES_SUBMIT_DIAG stage=verify_approval_mismatch ms={:.2}",
+                    t_q.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        let rpc = format!("approvals-select-{}", uuid::Uuid::new_v4());
+        let t_ap = diag.then(std::time::Instant::now);
+        runtime
+            .call(
+                "approvals.select",
+                json!({
+                    "sessionId": session_id,
+                    "mode": mode,
+                }),
+                &rpc,
+            )
+            .await?;
+        if let Some(t_ap) = t_ap {
+            eprintln!(
+                "TEKES_SUBMIT_DIAG stage=approvals_select live_verified_skip=false ms={:.2}",
+                t_ap.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(true)
+    }
+}
+
 #[async_trait::async_trait]
 impl tekes_agent_presentation::SubmissionPreparation for RunSubmissionPreparation {
     async fn prepare(
@@ -732,38 +878,17 @@ impl tekes_agent_presentation::SubmissionPreparation for RunSubmissionPreparatio
         _ticket: &tekes_agent_presentation::PreparedSubmission,
         scope: &RunScope,
     ) -> Result<()> {
-        let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
-        if caps.supports("session.selectModel")
-            && let Some(provider) = &self.provider
-            && !provider.is_empty()
-            && !self.model.is_empty()
-        {
-            let mut payload = json!({
-                "sessionId": scope.session_id,
-                "provider": provider,
-                "model": self.model,
-            });
-            if let Some(effort) = &self.effort_id {
-                payload["reasoningEffort"] = json!(effort);
-            }
-            let rpc = format!("select-model-{}", uuid::Uuid::new_v4());
-            runtime.call("session.selectModel", payload, &rpc).await?;
-        }
-        if caps.supports("approvals.select")
-            && let Some(mode) = &self.approval_mode
-            && !mode.is_empty()
-        {
-            let rpc = format!("approvals-select-{}", uuid::Uuid::new_v4());
-            runtime
-                .call(
-                    "approvals.select",
-                    json!({
-                        "sessionId": scope.session_id,
-                        "mode": mode,
-                    }),
-                    &rpc,
-                )
-                .await?;
+        let diag = std::env::var("TEKES_SUBMIT_DIAG").as_deref() == Ok("1");
+        let t_prep = diag.then(std::time::Instant::now);
+        self.apply_model_if_needed(runtime, &scope.session_id, diag)
+            .await?;
+        self.apply_approval_if_needed(runtime, &scope.session_id, diag)
+            .await?;
+        if let Some(t_prep) = t_prep {
+            eprintln!(
+                "TEKES_SUBMIT_DIAG stage=run_prepare_total ms={:.2}",
+                t_prep.elapsed().as_secs_f64() * 1000.0
+            );
         }
         Ok(())
     }
@@ -792,8 +917,11 @@ impl SubmissionPreparation for NewThreadSubmissionPreparation {
         ticket: &PreparedSubmission,
         scope: &RunScope,
     ) -> Result<()> {
+        let diag = std::env::var("TEKES_SUBMIT_DIAG").as_deref() == Ok("1");
+        let t0 = diag.then(std::time::Instant::now);
         self.staging.follow_creation(ticket.destination(), scope);
         let lease = self.runtime.acquire_history(&scope.session_id).await?;
+        let t1 = diag.then(std::time::Instant::now);
         let epoch = runtime.inspect(|s| s.connection_epoch);
         let is_selected = current_selected_session_id(&self.controller).as_deref()
             == Some(scope.session_id.as_str());
@@ -837,26 +965,21 @@ impl SubmissionPreparation for NewThreadSubmissionPreparation {
             );
         }
         if self.skip_initial_model_select {
-            let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
-            if caps.supports("approvals.select")
-                && let Some(mode) = &self.inner.approval_mode
-                && !mode.is_empty()
-            {
-                let rpc = format!("approvals-select-{}", uuid::Uuid::new_v4());
-                runtime
-                    .call(
-                        "approvals.select",
-                        json!({
-                            "sessionId": scope.session_id,
-                            "mode": mode,
-                        }),
-                        &rpc,
-                    )
-                    .await?;
-            }
-            return Ok(());
+            self.inner
+                .apply_approval_if_needed(runtime, &scope.session_id, diag)
+                .await?;
+        } else {
+            self.inner.prepare(runtime, ticket, scope).await?;
         }
-        self.inner.prepare(runtime, ticket, scope).await
+        if let (Some(t0), Some(t1)) = (t0, t1) {
+            eprintln!(
+                "TEKES_SUBMIT_DIAG stage=new_thread_prepare_seq acquire_ms={:.2} controls_ms={:.2} total_ms={:.2}",
+                t1.duration_since(t0).as_secs_f64() * 1000.0,
+                t1.elapsed().as_secs_f64() * 1000.0,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -931,6 +1054,7 @@ impl RunWorkbenchBinding {
             endpoint_id,
             default_cwd: "/fixture/tekes-agentkit".to_owned(),
             active_draft_target: None,
+            active_draft_project_folders: None,
             project_approval_modes: BTreeMap::new(),
             pending_project_approvals: BTreeMap::new(),
             live_approval_hook: None,
@@ -2087,6 +2211,41 @@ impl RunWorkbenchBinding {
             .clone()
     }
 
+    /// Record the ordered associated folders bound to the exact active draft target
+    /// `(endpoint_id, workspace_id, cwd)`. Automatically ignored or cleared if the
+    /// draft switches destination, preventing cross-project/cross-endpoint leakage.
+    /// Forwarded on `CreateSessionRequest::project_folders` without modifying `execution.writable_roots`.
+    pub fn set_active_draft_project_folders(&self, folders: Vec<String>) {
+        let mut guard = self.ui.lock().expect("run ui lock");
+        guard.active_draft_project_folders = if folders.is_empty() {
+            None
+        } else {
+            guard.active_draft_target.as_ref().map(|t| {
+                (
+                    t.endpoint_id.clone(),
+                    t.workspace_id.clone(),
+                    t.cwd.clone(),
+                    folders,
+                )
+            })
+        };
+    }
+
+    pub fn active_draft_project_folders(&self) -> Vec<String> {
+        let guard = self.ui.lock().expect("run ui lock");
+        match (
+            &guard.active_draft_target,
+            &guard.active_draft_project_folders,
+        ) {
+            (Some(t), Some((ep, ws, cwd, folders)))
+                if t.endpoint_id == *ep && t.workspace_id == *ws && t.cwd == *cwd =>
+            {
+                folders.clone()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn is_new_thread_draft(&self) -> bool {
         matches!(
             self.current_destination(),
@@ -2151,6 +2310,7 @@ impl RunWorkbenchBinding {
         };
         let (old_lease, a2ui_revoke) = {
             let mut guard = self.ui.lock().expect("run ui lock");
+            guard.active_draft_project_folders = None;
             if guard.dropped {
                 return;
             }
@@ -2466,7 +2626,151 @@ impl RunWorkbenchBinding {
         let active_sid = self.active_session_id();
         let ui = self.ui.lock().expect("run ui lock");
         let controls = ui.controls_for_read(active_sid.as_deref());
-        controls.user_chose_model_controls || !controls.models_catalog.is_empty()
+        !controls.models_catalog.is_empty()
+    }
+
+    /// Actionable model choices from the live endpoint catalog only.
+    /// Never synthesizes entries from the compatibility fallback catalog.
+    pub fn model_options(&self) -> Vec<ModelToolbarOption> {
+        let active_sid = self.active_session_id();
+        let ui = self.ui.lock().expect("run ui lock");
+        let controls = ui.controls_for_read(active_sid.as_deref());
+        if controls.models_catalog.is_empty() {
+            return Vec::new();
+        }
+        controls
+            .models_catalog
+            .iter()
+            .map(|m| {
+                let duplicate_count = controls
+                    .models_catalog
+                    .iter()
+                    .filter(|other| other.id == m.id)
+                    .count();
+                let display_label = if duplicate_count > 1 && !m.provider.is_empty() {
+                    format!("{} · {}", m.id, m.provider)
+                } else {
+                    m.id.clone()
+                };
+                let selected = controls.selected_model == m.id
+                    && controls
+                        .selected_provider
+                        .as_deref()
+                        .is_none_or(|p| p == m.provider);
+                ModelToolbarOption {
+                    value: encode_model_option_key(&m.provider, &m.id),
+                    provider: m.provider.clone(),
+                    model_id: m.id.clone(),
+                    display_label,
+                    selected,
+                }
+            })
+            .collect()
+    }
+
+    /// Selectable reasoning-effort levels for the active model in the live catalog.
+    /// Returns empty when no catalog entry matches, no levels exist, or only the
+    /// `"Default"` sentinel is present.
+    pub fn catalog_efforts(&self) -> Vec<String> {
+        let active_sid = self.active_session_id();
+        let ui = self.ui.lock().expect("run ui lock");
+        let controls = ui.controls_for_read(active_sid.as_deref());
+        let Some(entry) = controls.models_catalog.iter().find(|m| {
+            m.id == controls.selected_model
+                && controls
+                    .selected_provider
+                    .as_deref()
+                    .is_none_or(|p| p == m.provider)
+        }) else {
+            return Vec::new();
+        };
+        if entry.efforts.is_empty() {
+            return Vec::new();
+        }
+        let labels: Vec<String> = entry.efforts.iter().map(|e| effort_label(e)).collect();
+        if labels.len() == 1 && labels[0].eq_ignore_ascii_case("Default") {
+            Vec::new()
+        } else {
+            labels
+        }
+    }
+
+    /// Select a model using its stable encoded `(provider, model_id)` menu key
+    /// (or exact catalog display label/id fallback within the live catalog only).
+    pub fn select_model_option_key(&self, key: &str) -> bool {
+        let target_idx = {
+            let active_sid = self.active_session_id();
+            let ui = self.ui.lock().expect("run ui lock");
+            let controls = ui.controls_for_read(active_sid.as_deref());
+            if controls.models_catalog.is_empty() {
+                None
+            } else if let Some((provider, model_id)) = decode_model_option_key(key) {
+                controls
+                    .models_catalog
+                    .iter()
+                    .position(|m| m.provider == provider && m.id == model_id)
+            } else {
+                controls
+                    .models_catalog
+                    .iter()
+                    .position(|m| {
+                        let dup = controls
+                            .models_catalog
+                            .iter()
+                            .filter(|other| other.id == m.id)
+                            .count();
+                        let display = if dup > 1 && !m.provider.is_empty() {
+                            format!("{} · {}", m.id, m.provider)
+                        } else {
+                            m.id.clone()
+                        };
+                        display == key
+                    })
+                    .or_else(|| {
+                        let mut matches = controls
+                            .models_catalog
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| m.id == key);
+                        let first = matches.next()?;
+                        matches.next().is_none().then_some(first.0)
+                    })
+            }
+        };
+        if let Some(idx) = target_idx {
+            self.set_model(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Select a reasoning-effort level on the active catalog model by raw id or
+    /// canonical English label.
+    pub fn select_effort_value(&self, value: &str) -> bool {
+        let target_idx = {
+            let active_sid = self.active_session_id();
+            let ui = self.ui.lock().expect("run ui lock");
+            let controls = ui.controls_for_read(active_sid.as_deref());
+            let Some(entry) = controls.models_catalog.iter().find(|m| {
+                m.id == controls.selected_model
+                    && controls
+                        .selected_provider
+                        .as_deref()
+                        .is_none_or(|p| p == m.provider)
+            }) else {
+                return false;
+            };
+            entry.efforts.iter().position(|raw| {
+                raw.eq_ignore_ascii_case(value) || effort_label(raw).eq_ignore_ascii_case(value)
+            })
+        };
+        if let Some(idx) = target_idx {
+            self.set_effort(idx);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn available_models(&self) -> Vec<String> {
@@ -2909,7 +3213,14 @@ impl RunWorkbenchBinding {
                 endpoint_id: _,
                 workspace_id,
             } => {
-                let (target_cwd, live_tools, default_controls_snap, preset_resolution, a2ui_config) = {
+                let (
+                    target_cwd,
+                    live_tools,
+                    default_controls_snap,
+                    preset_resolution,
+                    a2ui_config,
+                    project_folders,
+                ) = {
                     let guard = self.ui.lock().expect("run ui lock");
                     let cwd = guard
                         .active_draft_target
@@ -2918,12 +3229,27 @@ impl RunWorkbenchBinding {
                         .map(|t| t.cwd.clone())
                         .unwrap_or_else(|| guard.default_cwd.clone());
                     let resolved_preset = resolve_draft_preset_for_submission(&guard);
+                    let project_folders = match (
+                        &guard.active_draft_target,
+                        &guard.active_draft_project_folders,
+                    ) {
+                        (Some(t), Some((ep, ws, stored_cwd, folders)))
+                            if t.endpoint_id == *ep
+                                && t.workspace_id == *ws
+                                && *stored_cwd == cwd
+                                && *ws == *workspace_id =>
+                        {
+                            folders.clone()
+                        }
+                        _ => Vec::new(),
+                    };
                     (
                         cwd,
                         guard.live_kernel_tools,
                         guard.default_controls.clone(),
                         resolved_preset,
                         guard.a2ui.snapshot_config(),
+                        project_folders,
                     )
                 };
                 let submission = match preset_resolution {
@@ -2970,6 +3296,7 @@ impl RunWorkbenchBinding {
                     identity_profile,
                     preset,
                     execution,
+                    project_folders,
                 };
                 let a2ui_start_epoch = snap.connection_epoch;
                 let a2ui_harness_kind = self.harness_kind();
@@ -4227,7 +4554,13 @@ impl RunWorkbenchBinding {
             let catalog_efforts = controls
                 .models_catalog
                 .iter()
-                .find(|m| m.id == controls.selected_model)
+                .find(|m| {
+                    m.id == controls.selected_model
+                        && controls
+                            .selected_provider
+                            .as_deref()
+                            .is_none_or(|p| p == m.provider)
+                })
                 .map(|m| m.efforts.as_slice())
                 .unwrap_or(&[]);
             let raw = effort_id_from_label(&effort, catalog_efforts);
@@ -4330,7 +4663,10 @@ impl RunWorkbenchBinding {
                     }
                 }
                 Err(err) => {
-                    let msg = format!("Model selection failed: {}", err.user_facing_message());
+                    let detail = err.user_facing_message();
+                    let msg = format!(
+                        "Model unavailable; previous selection kept. Choose another model or check Settings.\nDetails: {detail}"
+                    );
                     let should_refresh = {
                         let mut guard = ui.lock().expect("run ui lock");
                         let controls = guard.controls_for_mut(Some(&scope.session_id));
@@ -6208,6 +6544,7 @@ async fn create_session_async(
         None
     };
     let base_req = tekes_agent_contract::CreateSessionRequest {
+        project_folders: Vec::new(),
         cwd: Some(cwd.clone()),
         workspace_id: None,
         session_id: None,
@@ -6244,41 +6581,15 @@ async fn create_session_async(
             .entry(session_id.clone())
             .or_insert(default_controls_snap);
     }
-    let caps = runtime.inspect(|s| s.endpoint_capabilities.clone());
-    if !skip_initial_model_select
-        && caps.supports("session.selectModel")
-        && let Some(provider) = &prep.provider
-        && !provider.is_empty()
-        && !prep.model.is_empty()
-    {
-        let mut payload = json!({
-            "sessionId": session_id,
-            "provider": provider,
-            "model": prep.model,
-        });
-        if let Some(effort) = &prep.effort_id {
-            payload["reasoningEffort"] = json!(effort);
-        }
-        let _ = runtime
-            .call(
-                "session.selectModel",
-                payload,
-                &format!("create-model-{}", uuid::Uuid::new_v4()),
-            )
+    let diag = std::env::var("TEKES_SUBMIT_DIAG").as_deref() == Ok("1");
+    if !skip_initial_model_select {
+        let _ = prep
+            .apply_model_if_needed(&runtime, &session_id, diag)
             .await;
     }
-    if caps.supports("approvals.select")
-        && let Some(mode) = &prep.approval_mode
-        && !mode.is_empty()
-    {
-        let _ = runtime
-            .call(
-                "approvals.select",
-                json!({ "sessionId": session_id, "mode": mode }),
-                &format!("create-approval-{}", uuid::Uuid::new_v4()),
-            )
-            .await;
-    }
+    let _ = prep
+        .apply_approval_if_needed(&runtime, &session_id, diag)
+        .await;
     let epoch = runtime.inspect(|s| s.connection_epoch);
     let created_scope = RunScope::main(endpoint_id.clone(), session_id.clone());
     let (lease_gen, old_lease, prev_a2ui_revoke) = {
@@ -7092,5 +7403,273 @@ mod tests {
             1,
             Some(("External Authoritative Title", Some(11))),
         ));
+    }
+
+    #[test]
+    fn live_verified_submission_preparation_protects_external_changes_and_errors() {
+        use std::sync::{Arc, Mutex};
+        use tekes_agent_contract::{Error, HostDescription, SessionEndpoint, StreamTarget};
+
+        #[derive(Default)]
+        struct ServerState {
+            provider: String,
+            model: String,
+            effort: Option<String>,
+            mode: String,
+            fail_method: Option<String>,
+            calls: Vec<String>,
+        }
+
+        struct LivePrepEndpoint {
+            state: Arc<Mutex<ServerState>>,
+        }
+
+        #[async_trait]
+        impl SessionEndpoint for LivePrepEndpoint {
+            fn identity(&self) -> &str {
+                "live-prep"
+            }
+            fn host(&self) -> &HostDescription {
+                static HOST: std::sync::OnceLock<HostDescription> = std::sync::OnceLock::new();
+                HOST.get_or_init(|| {
+                    serde_json::from_value(json!({
+                        "protocolVersion": 4,
+                        "product": {"name": "Kernel", "version": "0.9.24"},
+                        "capabilities": ["session-journal", "actionable-sync", "session-control-sync", "session-inventory-sync"],
+                        "cwd": "/fixture",
+                        "home": "/fixture",
+                        "attachedSessions": 0,
+                        "canOpenPath": false
+                    }))
+                    .unwrap()
+                })
+            }
+            fn capabilities(&self) -> EndpointCapabilities {
+                EndpointCapabilities::methods(&[
+                    "session.models",
+                    "session.selectModel",
+                    "approvals.mode",
+                    "approvals.select",
+                    "session.prompt",
+                ])
+            }
+            async fn follow(&self, target: StreamTarget) -> Result<FrameStream> {
+                match target {
+                    StreamTarget::SessionInventory => Ok(Box::pin(
+                        stream::once(async {
+                            Ok(json!({
+                                "type": "baseline",
+                                "generation": "g",
+                                "snapshot": { "items": [{"sessionId": "s1", "running": false, "blank": false, "updatedAt": 10}] }
+                            }))
+                        })
+                        .chain(stream::pending()),
+                    )),
+                    StreamTarget::SessionControl => Ok(Box::pin(
+                        stream::once(async {
+                            Ok(json!({"type": "baseline", "generation": "g", "snapshot": {"queues": [], "jobs": [], "projections": []}}))
+                        })
+                        .chain(stream::pending()),
+                    )),
+                    StreamTarget::Actionables => Ok(Box::pin(
+                        stream::once(async { Ok(json!({"type": "reset", "generation": "g"})) })
+                            .chain(stream::pending()),
+                    )),
+                    _ => Ok(Box::pin(stream::pending())),
+                }
+            }
+            async fn history_page(&self, _: HistoryRequest) -> Result<HistoryPage> {
+                Err(unsupported("unsupported"))
+            }
+            async fn respond(&self, _: &str, _: i64, _: Value) -> Result<()> {
+                Ok(())
+            }
+            async fn call(&self, method: &str, payload: Value, _: &str) -> Result<Value> {
+                let mut s = self.state.lock().unwrap();
+                s.calls.push(method.to_owned());
+                if s.fail_method.as_deref() == Some(method) {
+                    return Err(Error::Transport(format!("injected failure in {method}")));
+                }
+                match method {
+                    "session.models" => Ok(json!({
+                        "current": {
+                            "provider": s.provider,
+                            "model": s.model,
+                            "reasoningEffort": s.effort,
+                        },
+                        "providers": [{
+                            "id": s.provider,
+                            "models": [{
+                                "id": s.model,
+                                "reasoning": {
+                                    "efforts": ["low", "medium", "high"]
+                                }
+                            }]
+                        }]
+                    })),
+                    "session.selectModel" => {
+                        s.provider = payload["provider"].as_str().unwrap().to_owned();
+                        s.model = payload["model"].as_str().unwrap().to_owned();
+                        s.effort = payload
+                            .get("reasoningEffort")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        Ok(json!({"ok": true}))
+                    }
+                    "approvals.mode" => Ok(json!({"mode": s.mode})),
+                    "approvals.select" => {
+                        s.mode = payload["mode"].as_str().unwrap().to_owned();
+                        Ok(json!({"mode": s.mode}))
+                    }
+                    other => Err(unsupported(other)),
+                }
+            }
+            async fn close(&self) {}
+        }
+
+        struct StaticConnector(Arc<dyn SessionEndpoint>);
+        #[async_trait]
+        impl EndpointConnector for StaticConnector {
+            async fn connect(&self) -> Result<Arc<dyn SessionEndpoint>> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let state = Arc::new(Mutex::new(ServerState {
+            provider: "openai-main".into(),
+            model: "gpt-5".into(),
+            effort: Some("medium".into()),
+            mode: "workspace-write".into(),
+            fail_method: None,
+            calls: Vec::new(),
+        }));
+        let ep: Arc<dyn SessionEndpoint> = Arc::new(LivePrepEndpoint {
+            state: Arc::clone(&state),
+        });
+        let session = {
+            let _g = rt.enter();
+            Arc::new(SessionRuntime::spawn(
+                "live-prep",
+                Arc::new(StaticConnector(ep)),
+            ))
+        };
+        rt.block_on(session.wait_ready(Duration::from_secs(2)))
+            .unwrap();
+        let scope = RunScope::main("live-prep", "s1");
+        let prep = RunSubmissionPreparation {
+            provider: Some("openai-main".into()),
+            model: "gpt-5".into(),
+            effort_id: Some("medium".into()),
+            approval_mode: Some("workspace-write".into()),
+        };
+
+        // 1. Matching live state: read-only checks run, write RPCs are skipped.
+        rt.block_on(async {
+            let dummy = tekes_agent_presentation::RunController::new(Arc::clone(&session))
+                .unwrap()
+                .prepare_inputs(
+                    &ComposerDestination::run(scope.clone()),
+                    PromptMode::Queue,
+                    false,
+                );
+            let _ = dummy;
+            assert!(
+                !prep
+                    .apply_model_if_needed(&session, "s1", false)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !prep
+                    .apply_approval_if_needed(&session, "s1", false)
+                    .await
+                    .unwrap()
+            );
+        });
+        assert_eq!(
+            state.lock().unwrap().calls,
+            vec!["session.models", "approvals.mode"]
+        );
+
+        // 2. External mutation of approval mode & effort on SAME epoch triggers writes.
+        {
+            let mut s = state.lock().unwrap();
+            s.calls.clear();
+            s.mode = "read-only".into();
+            s.effort = Some("low".into());
+        }
+        rt.block_on(async {
+            assert!(
+                prep.apply_model_if_needed(&session, "s1", false)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                prep.apply_approval_if_needed(&session, "s1", false)
+                    .await
+                    .unwrap()
+            );
+        });
+        assert_eq!(
+            state.lock().unwrap().calls,
+            vec![
+                "session.models",
+                "session.selectModel",
+                "approvals.mode",
+                "approvals.select",
+            ]
+        );
+        assert_eq!(state.lock().unwrap().mode, "workspace-write");
+        assert_eq!(state.lock().unwrap().effort.as_deref(), Some("medium"));
+
+        // 3. Any preparation error fails loudly with zero prompt calls; retry succeeds.
+        for bad in [
+            "session.models",
+            "session.selectModel",
+            "approvals.mode",
+            "approvals.select",
+        ] {
+            {
+                let mut s = state.lock().unwrap();
+                s.calls.clear();
+                s.fail_method = Some(bad.to_owned());
+                if bad == "session.selectModel" {
+                    s.model = "other-model".into();
+                }
+                if bad == "approvals.select" {
+                    s.mode = "read-only".into();
+                }
+            }
+            let res = rt.block_on(async {
+                prep.apply_model_if_needed(&session, "s1", false).await?;
+                prep.apply_approval_if_needed(&session, "s1", false).await?;
+                Ok::<(), Error>(())
+            });
+            assert!(res.is_err(), "expected error for injected {bad}");
+            assert!(
+                !state
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .any(|c| c == "session.prompt")
+            );
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.fail_method = None;
+            s.calls.clear();
+        }
+        rt.block_on(async {
+            prep.apply_model_if_needed(&session, "s1", false)
+                .await
+                .unwrap();
+            prep.apply_approval_if_needed(&session, "s1", false)
+                .await
+                .unwrap();
+        });
+        assert_eq!(state.lock().unwrap().model, "gpt-5");
+        assert_eq!(state.lock().unwrap().mode, "workspace-write");
     }
 }

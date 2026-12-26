@@ -1,6 +1,6 @@
 {
   "name": "@tekesagentkit/client-contract",
-  "version": "0.7.4",
+  "version": "1.0.0",
   "type": "module",
   "license": "MIT",
   "types": "./index.d.ts",

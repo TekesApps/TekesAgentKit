@@ -551,23 +551,19 @@ macro_rules! scan_component_slice {
                             "{comp_path}/component: media component '{comp_type}' is disabled in transcript surfaces"
                         ));
                     }
-                    "TextField" => {
-                        if obj.get("variant").and_then(|v| v.as_str()) == Some("obscured") {
-                            return Err(format!(
-                                "{comp_path}/variant: sensitive obscured TextField is disabled in transcript surfaces"
-                            ));
-                        }
+                    "TextField" if obj.get("variant").and_then(|v| v.as_str()) == Some("obscured") => {
+                        return Err(format!(
+                            "{comp_path}/variant: sensitive obscured TextField is disabled in transcript surfaces"
+                        ));
                     }
-                    "Icon" => {
-                        if obj
-                            .get("name")
-                            .and_then(|v| v.as_object())
-                            .is_some_and(|name_obj| name_obj.contains_key("svgPath"))
-                        {
-                            return Err(format!(
-                                "{comp_path}/name/svgPath: custom SVG icon paths are disabled in transcript surfaces"
-                            ));
-                        }
+                    "Icon" if obj
+                        .get("name")
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|name_obj| name_obj.contains_key("svgPath")) =>
+                    {
+                        return Err(format!(
+                            "{comp_path}/name/svgPath: custom SVG icon paths are disabled in transcript surfaces"
+                        ));
                     }
                     _ => {}
                 }

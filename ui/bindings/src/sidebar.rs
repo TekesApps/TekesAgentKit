@@ -386,6 +386,17 @@ impl SidebarWorkbenchBinding {
             .len()
     }
 
+    /// Count real configured endpoints (excluding the empty `"unconfigured"` placeholder).
+    pub fn configured_endpoint_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("sidebar state lock")
+            .endpoints
+            .iter()
+            .filter(|e| e.endpoint_id != "unconfigured")
+            .count()
+    }
+
     pub fn ui_revision(&self) -> u64 {
         let (local_rev, run_bindings) = {
             let guard = self.state.lock().expect("sidebar state lock");
@@ -987,6 +998,22 @@ impl SidebarWorkbenchBinding {
         {
             let mut guard = self.state.lock().expect("sidebar state lock");
             guard.registered_workspaces.retain(|id, _| id == endpoint);
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        self.wake.wake();
+    }
+
+    /// Atomically replace the registered workspace/project list for `endpoint_id`.
+    /// Used by hosts managing persistent multi-folder/archived project records.
+    pub fn replace_registered_workspaces(
+        &self,
+        endpoint_id: impl Into<String>,
+        entries: Vec<SidebarWorkspaceEntry>,
+    ) {
+        let endpoint_id = endpoint_id.into();
+        {
+            let mut guard = self.state.lock().expect("sidebar state lock");
+            guard.registered_workspaces.insert(endpoint_id, entries);
             guard.revision = guard.revision.saturating_add(1);
         }
         self.wake.wake();

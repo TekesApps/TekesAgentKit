@@ -655,8 +655,9 @@ impl SessionEndpoint for NativeSessionEndpoint {
 fn normalize_kernel_create_payload(payload: &mut Value) -> Result<()> {
     if let Some(map) = payload.as_object_mut() {
         // Kernel v4 `session.create` accepts `execution` (+ optional identity/preset/sessionId)
-        // and rejects unknown `workspaceId` / top-level `cwd`.
+        // and rejects unknown `workspaceId` / top-level `cwd` / `projectFolders`.
         map.remove("workspaceId");
+        map.remove("projectFolders");
     }
     if payload.get("execution").is_none() {
         let cwd = string(payload, "cwd")?.to_owned();
@@ -705,6 +706,7 @@ mod create_payload_tests {
         let mut payload = json!({
             "cwd": "/tmp/project-b",
             "workspaceId": "ws-b",
+            "projectFolders": ["/tmp/project-a", "/tmp/project-b"],
             "execution": {
                 "cwd": "/tmp/project-b",
                 "read_roots": ["/tmp/project-b"],
@@ -718,7 +720,13 @@ mod create_payload_tests {
         normalize_kernel_create_payload(&mut payload).unwrap();
         assert!(payload.get("workspaceId").is_none());
         assert!(payload.get("cwd").is_none());
+        assert!(payload.get("projectFolders").is_none());
         assert_eq!(payload["execution"]["cwd"], json!("/tmp/project-b"));
+        assert_eq!(
+            payload["execution"]["writable_roots"],
+            json!(["/tmp/project-b"]),
+            "projectFolders must never expand writable_roots"
+        );
         assert_eq!(
             payload["execution"]["allowed_tools"],
             json!(["read", "write"])

@@ -1,6 +1,7 @@
 //! Run Summary surface aligned with Tekes (`SummaryFacts`: usage caption, status-icon Tasks,
 //! SubAgents/Artifacts clickable navigation list, and optional host metadata sections).
 
+use crate::AgentLocale;
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{caption_text, heading_text, icon_row, secondary_text};
@@ -61,6 +62,7 @@ enum SummaryTarget {
 
 #[derive(Debug)]
 pub struct SummarySurface {
+    locale: AgentLocale,
     next_key: u64,
     key_map: BTreeMap<String, ListItemKey>,
     targets: BTreeMap<ListItemKey, SummaryTarget>,
@@ -81,7 +83,12 @@ impl Default for SummarySurface {
 
 impl SummarySurface {
     pub fn new() -> Self {
+        Self::with_locale(AgentLocale::En)
+    }
+
+    pub fn with_locale(locale: AgentLocale) -> Self {
         Self {
+            locale,
             next_key: 1,
             key_map: BTreeMap::new(),
             targets: BTreeMap::new(),
@@ -95,6 +102,10 @@ impl SummarySurface {
         }
     }
 
+    pub fn set_locale(&mut self, locale: AgentLocale) {
+        self.locale = locale;
+    }
+
     fn budget() -> ListBudget {
         ListBudget {
             max_items: 256,
@@ -105,15 +116,25 @@ impl SummarySurface {
     }
 
     pub fn build_content() -> Content {
+        Self::build_content_with_locale(AgentLocale::En)
+    }
+
+    pub fn build_content_with_locale(locale: AgentLocale) -> Content {
         let nav_container_inset =
             proposal::metric("spacing", "space-nav-container-inset").unwrap_or(8.0);
         let nav_row_inset = proposal::metric("spacing", "space-nav-row-inset").unwrap_or(8.0);
-        let header = Content::new(SUMMARY_HEADER_ID, heading_text("Summary"));
+        let header = Content::new(
+            SUMMARY_HEADER_ID,
+            heading_text(locale.text("Summary", "摘要")),
+        );
         let usage_caption = Content::new(SUMMARY_USAGE_CAPTION_ID, caption_text(""));
 
         let tasks_header = StackContent::horizontal(
             0.0,
-            vec![Content::new(SUMMARY_TASKS_HEADER_ID, caption_text("Tasks"))],
+            vec![Content::new(
+                SUMMARY_TASKS_HEADER_ID,
+                caption_text(locale.text("Tasks", "任务")),
+            )],
         )
         .into_content_with_padding(
             ComponentId(708),
@@ -128,7 +149,7 @@ impl SummarySurface {
             0.0,
             vec![Content::new(
                 SUMMARY_NAV_HEADER_ID,
-                caption_text("SubAgents & Artifacts"),
+                caption_text(locale.text("SubAgents & Artifacts", "子代理与产物")),
             )],
         )
         .into_content_with_padding(
@@ -203,10 +224,36 @@ impl SummarySurface {
     ) {
         self.current_scope = facts.map(|f| f.scope.clone());
 
+        if let Some(hdr) = host
+            .get_mut(SUMMARY_HEADER_ID)
+            .and_then(|c| c.component_mut::<TextContent>())
+        {
+            let title = self.locale.text("Summary", "摘要");
+            if hdr.text() != title {
+                hdr.set_text(title);
+            }
+        }
+        if let Some(hdr) = host
+            .get_mut(SUMMARY_TASKS_HEADER_ID)
+            .and_then(|c| c.component_mut::<TextContent>())
+        {
+            let title = self.locale.text("Tasks", "任务");
+            if hdr.text() != title {
+                hdr.set_text(title);
+            }
+        }
+
         let usage_text = if let Some(u) = facts.and_then(|f| f.usage.as_ref()) {
             let total = u.total_tokens();
             if let Some(rate) = u.cache_hit_rate() {
-                format!("{total} tokens · {:.0}% cache hit", rate * 100.0)
+                match self.locale {
+                    AgentLocale::En => {
+                        format!("{total} tokens · {:.0}% cache hit", rate * 100.0)
+                    }
+                    AgentLocale::ZhHans => {
+                        format!("{total} tokens · 缓存命中 {:.0}%", rate * 100.0)
+                    }
+                }
             } else if total > 0 {
                 format!("{total} tokens")
             } else {
@@ -215,8 +262,9 @@ impl SummarySurface {
         } else {
             String::new()
         };
-        if usage_text != self.last_usage_sig {
-            self.last_usage_sig = usage_text.clone();
+        let usage_sig = format!("{:?}|{usage_text}", self.locale);
+        if usage_sig != self.last_usage_sig {
+            self.last_usage_sig = usage_sig;
             if let Some(caption) = host
                 .get_mut(SUMMARY_USAGE_CAPTION_ID)
                 .and_then(|c| c.component_mut::<TextContent>())
@@ -275,10 +323,10 @@ impl SummarySurface {
             }
         }
         if rows.is_empty() {
-            sig = "empty".to_owned();
+            sig = format!("empty|{:?}", self.locale);
             rows.push(Content::new(
                 ComponentId(SUMMARY_TASK_ROW_BASE),
-                secondary_text("No active tasks"),
+                secondary_text(self.locale.text("No active tasks", "暂无活动任务")),
             ));
         }
         if sig != self.last_tasks_sig {
@@ -360,7 +408,7 @@ impl SummarySurface {
         let nav_title = if items.is_empty() {
             ""
         } else {
-            "SubAgents & Artifacts"
+            self.locale.text("SubAgents & Artifacts", "子代理与产物")
         };
         if let Some(hdr) = host
             .get_mut(SUMMARY_NAV_HEADER_ID)
@@ -489,5 +537,62 @@ fn target_to_intent(target: &SummaryTarget) -> SummaryIntent {
             child_id: child_id.clone(),
             title: title.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_surface_localizes_en_and_zh() {
+        let mut host = ContentHost::new(SummarySurface::build_content_with_locale(
+            AgentLocale::ZhHans,
+        ))
+        .unwrap();
+        let mut surface = SummarySurface::with_locale(AgentLocale::ZhHans);
+        surface.sync(&mut host, None, &[], ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            host.get(SUMMARY_HEADER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "摘要"
+        );
+        assert_eq!(
+            host.get(SUMMARY_TASKS_HEADER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "任务"
+        );
+        assert_eq!(
+            host.get(ComponentId(SUMMARY_TASK_ROW_BASE))
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "暂无活动任务"
+        );
+        surface.set_locale(AgentLocale::En);
+        surface.sync(&mut host, None, &[], ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            host.get(SUMMARY_HEADER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "Summary"
+        );
+        assert_eq!(
+            host.get(ComponentId(SUMMARY_TASK_ROW_BASE))
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "No active tasks"
+        );
     }
 }

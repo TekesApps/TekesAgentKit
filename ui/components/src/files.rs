@@ -12,14 +12,14 @@ use tekes_ui_controls::{
     ButtonVariant, ScrollArea,
     composition::{
         Button, ComponentId, Content, ContentActionKind, ContentActionPayload, ContentActionRecord,
-        ContentHost, EmptyStateContent, IconContent, MenuContent, MenuEntry, ScrollContent,
-        SearchCommandKind, SearchFieldContent, StackContent, TextContent, TreeContent,
-        TreeContentNode, TreeDisplayUpdate, TreeIntentKind,
+        ContentHost, EmptyStateContent, IconContent, MenuContent, MenuEntry, NavigationMetrics,
+        ScrollContent, SearchCommandKind, SearchFieldContent, StackContent, TextContent,
+        TreeContent, TreeContentNode, TreeDisplayUpdate, TreeIntentKind,
     },
     extended::{EmptyState, KeyedTreeNode, TreeDatasetKey, TreeNodeKey},
     layout::Insets,
 };
-use tekes_ui_tokens::{Spacing, proposal, proposal::layout::MainAxisDistribution};
+use tekes_ui_tokens::{Spacing, proposal::layout::MainAxisDistribution};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileTreeRowModel {
@@ -118,7 +118,8 @@ impl WorkspaceFilesSurface {
     fn search_field(&self, query: &str) -> SearchFieldContent {
         let locale = self.locale;
         let mut search =
-            SearchFieldContent::new(locale.text("Search workspace", "搜索工作区"), query);
+            SearchFieldContent::new(locale.text("Search workspace", "搜索工作区"), query)
+                .with_navigation_layout(true);
         search.set_placeholder(Some(
             locale
                 .text("Search workspace paths", "搜索工作区路径")
@@ -131,28 +132,32 @@ impl WorkspaceFilesSurface {
     }
 
     pub fn content(&self) -> Content {
+        let m = NavigationMetrics::current();
         let locale = self.locale;
         let search = self.search_field("");
         let mut parent_btn = icon_button(
             FILES_PARENT_ICON_ID,
             "tekes-back",
             locale.text("Parent directory", "返回上一级目录"),
-        );
+        )
+        .with_navigation_trailing_slot(m.row_height);
         parent_btn.set_disabled(true);
 
         let hidden_btn = icon_button(
             FILES_HIDDEN_ICON_ID,
             "tekes-hide",
             locale.text("Show hidden files", "显示隐藏文件"),
-        );
+        )
+        .with_navigation_trailing_slot(m.row_height);
 
         let refresh_btn = icon_button(
             FILES_REFRESH_ICON_ID,
             "tekes-refresh",
             locale.text("Refresh files", "刷新文件"),
-        );
+        )
+        .with_navigation_trailing_slot(m.row_height);
         let header_row = StackContent::horizontal(
-            Spacing::Tight.value(),
+            m.action_gap,
             vec![
                 Content::new(FILES_PARENT_BTN_ID, parent_btn),
                 Content::new(
@@ -166,6 +171,15 @@ impl WorkspaceFilesSurface {
         .with_flexible_child(FILES_HEADER_ID)
         .into_content_with_distribution(FILES_HEADER_ROW_ID, MainAxisDistribution::Start);
 
+        let top_bar = StackContent::vertical(
+            m.zone_gap,
+            vec![Content::new(FILES_SEARCH_ID, search), header_row],
+        )
+        .into_content_with_padding(
+            FILES_TOP_BAR_ID,
+            Insets::new(m.pane_inset, m.pane_inset, m.action_gap, m.pane_inset),
+        );
+
         let mut tree = TreeContent::new(
             locale.text("Workspace tree", "工作区文件树"),
             TreeDatasetKey(1),
@@ -177,15 +191,13 @@ impl WorkspaceFilesSurface {
         tree.set_navigation_selection_fill_only(true);
         let tree_scroll =
             ScrollContent::new(ScrollArea::default(), Content::new(FILES_TREE_ID, tree))
-                .scrollbar(true);
+                .scrollbar(true)
+                .navigation_gutter(m.pane_inset);
 
         let body_slot = Content::new(
             FILES_BODY_SLOT_ID,
-            StackContent::vertical(
-                Spacing::Tight.value(),
-                vec![Content::new(FILES_TREE_SCROLL_ID, tree_scroll)],
-            )
-            .with_flexible_child(FILES_TREE_SCROLL_ID),
+            StackContent::vertical(0.0, vec![Content::new(FILES_TREE_SCROLL_ID, tree_scroll)])
+                .with_flexible_child(FILES_TREE_SCROLL_ID),
         );
 
         let context_menu = Content::new(
@@ -207,24 +219,11 @@ impl WorkspaceFilesSurface {
             .expect("valid files context menu"),
         );
 
-        let nav_container_inset =
-            proposal::metric("spacing", "space-nav-container-inset").unwrap_or(8.0);
-        StackContent::vertical(
-            Spacing::Regular.value(),
-            vec![
-                Content::new(FILES_SEARCH_ID, search),
-                header_row,
-                body_slot,
-                context_menu,
-            ],
-        )
-        .with_flexible_child(FILES_BODY_SLOT_ID)
-        .into_content_with_padding(
-            FILES_ROOT_ID,
-            Insets::new(8.0, nav_container_inset, 8.0, nav_container_inset),
-        )
-        .with_surface("canvas")
-        .expect("valid canvas surface")
+        StackContent::vertical(0.0, vec![top_bar, body_slot, context_menu])
+            .with_flexible_child(FILES_BODY_SLOT_ID)
+            .into_content_with_padding(FILES_ROOT_ID, Insets::ZERO)
+            .with_surface("canvas")
+            .expect("valid canvas surface")
     }
 
     pub fn bind_context_menu(host: &mut ContentHost) {
@@ -469,16 +468,31 @@ impl WorkspaceFilesSurface {
             }
         }
 
-        let status_sig = format!(
-            "{:?}|vis={}|hidden={}|search={}|available={available}",
-            vm.status,
-            vm.items.len(),
-            vm.show_hidden,
-            vm.is_searching
-        );
-
         let show_tree = matches!(vm.status, FilesStatusKind::Ready { .. }) && !vm.items.is_empty();
-        if status_sig != self.last_status_sig {
+        // Keep `FILES_TREE_SCROLL_ID` / `FILES_TREE_ID` mounted across directory changes,
+        // hidden-file toggles, and item-count updates; only rebuild the slot when the
+        // structural presentation (tree vs truncated footer vs empty/status panel) changes.
+        let status_sig = if show_tree {
+            match vm.status {
+                FilesStatusKind::Ready {
+                    truncated,
+                    is_search,
+                    ..
+                } => format!("tree|truncated={truncated}|is_search={is_search}"),
+                _ => unreachable!("show_tree requires Ready status"),
+            }
+        } else {
+            format!(
+                "panel|{:?}|vis={}|hidden={}|search={}|available={available}",
+                vm.status,
+                vm.items.len(),
+                vm.show_hidden,
+                vm.is_searching
+            )
+        };
+        let needs_rebuild =
+            status_sig != self.last_status_sig || (show_tree && host.get(FILES_TREE_ID).is_none());
+        if needs_rebuild {
             self.last_status_sig = status_sig;
             if show_tree {
                 let mut tree = TreeContent::new(
@@ -490,9 +504,11 @@ impl WorkspaceFilesSurface {
                 tree.set_activate_on_click(true);
                 tree.set_navigation_layout(true);
                 tree.set_navigation_selection_fill_only(true);
+                let m = NavigationMetrics::current();
                 let tree_scroll =
                     ScrollContent::new(ScrollArea::default(), Content::new(FILES_TREE_ID, tree))
-                        .scrollbar(true);
+                        .scrollbar(true)
+                        .navigation_gutter(m.pane_inset);
                 let mut children = vec![Content::new(FILES_TREE_SCROLL_ID, tree_scroll)];
                 if let FilesStatusKind::Ready {
                     truncated: true,
@@ -511,7 +527,16 @@ impl WorkspaceFilesSurface {
                             "仅显示此目录中的部分文件",
                         )
                     };
-                    children.push(Content::new(FILES_FOOTER_TEXT_ID, secondary_text(note)));
+                    children.push(
+                        StackContent::vertical(
+                            0.0,
+                            vec![Content::new(FILES_FOOTER_TEXT_ID, secondary_text(note))],
+                        )
+                        .into_content_with_padding(
+                            FILES_FOOTER_WRAP_ID,
+                            Insets::new(m.action_gap, m.pane_inset, m.pane_inset, m.pane_inset),
+                        ),
+                    );
                 }
                 replace_stack_children(host, FILES_BODY_SLOT_ID, children);
                 Self::bind_context_menu(host);
@@ -575,10 +600,25 @@ impl WorkspaceFilesSurface {
                             action_id,
                         )
                         .expect("valid files EmptyState");
+                        let m = NavigationMetrics::current();
                         replace_stack_children(
                             host,
                             FILES_BODY_SLOT_ID,
-                            vec![Content::new(FILES_EMPTY_STATE_ID, empty)],
+                            vec![
+                                StackContent::vertical(
+                                    0.0,
+                                    vec![Content::new(FILES_EMPTY_STATE_ID, empty)],
+                                )
+                                .into_content_with_padding(
+                                    FILES_EMPTY_WRAP_ID,
+                                    Insets::new(
+                                        m.pane_inset,
+                                        m.pane_inset,
+                                        m.pane_inset,
+                                        m.pane_inset,
+                                    ),
+                                ),
+                            ],
                         );
                         return;
                     }
@@ -611,10 +651,12 @@ impl WorkspaceFilesSurface {
                     retry_btn.set_variant(ButtonVariant::Secondary);
                     panel_children.push(Content::new(FILES_STATUS_RETRY_BTN_ID, retry_btn));
                 }
-                let panel = Content::new(
-                    FILES_STATUS_STACK_ID,
-                    StackContent::vertical(Spacing::Tight.value(), panel_children),
-                );
+                let m = NavigationMetrics::current();
+                let panel = StackContent::vertical(Spacing::Tight.value(), panel_children)
+                    .into_content_with_padding(
+                        FILES_STATUS_STACK_ID,
+                        Insets::new(m.pane_inset, m.pane_inset, m.pane_inset, m.pane_inset),
+                    );
                 replace_stack_children(host, FILES_BODY_SLOT_ID, vec![panel]);
             }
         }
@@ -678,11 +720,18 @@ impl WorkspaceFilesSurface {
 
             if let Some(sel) = vm.selected_path
                 && let Some(key) = self.path_to_key.get(sel).copied()
-                && let Some(tree) = host
-                    .get_mut(FILES_TREE_ID)
-                    .and_then(|c| c.component_mut::<TreeContent>())
             {
-                tree.select_key(key);
+                let needs_select = host
+                    .get(FILES_TREE_ID)
+                    .and_then(|c| c.component::<TreeContent>())
+                    .is_some_and(|tree| tree.selected_key() != Some(key));
+                if needs_select
+                    && let Some(tree) = host
+                        .get_mut(FILES_TREE_ID)
+                        .and_then(|c| c.component_mut::<TreeContent>())
+                {
+                    tree.select_key(key);
+                }
             }
         }
     }
@@ -876,6 +925,21 @@ mod tests {
             .and_then(|c| c.component::<Button>())
             .expect("hidden button");
         assert!(hidden_btn.is_selected());
+
+        // Second-consumer geometry contract at 240pt and 224pt widths.
+        let m = NavigationMetrics::current();
+        for pane_w in [240.0_f32, 224.0_f32] {
+            render_host(&mut host, pane_w, 480.0);
+            let search_f = host.get(FILES_SEARCH_ID).unwrap().frame();
+            let refresh_f = host.get(FILES_REFRESH_BTN_ID).unwrap().frame();
+            let tree_f = host.get(FILES_TREE_ID).unwrap().frame();
+            assert_eq!(search_f.min_x(), m.pane_inset);
+            assert_eq!(search_f.max_x(), pane_w - m.pane_inset);
+            assert_eq!(search_f.size.height, m.search_height);
+            assert!((refresh_f.center().x - m.trailing_center(pane_w)).abs() < 0.01);
+            assert_eq!(tree_f.min_x(), m.pane_inset);
+            assert_eq!(tree_f.max_x(), pane_w - m.pane_inset);
+        }
     }
 
     #[test]

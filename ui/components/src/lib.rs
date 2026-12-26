@@ -17,6 +17,7 @@ pub mod sidechat;
 pub mod summary;
 pub mod tasks_queue;
 pub mod transcript;
+pub mod transcript_paged_output;
 
 /// Display copy for the native workbench. The embedding app owns locale detection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,7 +52,7 @@ pub use changes::{
 };
 pub use child_run::{ChildRunIntent, ChildRunSurface, ChildRunSurfaceStatus};
 pub use composer::{
-    ComposerIntent, ComposerSurface, DraftProjectBarModel, DraftProjectOption,
+    ComposerIntent, ComposerSurface, DraftFolderOption, DraftProjectBarModel, DraftProjectOption,
     DraftSessionPresetBarModel, DraftSessionPresetOption, RunSetupIntent, RunSetupToolbar,
 };
 pub use files::{
@@ -65,8 +66,9 @@ pub use settings::{
 };
 pub use shell::AgentContainerShell;
 pub use sidebar::{
-    SidebarConnectionStatus, SidebarIntent, SidebarSearchRetryTargetModel,
-    SidebarSearchStatusModel, SidebarSurface, SidebarViewModel,
+    SidebarArchivedProjectItem, SidebarConnectionStatus, SidebarIntent,
+    SidebarSearchRetryTargetModel, SidebarSearchStatusModel, SidebarSelectionDiagnostics,
+    SidebarSurface, SidebarViewModel,
 };
 pub use sidechat::{SideChatIntent, SideChatSurface, SideChatSurfaceAccess};
 pub use summary::{SummaryIntent, SummarySurface};
@@ -75,6 +77,10 @@ pub use tasks_queue::{
     TasksQueueViewModel,
 };
 pub use transcript::{TranscriptIntent, TranscriptReader, TranscriptSurface};
+pub use transcript_paged_output::{
+    COMPOSER_CLEARANCE_GAP, PagedOutputAction, PagedOutputController, PagedOutputDiagnostics,
+    PagedOutputFrameInput,
+};
 
 use std::collections::BTreeMap;
 use tekes_agent_presentation::{ComposerDestination, RunScope, RunSnapshot};
@@ -790,6 +796,7 @@ pub(crate) mod ui_helpers {
         btn
     }
 
+    #[allow(dead_code)]
     pub(crate) fn icon_text_button(
         stack_id: ComponentId,
         icon_id: ComponentId,
@@ -1037,6 +1044,7 @@ pub(crate) mod test_support {
     #[derive(Default)]
     pub(crate) struct StubTextRenderer {
         pub drawn_texts: Vec<String>,
+        pub shaped_labels: Vec<String>,
         pub shaped_texts: Vec<String>,
         pub drawn_icons: Vec<String>,
     }
@@ -1160,6 +1168,7 @@ pub(crate) mod test_support {
             width: f32,
             _options: tekes_ui_text::LabelOptions,
         ) -> Option<Rc<tekes_ui_text::LabelLayout>> {
+            self.shaped_labels.push(text.to_owned());
             let paragraph = (*self.shape_surface(text, role, Some(width))).clone();
             Some(Rc::new(tekes_ui_text::LabelLayout::new(
                 text,

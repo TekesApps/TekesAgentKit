@@ -113,9 +113,9 @@ struct HarnessSettingsAdapter {
 }
 
 impl HarnessSettingsAdapter {
-    fn new() -> Self {
+    fn new_with_locale(locale: tekes_agent_components_ui::AgentLocale) -> Self {
         Self {
-            surface: HarnessSettingsSurface::new(),
+            surface: HarnessSettingsSurface::with_locale(locale),
             initialized: false,
         }
     }
@@ -181,6 +181,7 @@ impl AgentContainerAdapter for HarnessSettingsAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
+        self.surface.set_locale(workbench.locale());
         let Some(binding) = self.ensure_binding(workbench) else {
             return;
         };
@@ -227,16 +228,17 @@ impl HarnessSettingsContainer {
         id: impl Into<String>,
         workbench: SharedAgentWorkbench,
     ) -> Result<LocalContainer> {
+        let locale = workbench.locale();
         let container = ManagedAgentContainer::build_local(
             id,
             SETTINGS_SHELL_ID,
-            HarnessSettingsSurface::build_content(),
+            HarnessSettingsSurface::build_content_with_locale(locale),
             workbench,
-            HarnessSettingsAdapter::new(),
+            HarnessSettingsAdapter::new_with_locale(locale),
             false,
         )?;
         Ok(container
-            .title("Harness Settings")
+            .title(locale.text("Harness Settings", "引擎设置"))
             .switcher_icon("tekes-settings")
             .presentation(ContainerPresentation::Tab))
     }

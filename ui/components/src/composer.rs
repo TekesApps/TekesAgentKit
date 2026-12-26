@@ -10,7 +10,9 @@ use crate::ui_helpers::{
     CONVERSATION_GUTTER, CenteredColumn, card_panel, composer_panel, plain_icon, secondary_text,
 };
 use std::collections::BTreeMap;
-use tekes_agent_presentation::{ComposerArtifact, ComposerDestination, RunScope, RunSnapshot};
+use tekes_agent_presentation::{
+    ComposerArtifact, ComposerDestination, RunScope, RunSnapshot, draft_has_submittable_content,
+};
 use tekes_ui_controls::{
     ButtonFramePolicy, ButtonTextRenderer, ButtonVariant, DraftRevision, ExternalSelection,
     ExternalUndo, ExternalValueResult, ScrollArea, TextSurfacePresentation,
@@ -548,10 +550,20 @@ pub struct DraftSessionPresetBarModel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftFolderOption {
+    pub cwd: String,
+    pub label: String,
+    pub is_primary: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftProjectBarModel {
     pub active_label: String,
     pub active_path: String,
     pub options: Vec<DraftProjectOption>,
+    pub project_id: Option<String>,
+    pub folder_options: Vec<DraftFolderOption>,
     pub supports_host_folder_picker: bool,
     pub session_preset: Option<DraftSessionPresetBarModel>,
 }
@@ -589,6 +601,11 @@ pub enum ComposerIntent {
     SelectDraftProject {
         endpoint_id: String,
         workspace_id: String,
+    },
+    SelectDraftFolder {
+        endpoint_id: String,
+        project_id: String,
+        cwd: String,
     },
     OpenLocalProjectForDraft,
     OpenHostFolderForDraft,
@@ -953,17 +970,19 @@ impl ComposerSurface {
 
         let has_queued = queued.is_some();
         if let Some(item) = queued {
-            let preview = if item.text.chars().count() > 54 {
-                let head: String = item.text.chars().take(54).collect();
-                format!("{head}…")
-            } else {
-                item.text
-            };
+            let preview = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let mut steer_btn = Button::new(self.locale.text("Steer", "引导"));
             steer_btn.set_variant(ButtonVariant::Secondary);
-            let mut remove_btn = Button::new("×")
-                .with_accessible_name(self.locale.text("Remove queued prompt", "移除排队中的消息"));
+            let remove_label = self.locale.text("Remove queued prompt", "移除排队中的消息");
+            let mut remove_btn = Button::new(plain_icon(
+                COMPOSER_QUEUED_REMOVE_ICON_ID,
+                "tekes-remove-one",
+            ))
+            .with_accessible_name(remove_label)
+            .with_help(remove_label);
             remove_btn.set_variant(ButtonVariant::Secondary);
+            remove_btn.set_toolbar_icon_slot(true);
+            remove_btn.set_frame_policy(ButtonFramePolicy::Exact);
 
             let actions = Content::new(
                 ComponentId(421),
@@ -978,7 +997,8 @@ impl ComposerSurface {
             let row = StackContent::horizontal(
                 Spacing::Tight.value(),
                 vec![
-                    Content::new(COMPOSER_QUEUED_TEXT_ID, secondary_text(preview)),
+                    Content::new(COMPOSER_QUEUED_TEXT_ID, secondary_text(preview))
+                        .with_single_line_ellipsis(),
                     actions,
                 ],
             )
@@ -1024,6 +1044,12 @@ impl ComposerSurface {
                         "{}|{}|{}|{}|",
                         opt.endpoint_id, opt.workspace_id, opt.label, opt.selected
                     ));
+                }
+                if let Some(pid) = &bar.project_id {
+                    s.push_str(&format!(";pid:{pid}:"));
+                }
+                for f in &bar.folder_options {
+                    s.push_str(&format!("f:{}|{}|{}|", f.cwd, f.is_primary, f.selected));
                 }
                 if let Some(pbar) = &bar.session_preset {
                     s.push_str(&format!(
@@ -1115,6 +1141,74 @@ impl ComposerSurface {
         ));
 
         let mut row_children = vec![Content::new(COMPOSER_DRAFT_PROJECT_MENU_ID, menu)];
+        if bar.folder_options.len() > 1
+            && let Some(pid) = &bar.project_id
+        {
+            let active_ep = bar
+                .options
+                .iter()
+                .find(|o| o.selected)
+                .map(|o| o.endpoint_id.as_str())
+                .unwrap_or_default();
+            let folder_entries: Vec<MenuEntry> = bar
+                .folder_options
+                .iter()
+                .map(|f| {
+                    let suffix = if f.is_primary {
+                        self.locale.text(" (Default)", "（默认）")
+                    } else {
+                        ""
+                    };
+                    MenuEntry::Item {
+                        value: format!("folder:{active_ep}\x1f{pid}\x1f{}", f.cwd),
+                        label: format!("{}{suffix}", f.label),
+                        checked: Some(f.selected),
+                        disabled: false,
+                    }
+                })
+                .collect();
+            let active_folder = bar
+                .folder_options
+                .iter()
+                .find(|f| f.selected)
+                .or_else(|| bar.folder_options.iter().find(|f| f.is_primary))
+                .or_else(|| bar.folder_options.first());
+            let folder_label = active_folder
+                .map(|f| f.label.as_str())
+                .unwrap_or_else(|| self.locale.text("Folder", "目录"));
+            let folder_ax = format!(
+                "{}{folder_label}",
+                self.locale.text("Working directory: ", "工作目录：")
+            );
+            let folder_trigger_content = Content::new(
+                COMPOSER_DRAFT_FOLDER_TRIGGER_ROW_ID,
+                StackContent::horizontal(
+                    Spacing::Tight.value(),
+                    vec![
+                        plain_icon(COMPOSER_DRAFT_FOLDER_TRIGGER_ICON_ID, "tekes-folder"),
+                        Content::new(
+                            COMPOSER_DRAFT_FOLDER_TRIGGER_TEXT_ID,
+                            TextContent::new(folder_label),
+                        ),
+                        plain_icon(COMPOSER_DRAFT_FOLDER_TRIGGER_CHEVRON_ID, "tekes-expand"),
+                    ],
+                ),
+            );
+            let mut folder_menu = MenuContent::new(folder_ax.clone(), Vec::<String>::new())
+                .with_trigger_content(folder_ax, folder_trigger_content)
+                .expect("valid folder trigger content");
+            let _ = folder_menu.set_entries(folder_entries);
+            folder_menu.set_trigger_variant(ButtonVariant::Quiet);
+            folder_menu.set_trigger_help(Some(
+                self.locale
+                    .text(
+                        "Choose working directory for this new thread",
+                        "选择此新对话的工作目录",
+                    )
+                    .to_owned(),
+            ));
+            row_children.push(Content::new(COMPOSER_DRAFT_FOLDER_MENU_ID, folder_menu));
+        }
         if let Some(pbar) = &bar.session_preset {
             if !pbar.options.is_empty() {
                 let mut preset_entries = vec![MenuEntry::Item {
@@ -1316,8 +1410,8 @@ impl ComposerSurface {
                 }),
                 _ => false,
             };
-            self.restore_editor_focus =
-                (!switching || materializing_new_thread) && host.focused() == Some(COMPOSER_EDITOR_ID);
+            self.restore_editor_focus = (!switching || materializing_new_thread)
+                && host.focused() == Some(COMPOSER_EDITOR_ID);
             if host.focused() == Some(COMPOSER_EDITOR_ID) {
                 host.focus(None, false);
             }
@@ -1384,6 +1478,7 @@ impl ComposerSurface {
 
         let composing_now = Self::composing(host);
         let can_cancel = snapshot.run.as_ref().is_some_and(|r| r.can_cancel);
+        let can_send = self.can_send_now(host, snapshot, composing_now);
         let stop_changed = self.showing_stop != Some(can_cancel);
         if let Some(send) = host
             .get_mut(COMPOSER_SEND_BTN_ID)
@@ -1406,17 +1501,24 @@ impl ComposerSurface {
                     send.set_accessible_name(Some(label.to_owned()));
                     send.set_help(Some(label.to_owned()));
                 }
-                send.set_disabled(
-                    !snapshot.can_submit
-                        || composing_now
-                        || self
-                            .attachment_statuses
-                            .values()
-                            .any(|s| !matches!(s, AttachmentStatus::UploadFailed(_))),
-                );
+                send.set_disabled(!can_send);
             }
         }
         self.showing_stop = Some(can_cancel);
+    }
+
+    fn can_send_now(&self, host: &ContentHost, snapshot: &RunSnapshot, composing: bool) -> bool {
+        let effective_text = Self::editor_source(host).unwrap_or(snapshot.draft.text.as_str());
+        let has_content = draft_has_submittable_content(
+            effective_text,
+            &snapshot.draft.artifacts,
+            &snapshot.draft.annotations,
+        );
+        let uploading = self
+            .attachment_statuses
+            .values()
+            .any(|s| !matches!(s, AttachmentStatus::UploadFailed(_)));
+        snapshot.can_submit && has_content && !composing && !uploading
     }
 
     pub fn set_attachment_statuses(
@@ -1672,6 +1774,7 @@ impl ComposerSurface {
         }
 
         let can_cancel = snapshot.run.as_ref().is_some_and(|r| r.can_cancel);
+        let can_send = self.can_send_now(host, snapshot, composing);
         let cancel_epoch = snapshot
             .run
             .as_ref()
@@ -1694,6 +1797,25 @@ impl ComposerSurface {
                         out.push(ComposerIntent::OpenLocalProjectForDraft);
                     } else if value == "action:open_host" {
                         out.push(ComposerIntent::OpenHostFolderForDraft);
+                    }
+                }
+                continue;
+            }
+            if let Some(ContentActionPayload::MenuSelection(sel)) = &record.payload
+                && record.action.target == COMPOSER_DRAFT_FOLDER_MENU_ID
+            {
+                if let Some(value) = sel.value_path().and_then(|p| p.last())
+                    && let Some(rest) = value.strip_prefix("folder:")
+                {
+                    let mut parts = rest.splitn(3, '\x1f');
+                    if let (Some(endpoint_id), Some(project_id), Some(cwd)) =
+                        (parts.next(), parts.next(), parts.next())
+                    {
+                        out.push(ComposerIntent::SelectDraftFolder {
+                            endpoint_id: endpoint_id.to_owned(),
+                            project_id: project_id.to_owned(),
+                            cwd: cwd.to_owned(),
+                        });
                     }
                 }
                 continue;
@@ -1729,7 +1851,7 @@ impl ComposerSurface {
             {
                 match chip {
                     ChipTarget::RetrySend => {
-                        if !composing && snapshot.can_submit && !can_cancel {
+                        if can_send && !can_cancel {
                             out.push(ComposerIntent::Send {
                                 destination: dest.clone(),
                             });
@@ -1749,7 +1871,7 @@ impl ComposerSurface {
             match record.action.target {
                 id if id == COMPOSER_EDITOR_ID
                     && matches!(record.action.kind, ContentActionKind::Submit)
-                    && !composing =>
+                    && can_send =>
                 {
                     if let Some(dest) = &self.selected {
                         out.push(ComposerIntent::Send {
@@ -1769,7 +1891,7 @@ impl ComposerSurface {
                                 connection_epoch: cancel_epoch,
                             });
                         }
-                    } else if !composing && let Some(dest) = &self.selected {
+                    } else if can_send && let Some(dest) = &self.selected {
                         out.push(ComposerIntent::Send {
                             destination: dest.clone(),
                         });
@@ -2030,6 +2152,8 @@ mod tests {
         let draft_bar = DraftProjectBarModel {
             active_label: "default-project".to_owned(),
             active_path: "/tmp/default-project".to_owned(),
+            project_id: None,
+            folder_options: Vec::new(),
             options: vec![DraftProjectOption {
                 endpoint_id: "local".to_owned(),
                 workspace_id: "ws-1".to_owned(),
@@ -2111,15 +2235,17 @@ mod tests {
             destination: ComposerDestination::run(scope.clone()),
             generation: 1,
         });
-        snapshot.submissions.push(tekes_agent_presentation::SubmissionState {
-            id: "sub-idle".to_owned(),
-            destination: ComposerDestination::run(scope.clone()),
-            resolved_scope: Some(scope.clone()),
-            phase: tekes_agent_presentation::SubmissionPhase::Dispatched,
-            operation: "prompt".to_owned(),
-            message: None,
-            reconciled: true,
-        });
+        snapshot
+            .submissions
+            .push(tekes_agent_presentation::SubmissionState {
+                id: "sub-idle".to_owned(),
+                destination: ComposerDestination::run(scope.clone()),
+                resolved_scope: Some(scope.clone()),
+                phase: tekes_agent_presentation::SubmissionPhase::Dispatched,
+                operation: "prompt".to_owned(),
+                message: None,
+                reconciled: true,
+            });
         snapshot.run = Some(RunPresentation {
             scope: scope.clone(),
             connection_epoch: 1,
@@ -2226,6 +2352,214 @@ mod tests {
         assert!(
             surface.needs_focus_after_layout(),
             "actual NewThread -> Run materialization must preserve editor focus"
+        );
+    }
+
+    fn send_disabled(host: &ContentHost) -> bool {
+        host.get(COMPOSER_SEND_BTN_ID)
+            .and_then(|n| n.component::<Button>())
+            .expect("send button")
+            .is_disabled()
+    }
+
+    fn activate_record(
+        target: ComponentId,
+        kind: ContentActionKind,
+        mount: u64,
+    ) -> ContentActionRecord {
+        ContentActionRecord {
+            action: tekes_ui_controls::composition::ContentAction {
+                target,
+                kind,
+                source: tekes_ui_controls::composition::ContentActionSource::Pointer,
+            },
+            mount,
+            payload: None,
+        }
+    }
+
+    #[test]
+    fn issue_184_empty_whitespace_ime_guard_and_non_text_content_parity() {
+        let mut surface = ComposerSurface::new();
+        let mut host = ContentHost::with_actions(surface.content()).expect("composer host");
+        let base = base_snapshot();
+
+        // 1. Empty draft disables Send and blocks both Enter (Submit) and Click (Activate).
+        surface.sync(&mut host, &base, ResponsiveWidthMode::Expanded);
+        assert!(send_disabled(&host));
+        let send_mount = host.get(COMPOSER_SEND_BTN_ID).unwrap().mount_identity();
+        let editor_mount = host.get(COMPOSER_EDITOR_ID).unwrap().mount_identity();
+        assert!(
+            surface
+                .handle_actions(
+                    &host,
+                    &base,
+                    &[
+                        activate_record(
+                            COMPOSER_EDITOR_ID,
+                            ContentActionKind::Submit,
+                            editor_mount
+                        ),
+                        activate_record(
+                            COMPOSER_SEND_BTN_ID,
+                            ContentActionKind::Activate,
+                            send_mount
+                        ),
+                    ],
+                )
+                .is_empty()
+        );
+
+        // 2. Whitespace-only disables Send and blocks Submit/Click.
+        let mut ws = base.clone();
+        ws.draft.text = "   \t\n ".into();
+        surface.sync(&mut host, &ws, ResponsiveWidthMode::Expanded);
+        assert!(send_disabled(&host));
+        assert!(
+            surface
+                .handle_actions(
+                    &host,
+                    &ws,
+                    &[activate_record(
+                        COMPOSER_SEND_BTN_ID,
+                        ContentActionKind::Activate,
+                        host.get(COMPOSER_SEND_BTN_ID).unwrap().mount_identity(),
+                    )],
+                )
+                .is_empty()
+        );
+
+        // 3. First non-whitespace char enables Send and allows Enter/Click; deleting disables again.
+        let mut typed = base.clone();
+        typed.draft.text = "a".into();
+        surface.sync(&mut host, &typed, ResponsiveWidthMode::Expanded);
+        assert!(!send_disabled(&host));
+        let intents = surface.handle_actions(
+            &host,
+            &typed,
+            &[activate_record(
+                COMPOSER_EDITOR_ID,
+                ContentActionKind::Submit,
+                host.get(COMPOSER_EDITOR_ID).unwrap().mount_identity(),
+            )],
+        );
+        assert!(
+            intents
+                .iter()
+                .any(|i| matches!(i, ComposerIntent::Send { .. }))
+        );
+
+        // 4. Switching from populated session to empty NewThread draft immediately disables Send.
+        let mut empty_new = base.clone();
+        empty_new.selection = Some(tekes_agent_presentation::SelectionToken {
+            destination: ComposerDestination::NewThread {
+                endpoint_id: "local".into(),
+                workspace_id: "ws-1".into(),
+            },
+            generation: 9,
+        });
+        empty_new.draft.text.clear();
+        surface.sync(&mut host, &empty_new, ResponsiveWidthMode::Expanded);
+        assert!(send_disabled(&host));
+
+        // 5. Pure attachment, reference, skill, command, and annotation keep Send enabled with empty text.
+        for artifact in [
+            ComposerArtifact::Attachment {
+                id: "att-1".into(),
+                name: "file.png".into(),
+                content: serde_json::json!({"type": "image", "path": "file.png"}),
+                facts: Some(AttachmentFacts {
+                    byte_count: 10,
+                    attachment_id: None,
+                    media_type: Some("image/png".into()),
+                }),
+            },
+            ComposerArtifact::Reference {
+                id: "ref-1".into(),
+                mention: None,
+                path: Some("Cargo.toml".into()),
+                excerpt: None,
+            },
+            ComposerArtifact::Skill {
+                id: "sk-1".into(),
+                name: "lint".into(),
+                skill_id: "lint".into(),
+            },
+            ComposerArtifact::Command {
+                id: "cmd-1".into(),
+                name: "compact".into(),
+                supports_attachments: false,
+            },
+        ] {
+            let mut snap = base.clone();
+            snap.draft.artifacts.push(artifact);
+            surface.sync(&mut host, &snap, ResponsiveWidthMode::Expanded);
+            assert!(!send_disabled(&host), "non-text artifact must enable Send");
+        }
+
+        // 6. Uploading attachment disables Send; failed upload does NOT count as active upload.
+        let mut with_att = base.clone();
+        with_att.draft.artifacts.push(ComposerArtifact::Attachment {
+            id: "att-up".into(),
+            name: "doc.pdf".into(),
+            content: serde_json::json!({"type": "file", "path": "doc.pdf"}),
+            facts: None,
+        });
+        let mut uploading = BTreeMap::new();
+        uploading.insert("att-up".to_owned(), AttachmentStatus::Preparing);
+        surface.set_attachment_statuses(&mut host, true, uploading);
+        surface.sync(&mut host, &with_att, ResponsiveWidthMode::Expanded);
+        assert!(send_disabled(&host));
+
+        let mut failed = BTreeMap::new();
+        failed.insert(
+            "att-up".to_owned(),
+            AttachmentStatus::UploadFailed("timeout".to_owned()),
+        );
+        surface.set_attachment_statuses(&mut host, true, failed);
+        surface.sync(&mut host, &with_att, ResponsiveWidthMode::Expanded);
+        assert!(!send_disabled(&host));
+        surface.set_attachment_statuses(&mut host, true, BTreeMap::new());
+
+        // 7. Running session keeps Stop enabled even when input is empty, and blocks empty queued Enter.
+        let mut running = base.clone();
+        running.run = Some(RunPresentation {
+            scope: RunScope::main("local", "sess-1"),
+            connection_epoch: 1,
+            phase: RunPhase::Running,
+            connection: ConnectionPresentation {
+                phase: ConnectionPhase::Connected,
+                can_submit: true,
+                history_is_stale: false,
+                message: None,
+                read_only_reason: None,
+            },
+            can_submit: true,
+            can_cancel: true,
+            can_update_queue: false,
+            actionables: Vec::new(),
+            queue: Vec::new(),
+            jobs: Vec::new(),
+            error: None,
+            read_only_reason: None,
+        });
+        surface.sync(&mut host, &running, ResponsiveWidthMode::Expanded);
+        assert!(
+            !send_disabled(&host),
+            "Stop button must stay enabled while running"
+        );
+        let queued_empty = surface.handle_actions(
+            &host,
+            &running,
+            &[activate_record(
+                COMPOSER_EDITOR_ID,
+                ContentActionKind::Submit,
+                host.get(COMPOSER_EDITOR_ID).unwrap().mount_identity(),
+            )],
+        );
+        assert!(
+            queued_empty.is_empty(),
+            "empty queued Enter must be blocked"
         );
     }
 }

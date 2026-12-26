@@ -113,6 +113,7 @@ struct EndpointState {
     reject_queue_update: bool,
     model_delay_a: bool,
     approval_delay_a: bool,
+    controls_changed_b: bool,
     closed: Vec<String>,
 }
 
@@ -168,6 +169,7 @@ impl BlockerTestEndpoint {
                 reject_queue_update: false,
                 model_delay_a: false,
                 approval_delay_a: false,
+                controls_changed_b: false,
                 closed: Vec::new(),
             })),
             model_gate_a: Arc::new(Notify::new()),
@@ -438,7 +440,13 @@ impl SessionEndpoint for TestSessionEndpoint {
                 if sid == "a" && self.source.inner.lock().unwrap().model_delay_a {
                     self.source.model_gate_a.notified().await;
                 }
-                let selected = if sid == "a" { "model-a" } else { "model-b" };
+                let selected = if sid == "a"
+                    || (sid == "b" && self.source.inner.lock().unwrap().controls_changed_b)
+                {
+                    "model-a"
+                } else {
+                    "model-b"
+                };
                 Ok(json!({
                     "groups": [{
                         "id": "mock",
@@ -463,7 +471,9 @@ impl SessionEndpoint for TestSessionEndpoint {
                 if sid == "a" && self.source.inner.lock().unwrap().approval_delay_a {
                     self.source.approval_gate_a.notified().await;
                 }
-                let mode = if sid == "a" {
+                let mode = if sid == "a"
+                    || (sid == "b" && self.source.inner.lock().unwrap().controls_changed_b)
+                {
                     "danger-full-access"
                 } else {
                     "read-only"
@@ -1138,6 +1148,8 @@ fn blocker2_background_draft_and_delayed_model_approval_isolation() {
     // B's active UI controls and submission settings MUST stay model-b and read-only.
     assert_eq!(binding.selected_model(), "model-b");
     assert_eq!(binding.selected_preset(), "Read Only");
+    // Force a real mismatch at submit. Matching live settings skip redundant writes.
+    endpoint.inner.lock().unwrap().controls_changed_b = true;
     binding.submit_destination(&dest_b);
     for _ in 0..80 {
         if endpoint
@@ -1150,6 +1162,10 @@ fn blocker2_background_draft_and_delayed_model_approval_isolation() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let rpcs = endpoint.rpcs();
+    assert!(
+        rpcs.iter()
+            .any(|(m, p)| m == "session.prompt" && p["sessionId"] == "b")
+    );
     assert!(rpcs.iter().any(|(m, p)| {
         m == "session.selectModel" && p["sessionId"] == "b" && p["model"] == "model-b"
     }));

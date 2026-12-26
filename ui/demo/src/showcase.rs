@@ -524,6 +524,47 @@ impl AgentContainerAdapter for ShowcaseStageAdapter {
                         SidebarIntent::OpenProject => {
                             let _ = workbench.open_local_project(false);
                         }
+                        SidebarIntent::CreateManagedProject {
+                            endpoint_id,
+                            name,
+                            folders,
+                            primary_folder,
+                        } => {
+                            let _ = workbench.create_managed_project(
+                                &endpoint_id,
+                                &name,
+                                &folders,
+                                Some(&primary_folder),
+                                false,
+                            );
+                        }
+                        SidebarIntent::UpdateManagedProject {
+                            project_id,
+                            name,
+                            folders,
+                            primary_folder,
+                        } => {
+                            let _ = workbench.update_managed_project(
+                                &project_id,
+                                &name,
+                                &folders,
+                                Some(&primary_folder),
+                            );
+                        }
+                        SidebarIntent::ArchiveManagedProject { project_id, .. } => {
+                            if let Some(pid) = project_id {
+                                let _ = workbench.set_managed_project_archived(&pid, true);
+                            }
+                        }
+                        SidebarIntent::RestoreManagedProject { project_id } => {
+                            let _ = workbench.set_managed_project_archived(&project_id, false);
+                        }
+                        SidebarIntent::PickFolderForProjectForm
+                        | SidebarIntent::RequestEditProject { .. }
+                        | SidebarIntent::OpenArchivedProjects => {}
+                        SidebarIntent::CopyText(text) => {
+                            let _ = workbench.copy_to_clipboard(&text);
+                        }
                         SidebarIntent::SelectWorkspace {
                             endpoint_id, path, ..
                         } => {
@@ -977,6 +1018,11 @@ fn apply_composer_intents(
                 endpoint_id,
                 workspace_id,
             } => workbench.retarget_draft_project(&endpoint_id, &workspace_id),
+            ComposerIntent::SelectDraftFolder {
+                endpoint_id,
+                project_id,
+                cwd,
+            } => workbench.retarget_draft_folder(&endpoint_id, &project_id, &cwd),
             ComposerIntent::OpenLocalProjectForDraft => {
                 let _ = workbench.open_local_project(true);
             }

@@ -754,27 +754,38 @@ impl SideChatBinding {
 
     pub fn send_prompt(&self) -> Result<()> {
         let (ctrl, scope) = {
-            let guard = self.state.lock().expect("sidechat lock");
+            let mut guard = self.state.lock().expect("sidechat lock");
+            guard.last_error = None;
             (
                 guard.chat_controller.clone(),
                 guard.active_chat.as_ref().map(|c| c.scope.clone()),
             )
         };
         let Some(ctrl) = ctrl else {
-            return Err(tekes_agent_contract::unsupported("SideChat 尚未就绪"));
+            let err = tekes_agent_contract::unsupported("SideChat is not ready");
+            self.record_error(err.user_facing_message());
+            return Err(err);
         };
         let Some(scope) = scope else {
-            return Err(tekes_agent_contract::unsupported("SideChat 目标作用域缺失"));
+            let err = tekes_agent_contract::unsupported("SideChat target scope is missing");
+            self.record_error(err.user_facing_message());
+            return Err(err);
         };
         let dest = ComposerDestination::run(scope);
-        let ticket = ctrl.prepare(&dest, PromptMode::Queue)?;
+        let ticket = match ctrl.prepare(&dest, PromptMode::Queue) {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                self.record_error(err.user_facing_message());
+                return Err(err);
+            }
+        };
         let wake = Arc::clone(&self.wake);
         let state = Arc::clone(&self.state);
         self.handle.spawn(async move {
             if let Err(err) = ctrl.dispatch(ticket, None).await {
                 let mut guard = state.lock().expect("sidechat lock");
-                guard.last_error = Some(err.to_string());
-                guard.revision += 1;
+                guard.last_error = Some(err.user_facing_message());
+                guard.revision = guard.revision.saturating_add(1);
             }
             wake.wake();
         });
@@ -783,29 +794,56 @@ impl SideChatBinding {
 
     pub fn send_prompt_blocking(&self) -> Result<()> {
         let (ctrl, scope) = {
-            let guard = self.state.lock().expect("sidechat lock");
+            let mut guard = self.state.lock().expect("sidechat lock");
+            guard.last_error = None;
             (
                 guard.chat_controller.clone(),
                 guard.active_chat.as_ref().map(|c| c.scope.clone()),
             )
         };
         let Some(ctrl) = ctrl else {
-            return Err(tekes_agent_contract::unsupported("SideChat 尚未就绪"));
+            let err = tekes_agent_contract::unsupported("SideChat is not ready");
+            self.record_error(err.user_facing_message());
+            return Err(err);
         };
         let Some(scope) = scope else {
-            return Err(tekes_agent_contract::unsupported("SideChat 目标作用域缺失"));
+            let err = tekes_agent_contract::unsupported("SideChat target scope is missing");
+            self.record_error(err.user_facing_message());
+            return Err(err);
         };
         let dest = ComposerDestination::run(scope);
-        let ticket = ctrl.prepare(&dest, PromptMode::Queue)?;
+        let ticket = match ctrl.prepare(&dest, PromptMode::Queue) {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                self.record_error(err.user_facing_message());
+                return Err(err);
+            }
+        };
         let res = self.handle.block_on(ctrl.dispatch(ticket, None));
         let mut guard = self.state.lock().expect("sidechat lock");
         if let Err(err) = &res {
-            guard.last_error = Some(err.to_string());
+            guard.last_error = Some(err.user_facing_message());
         }
         guard.revision = guard.revision.saturating_add(1);
         drop(guard);
         self.wake.wake();
         res.map(|_| ())
+    }
+
+    fn record_error(&self, message: String) {
+        let mut guard = self.state.lock().expect("sidechat lock");
+        guard.last_error = Some(message);
+        guard.revision = guard.revision.saturating_add(1);
+        drop(guard);
+        self.wake.wake();
+    }
+
+    pub fn set_last_error(&self, error: Option<String>) {
+        let mut guard = self.state.lock().expect("sidechat lock");
+        guard.last_error = error;
+        guard.revision = guard.revision.saturating_add(1);
+        drop(guard);
+        self.wake.wake();
     }
 
     pub fn close_owned_blocking(&self) -> Result<()> {
@@ -814,7 +852,7 @@ impl SideChatBinding {
             guard
                 .active_chat
                 .clone()
-                .ok_or_else(|| tekes_agent_contract::unsupported("没有打开的 SideChat"))?
+                .ok_or_else(|| tekes_agent_contract::unsupported("No active SideChat branch"))?
         };
         let rpc_id = format!(
             "sidechat-close-{}",
@@ -922,7 +960,7 @@ impl SideChatBinding {
                 SideChatPhase::Unknown => SideChatAccess::Unknown(
                     chat.error
                         .clone()
-                        .unwrap_or_else(|| "SideChat 状态未知，请先对账".to_owned()),
+                        .unwrap_or_else(|| "SideChat state is unknown; reconcile first".to_owned()),
                 ),
                 SideChatPhase::Ready => match support {
                     Some(true) => SideChatAccess::Available,

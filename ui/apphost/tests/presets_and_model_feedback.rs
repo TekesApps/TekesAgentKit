@@ -179,10 +179,13 @@ struct MockState {
     upload_calls: Vec<Value>,
     reject_upload: Option<usize>,
     history: Vec<Value>,
+    history_by_session: BTreeMap<String, Vec<Value>>,
     preview_calls: Vec<Value>,
     session_models_map: BTreeMap<String, (String, String, Option<String>)>,
     inventory_items: Vec<Value>,
     next_session_num: u64,
+    custom_models_groups: Option<Vec<Value>>,
+    approvals_policy: Option<Value>,
 }
 
 struct PresetMockConnector {
@@ -255,7 +258,13 @@ impl SessionEndpoint for PresetMockEndpoint {
                     .chain(stream::pending()),
             )),
             StreamTarget::SessionJournal { address, .. } => {
-                let history = self.state.lock().unwrap().history.clone();
+                let history = {
+                    let st = self.state.lock().unwrap();
+                    st.history_by_session
+                        .get(&address.session_id)
+                        .cloned()
+                        .unwrap_or_else(|| st.history.clone())
+                };
                 let frame = json!({
                     "type": "snapshot",
                     "snapshot": {
@@ -377,6 +386,20 @@ impl SessionEndpoint for PresetMockEndpoint {
                 self.state.lock().unwrap().prompt_calls.push(payload);
                 Ok(json!({ "accepted": true }))
             }
+            "approvals.policy" => {
+                let st = self.state.lock().unwrap();
+                Ok(st.approvals_policy.clone().unwrap_or_else(|| {
+                    json!({
+                        "threadLevel": [
+                            { "value": "workspace-write", "title": "Workspace Write" },
+                            { "value": "read-only", "title": "Read Only" },
+                            { "value": "danger-full-access", "title": "Full Access" }
+                        ]
+                    })
+                }))
+            }
+            "approvals.mode" => Ok(json!({ "mode": "workspace-write" })),
+            "approvals.select" => Ok(json!({ "mode": payload["mode"] })),
             "session.models" | "models.list" => {
                 let st = self.state.lock().unwrap();
                 let sid = payload.get("sessionId").and_then(Value::as_str);
@@ -393,9 +416,7 @@ impl SessionEndpoint for PresetMockEndpoint {
                 if let Some(eff) = cur_e {
                     current["reasoningEffort"] = json!(eff);
                 }
-                Ok(json!({
-                    "current": current,
-                    "groups": [{
+                let groups = st.custom_models_groups.clone().unwrap_or_else(|| vec![json!({
                         "id": "p1",
                         "name": "Primary",
                         "models": [
@@ -419,7 +440,10 @@ impl SessionEndpoint for PresetMockEndpoint {
                             },
                             {"id":"plain", "name":"plain", "enabled":true}
                         ]
-                    }]
+                    })]);
+                Ok(json!({
+                    "current": current,
+                    "groups": groups
                 }))
             }
             "session.selectModel" => {
@@ -817,30 +841,39 @@ fn existing_session_displays_locked_preset_and_ignores_toolbar_edits() {
 
     let extract_preset_item = |wb: &SharedAgentWorkbench| {
         let items = AgentRunContainer::build_toolbar_items(wb);
-        assert_eq!(items.len(), 4);
-        match &items[2] {
-            LocalToolbarItem::Group(group) => {
-                assert_eq!(group.id, RUN_TOOLBAR_SETUP_GROUP_ID);
-            }
-            other => panic!("expected model/effort group, got {other:?}"),
-        }
-        match &items[3] {
-            LocalToolbarItem::Menu(m) => {
+        assert_eq!(items.len(), 1);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            panic!("expected single compact setup group, got {items:?}");
+        };
+        assert_eq!(group.id, RUN_TOOLBAR_SETUP_GROUP_ID);
+        assert!(group.plain);
+        assert_eq!(
+            group.overflow,
+            tekes_ui_app_host::LocalToolbarGroupOverflow::Split
+        );
+        assert_eq!(
+            group.overflow_clusters,
+            vec![vec![
+                tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD,
+                RUN_TOOLBAR_EFFORT_CMD
+            ]]
+        );
+        match group.items.last() {
+            Some(LocalToolbarItem::Menu(m)) => {
                 assert_eq!(m.id, RUN_TOOLBAR_SESSION_PRESET_CMD);
+                assert!(m.icon.is_none());
+                assert!(!m.dropdown_indicator);
                 m.clone()
             }
-            other => panic!("expected standalone preset menu, got {other:?}"),
+            other => panic!("expected preset menu at end of setup group, got {other:?}"),
         }
     };
 
     run.open_initial_session("s-coding").unwrap();
     let m1 = extract_preset_item(&wb);
     assert_eq!(m1.title, "Coding");
-    assert!(
-        m1.entries
-            .iter()
-            .all(|e| matches!(e, MenuEntry::Item { disabled: true, .. }))
-    );
+    assert!(!m1.enabled);
+    assert!(m1.entries.is_empty());
 
     // Toolbar edits on an existing session must not alter draft selection.
     assert!(AgentRunContainer::handle_toolbar_action(
@@ -931,8 +964,17 @@ fn select_model_reconciles_success_rolls_back_rejection_and_isolates_sessions() 
             && run.selected_effort() == "Medium"
     }));
     let err_s1 = run.error_for_session(Some("s1")).unwrap();
-    assert!(err_s1.contains("Model selection failed"), "got {err_s1}");
+    assert!(
+        err_s1.contains("Model unavailable; previous selection kept"),
+        "got {err_s1}"
+    );
+    assert!(
+        err_s1.contains("Choose another model or check Settings"),
+        "got {err_s1}"
+    );
     assert!(err_s1.contains("Model is unavailable"), "got {err_s1}");
+    assert!(err_s1.contains("model-unavailable"), "got {err_s1}");
+    assert!(err_s1.contains("bad-model"), "got {err_s1}");
 
     // 2) Switching to s2 must show clean error=None and s2's own model state.
     run.open_initial_session("s2").unwrap();
@@ -993,9 +1035,9 @@ fn switching_to_a_model_without_reasoning_removes_effort_but_keeps_the_preset_me
     for (model, supports_effort) in [("gpt-5", true), ("plain", false), ("gpt-5-mini", true)] {
         assert!(run.select_provider_and_model(Some("p1"), model));
         let items = AgentRunContainer::build_toolbar_items(&wb);
-        assert_eq!(items.len(), 4);
-        let LocalToolbarItem::Group(group) = &items[2] else {
-            panic!("expected model/effort group")
+        assert_eq!(items.len(), 1);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            panic!("expected single compact setup group")
         };
         assert_eq!(
             group
@@ -1004,7 +1046,10 @@ fn switching_to_a_model_without_reasoning_removes_effort_but_keeps_the_preset_me
                 .any(|item| item.id() == RUN_TOOLBAR_EFFORT_CMD),
             supports_effort
         );
-        assert_eq!(items.last().unwrap().id(), RUN_TOOLBAR_SESSION_PRESET_CMD);
+        assert_eq!(
+            group.items.last().unwrap().id(),
+            RUN_TOOLBAR_SESSION_PRESET_CMD
+        );
     }
 }
 
@@ -1019,22 +1064,24 @@ fn disabled_session_preset_control_keeps_legacy_four_item_toolbar() {
     );
     assert!(!wb.shows_session_preset_control());
     let items = AgentRunContainer::build_toolbar_items(&wb);
-    assert_eq!(items.len(), 3);
-    match &items[2] {
-        LocalToolbarItem::Group(group) => {
-            assert_eq!(group.items.len(), 2);
-            // This endpoint supplies neither models nor an effort catalog.
-            for item in &group.items {
-                let LocalToolbarItem::Menu(menu) = item else {
-                    panic!("expected setup menu")
-                };
-                assert!(!menu.enabled);
-                assert!(!menu.dropdown_indicator);
-                assert!(menu.entries.is_empty());
-                assert!(matches!(menu.title.as_str(), "Model" | "Effort"));
-            }
+    assert_eq!(items.len(), 1);
+    let LocalToolbarItem::Group(group) = &items[0] else {
+        panic!("expected single compact setup group");
+    };
+    assert_eq!(group.items.len(), 3);
+    match &group.items[2] {
+        LocalToolbarItem::Button(status) => {
+            assert_eq!(status.id, tekes_agent_apphost::RUN_TOOLBAR_MODEL_STATUS_CMD);
+            assert!(!status.enabled);
+            assert_eq!(status.title, "No models");
+            assert!(
+                status
+                    .tooltip
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Settings") || t.contains("models"))
+            );
         }
-        other => panic!("expected model/effort group, got {other:?}"),
+        other => panic!("expected non-menu model status button, got {other:?}"),
     }
 }
 
@@ -1326,9 +1373,16 @@ fn draft_harness_routes_only_the_captured_input_and_local_bytes_to_the_chosen_en
     assert_eq!(source.draft_snapshot(), original);
     let items = AgentRunContainer::build_toolbar_items(&wb);
     assert_eq!(items.len(), 1);
-    let LocalToolbarItem::Menu(menu) = &items[0] else {
+    let LocalToolbarItem::Group(group) = &items[0] else {
+        panic!("routed harness group")
+    };
+    assert_eq!(group.items.len(), 1);
+    let LocalToolbarItem::Menu(menu) = &group.items[0] else {
         panic!("harness menu")
     };
+    assert!(menu.enabled);
+    assert!(menu.icon.is_none());
+    assert!(!menu.dropdown_indicator);
     assert!(
         menu.entries.iter().any(
             |e| matches!(e, MenuEntry::Item { value, checked: Some(true), .. } if value == "Pi")
@@ -1533,4 +1587,552 @@ fn project_picker_moves_routes_only_with_unblocked_new_thread_inputs() {
         *moves.borrow(),
         vec![(original, local.clone()), (local, pi)]
     );
+}
+
+#[test]
+fn p23a_configure_agent_hook_distinct_from_settings_with_fallback() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let wb = SharedAgentWorkbench::new();
+    let settings_calls = Rc::new(Cell::new(0u32));
+    let configure_calls = Rc::new(Cell::new(0u32));
+
+    let sc = settings_calls.clone();
+    wb.set_open_settings_hook(move || sc.set(sc.get() + 1));
+
+    // Unset configure_agent_hook falls back to open_settings_hook.
+    wb.trigger_configure_agent();
+    assert_eq!(settings_calls.get(), 1);
+    assert_eq!(configure_calls.get(), 0);
+
+    // Once set, configure_agent_hook and open_settings_hook dispatch independently.
+    let cc = configure_calls.clone();
+    wb.set_configure_agent_hook(move || cc.set(cc.get() + 1));
+    wb.trigger_configure_agent();
+    assert_eq!(settings_calls.get(), 1);
+    assert_eq!(configure_calls.get(), 1);
+    wb.trigger_open_settings();
+    assert_eq!(settings_calls.get(), 2);
+    assert_eq!(configure_calls.get(), 1);
+}
+
+#[test]
+fn p23a_zh_approvals_localize_preserve_custom_and_enforce_full_access_confirm() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        approvals_policy: Some(json!({
+            "threadLevel": [
+                { "value": "workspace-write", "title": "Workspace Write" },
+                { "value": "read-only", "title": "Read Only" },
+                { "value": "danger-full-access", "title": "Full Access" },
+                { "value": "team-sandbox", "title": "Team Sandbox" }
+            ]
+        })),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&[
+            "approvals.policy",
+            "approvals.mode",
+            "approvals.select",
+            "models.list",
+        ]),
+        Arc::clone(&state),
+    );
+    wb.set_locale(tekes_agent_apphost::AgentLocale::ZhHans);
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/proj-zh", false);
+    run.refresh_controls_blocking();
+
+    let items = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(group) = &items[0] else {
+        panic!("expected setup group");
+    };
+    let LocalToolbarItem::Menu(approval) = &group.items[1] else {
+        panic!("expected approval menu");
+    };
+    assert_eq!(approval.title, "工作区写入");
+    assert!(approval.icon.is_none());
+    assert!(!approval.dropdown_indicator);
+    assert!(approval.enabled);
+    let pairs: Vec<(&str, &str)> = approval
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item { value, label, .. } => Some((value.as_str(), label.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("workspace-write", "工作区写入"),
+            ("read-only", "只读"),
+            ("danger-full-access", "完全访问"),
+            ("team-sandbox", "Team Sandbox"),
+        ]
+    );
+
+    // Full Access confirmation still blocks in ZH when unconfirmed, succeeds when confirmed.
+    let full_action = LocalToolbarAction {
+        id: tekes_agent_apphost::RUN_TOOLBAR_APPROVAL_CMD,
+        source: ContentActionSource::Pointer,
+        payload: menu_selection_payload("danger-full-access"),
+    };
+    assert!(AgentRunContainer::handle_toolbar_action(&wb, &full_action));
+    assert_eq!(
+        run.selected_approval_value().as_deref(),
+        Some("workspace-write")
+    );
+
+    wb.set_full_access_confirmation(|| true);
+    assert!(AgentRunContainer::handle_toolbar_action(&wb, &full_action));
+    assert_eq!(
+        run.selected_approval_value().as_deref(),
+        Some("danger-full-access")
+    );
+    let updated = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(updated_group) = &updated[0] else {
+        panic!("expected setup group");
+    };
+    let LocalToolbarItem::Menu(updated_approval) = &updated_group.items[1] else {
+        panic!("expected approval menu");
+    };
+    assert_eq!(updated_approval.title, "完全访问");
+    assert!(updated_approval.icon.is_none());
+    assert!(!updated_approval.dropdown_indicator);
+    assert_eq!(
+        updated_approval.tone,
+        tekes_ui_app_host::LocalToolbarTone::Warning
+    );
+}
+
+#[test]
+fn p23a_duplicate_models_disambiguate_send_raw_ids_and_single_model_hides_default_effort() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        inventory_items: vec![json!({
+            "sessionId": "s-dup",
+            "title": "Dup Test",
+            "cwd": "/tmp/proj-dup",
+            "status": "idle",
+            "running": false,
+            "blank": false,
+            "updatedAt": 1_760_000_000_000_i64
+        })],
+        custom_models_groups: Some(vec![
+            json!({
+                "id": "provider-a",
+                "name": "Alpha",
+                "models": [{
+                    "id": "shared-model",
+                    "name": "shared-model",
+                    "enabled": true,
+                    "reasoning": { "efforts": [{ "id": "low" }, { "id": "high" }], "defaultEffort": "low" }
+                }]
+            }),
+            json!({
+                "id": "provider-b",
+                "name": "Beta",
+                "models": [{
+                    "id": "shared-model",
+                    "name": "shared-model",
+                    "enabled": true,
+                    "reasoning": { "efforts": [{ "id": "Default" }] }
+                }]
+            }),
+        ]),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&["models.list", "session.models", "session.selectModel"]),
+        Arc::clone(&state),
+    );
+    wb.set_locale(tekes_agent_apphost::AgentLocale::ZhHans);
+    run.select_session("s-dup");
+    run.refresh_controls_blocking();
+
+    let items = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(group) = &items[0] else {
+        panic!("expected setup group");
+    };
+    let LocalToolbarItem::Menu(model_menu) = &group.items[2] else {
+        panic!("expected model menu");
+    };
+    let model_entries: Vec<(String, String)> = model_menu
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item { value, label, .. } => Some((value.clone(), label.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(model_entries.len(), 2);
+    assert_eq!(model_entries[0].1, "shared-model · provider-a");
+    assert_eq!(model_entries[1].1, "shared-model · provider-b");
+    assert_ne!(model_entries[0].0, model_entries[1].0);
+
+    // Select provider-b's duplicate model using its stable encoded key.
+    let pick_b = LocalToolbarAction {
+        id: tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD,
+        source: ContentActionSource::Pointer,
+        payload: menu_selection_payload(&model_entries[1].0),
+    };
+    assert!(AgentRunContainer::handle_toolbar_action(&wb, &pick_b));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state.lock().unwrap().select_model_calls.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let sent = state
+        .lock()
+        .unwrap()
+        .select_model_calls
+        .last()
+        .cloned()
+        .expect("selectModel call");
+    assert_eq!(sent["provider"], "provider-b");
+    assert_eq!(sent["model"], "shared-model");
+
+    // Sole "Default" effort on provider-b hides the Effort selector entirely.
+    let after = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(after_group) = &after[0] else {
+        panic!("expected setup group after selecting provider-b");
+    };
+    assert_eq!(after_group.items.len(), 3);
+    assert_eq!(
+        after_group.items[2].id(),
+        tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD
+    );
+}
+
+#[test]
+fn p23a_single_model_works_and_running_session_locks_toolbar() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        inventory_items: vec![json!({
+            "sessionId": "s-run",
+            "title": "Running Test",
+            "cwd": "/tmp/proj-run",
+            "status": "running",
+            "running": true,
+            "blank": false,
+            "updatedAt": 1_760_000_000_000_i64
+        })],
+        history_by_session: BTreeMap::from([
+            (
+                "s-idle".to_owned(),
+                vec![
+                    json!({
+                        "event": {
+                            "seq": 0,
+                            "time": 1_760_000_000_000_f64,
+                            "type": "turn/start",
+                            "data": { "turn": 1 }
+                        }
+                    }),
+                    json!({
+                        "event": {
+                            "seq": 1,
+                            "time": 1_760_000_001_000_f64,
+                            "type": "turn/end",
+                            "data": { "turn": 1 }
+                        }
+                    }),
+                ],
+            ),
+            (
+                "s-run".to_owned(),
+                vec![json!({
+                    "event": {
+                        "seq": 0,
+                        "time": 1_760_000_000_000_f64,
+                        "type": "turn/start",
+                        "data": { "turn": 1 }
+                    }
+                })],
+            ),
+        ]),
+        custom_models_groups: Some(vec![json!({
+            "id": "solo-provider",
+            "name": "Solo",
+            "models": [{
+                "id": "solo-model",
+                "name": "solo-model",
+                "enabled": true
+            }]
+        })]),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&[
+            "models.list",
+            "session.models",
+            "session.selectModel",
+            "approvals.policy",
+            "approvals.mode",
+            "approvals.select",
+        ]),
+        Arc::clone(&state),
+    );
+    wb.set_locale(tekes_agent_apphost::AgentLocale::ZhHans);
+    run.select_session("s-run");
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.run_snapshot()
+            .run
+            .as_ref()
+            .is_some_and(|r| r.phase == tekes_agent_presentation::RunPhase::Running)
+    }));
+    run.refresh_controls_blocking();
+    assert_eq!(
+        run.run_snapshot().run.as_ref().map(|r| r.phase.clone()),
+        Some(tekes_agent_presentation::RunPhase::Running)
+    );
+
+    let items = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(group) = &items[0] else {
+        panic!("expected single setup group");
+    };
+    assert_eq!(group.items.len(), 3);
+    let LocalToolbarItem::Menu(harness) = &group.items[0] else {
+        panic!("expected harness menu");
+    };
+    assert!(!harness.enabled);
+    assert!(!harness.dropdown_indicator);
+    assert!(harness.icon.is_none());
+    assert!(harness.entries.is_empty());
+
+    let LocalToolbarItem::Menu(approval) = &group.items[1] else {
+        panic!("expected approval menu");
+    };
+    assert!(!approval.enabled);
+    assert!(!approval.dropdown_indicator);
+    assert!(approval.icon.is_none());
+    assert!(approval.entries.is_empty());
+
+    let LocalToolbarItem::Menu(model_menu) = &group.items[2] else {
+        panic!("expected single model menu");
+    };
+    assert_eq!(model_menu.title, "solo-model");
+    assert!(!model_menu.enabled);
+    assert!(!model_menu.dropdown_indicator);
+    assert!(model_menu.icon.is_none());
+    assert!(model_menu.entries.is_empty());
+
+    // Attempting to change approval while running must be ignored.
+    let attempt = LocalToolbarAction {
+        id: tekes_agent_apphost::RUN_TOOLBAR_APPROVAL_CMD,
+        source: ContentActionSource::Pointer,
+        payload: menu_selection_payload("read-only"),
+    };
+    assert!(AgentRunContainer::handle_toolbar_action(&wb, &attempt));
+    assert_eq!(
+        run.selected_approval_value().as_deref(),
+        Some("workspace-write")
+    );
+}
+
+#[test]
+fn p27_running_session_locks_model_and_effort_while_idle_session_keeps_them_interactive_and_text_only()
+ {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        inventory_items: vec![
+            json!({
+                "sessionId": "s-idle",
+                "title": "Idle Session",
+                "cwd": "/tmp/proj-p27",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_000_i64,
+                "preset": {
+                    "base": "general",
+                    "layers": [{ "kind": "inline", "id": "coding", "version": "1", "identity": "Coding" }]
+                }
+            }),
+            json!({
+                "sessionId": "s-run",
+                "title": "Running Session",
+                "cwd": "/tmp/proj-p27",
+                "status": "running",
+                "running": true,
+                "blank": false,
+                "updatedAt": 1_760_000_000_001_i64,
+                "preset": {
+                    "base": "general",
+                    "layers": [{ "kind": "inline", "id": "coding", "version": "1", "identity": "Coding" }]
+                }
+            }),
+        ],
+        history_by_session: BTreeMap::from([
+            (
+                "s-idle".to_owned(),
+                vec![
+                    json!({
+                        "event": {
+                            "seq": 0,
+                            "time": 1_760_000_000_000_f64,
+                            "type": "turn/start",
+                            "data": { "turn": 1 }
+                        }
+                    }),
+                    json!({
+                        "event": {
+                            "seq": 1,
+                            "time": 1_760_000_001_000_f64,
+                            "type": "turn/end",
+                            "data": { "turn": 1 }
+                        }
+                    }),
+                ],
+            ),
+            (
+                "s-run".to_owned(),
+                vec![json!({
+                    "event": {
+                        "seq": 0,
+                        "time": 1_760_000_000_000_f64,
+                        "type": "turn/start",
+                        "data": { "turn": 1 }
+                    }
+                })],
+            ),
+        ]),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&[
+            "models.list",
+            "session.models",
+            "session.selectModel",
+            "approvals.policy",
+            "approvals.mode",
+            "approvals.select",
+            "session.presets.describe",
+        ]),
+        Arc::clone(&state),
+    );
+    wb.set_shows_session_preset_control(true);
+
+    // 1. Draft: all 5 items interactive, text-only (no icon, no dropdown indicator), Auto preset checked.
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/proj-p27", false);
+    run.refresh_controls_blocking();
+    let draft_items = AgentRunContainer::build_toolbar_items(&wb);
+    assert_eq!(draft_items.len(), 1);
+    let LocalToolbarItem::Group(draft_group) = &draft_items[0] else {
+        panic!("expected single setup group");
+    };
+    assert!(draft_group.plain);
+    assert_eq!(
+        draft_group.overflow,
+        tekes_ui_app_host::LocalToolbarGroupOverflow::Split
+    );
+    assert_eq!(
+        draft_group.overflow_clusters,
+        vec![vec![
+            tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD,
+            RUN_TOOLBAR_EFFORT_CMD
+        ]]
+    );
+    assert_eq!(draft_group.items.len(), 5);
+    for item in &draft_group.items {
+        let LocalToolbarItem::Menu(m) = item else {
+            panic!("expected menu item in draft 5-item group, got {item:?}");
+        };
+        assert!(m.icon.is_none());
+        assert!(!m.dropdown_indicator);
+        assert!(m.enabled);
+        assert!(m.entries.iter().any(|e| matches!(
+            e,
+            MenuEntry::Item {
+                checked: Some(true),
+                disabled: false,
+                ..
+            }
+        )));
+    }
+
+    // 2. Idle existing session: wait until journal resolves to Idle and approvals load;
+    //    Harness & Mode locked (.enabled(false), empty entries);
+    //    Approval, Model & Effort remain interactive with checkmarks.
+    run.open_initial_session("s-idle").unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.run_snapshot()
+            .run
+            .as_ref()
+            .is_some_and(|r| r.phase == tekes_agent_presentation::RunPhase::Idle)
+    }));
+    run.refresh_controls_blocking();
+    assert!(
+        !run.approval_options().is_empty(),
+        "idle session must have approval options loaded"
+    );
+    let idle_items = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(idle_group) = &idle_items[0] else {
+        panic!("expected setup group");
+    };
+    assert_eq!(idle_group.items.len(), 5);
+    for (idx, expected_enabled) in [(0, false), (1, true), (2, true), (3, true), (4, false)] {
+        let LocalToolbarItem::Menu(m) = &idle_group.items[idx] else {
+            panic!("expected menu item at index {idx}");
+        };
+        assert!(m.icon.is_none());
+        assert!(!m.dropdown_indicator);
+        assert_eq!(
+            m.enabled, expected_enabled,
+            "unexpected enabled at index {idx}"
+        );
+        if expected_enabled {
+            assert!(!m.entries.is_empty());
+        } else {
+            assert!(m.entries.is_empty());
+        }
+    }
+
+    // 3. Running existing session: all 5 items locked (.enabled(false), empty entries),
+    //    and handle_toolbar_action ignores mutations.
+    run.select_session("s-run");
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.run_snapshot()
+            .run
+            .as_ref()
+            .is_some_and(|r| r.phase == tekes_agent_presentation::RunPhase::Running)
+    }));
+    run.refresh_controls_blocking();
+    let running_items = AgentRunContainer::build_toolbar_items(&wb);
+    let LocalToolbarItem::Group(running_group) = &running_items[0] else {
+        panic!("expected setup group");
+    };
+    assert_eq!(running_group.items.len(), 5);
+    for item in &running_group.items {
+        let LocalToolbarItem::Menu(m) = item else {
+            panic!("expected menu item");
+        };
+        assert!(m.icon.is_none());
+        assert!(!m.dropdown_indicator);
+        assert!(!m.enabled);
+        assert!(m.entries.is_empty());
+    }
+    let before_model = run.selected_model();
+    let before_effort = run.selected_effort();
+    for (cmd, val) in [
+        (tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD, "gpt-5-mini"),
+        (RUN_TOOLBAR_EFFORT_CMD, "High"),
+    ] {
+        assert!(AgentRunContainer::handle_toolbar_action(
+            &wb,
+            &LocalToolbarAction {
+                id: cmd,
+                source: ContentActionSource::Pointer,
+                payload: menu_selection_payload(val),
+            }
+        ));
+    }
+    assert_eq!(run.selected_model(), before_model);
+    assert_eq!(run.selected_effort(), before_effort);
 }

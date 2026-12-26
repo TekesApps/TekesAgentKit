@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use tekes_agent_components_ui::{AgentContainerShell, ResponsiveWidthMode};
 use tekes_ui_app_host::{
-    ContainerContent, ContainerOpenRequest, ContainerRenderContext, LocalContainer,
+    CommandStatus, ContainerContent, ContainerOpenRequest, ContainerRenderContext, LocalContainer,
     LocalToolbarAction, LocalToolbarItem, NavigationActivation, navigation,
 };
 use tekes_ui_controls::composition::{ComponentId, Content, ContentActionRecord, ContentHost};
@@ -125,14 +125,46 @@ pub trait AgentContainerAdapter {
     ) {
     }
 
-    /// Handle AppHost toolbar/menu commands routed to this container.
-    fn handle_command(
+    /// Called when a container transitions from hidden (`!active`) to visible (`active`).
+    fn on_became_active(&mut self, _host: &mut ContentHost, _workbench: &SharedAgentWorkbench) {}
+
+    /// Pure, repeatable three-state command query for AppHost responder routing.
+    ///
+    /// Returns [`CommandStatus::Unsupported`] by default so undeclared adapters do
+    /// not masquerade as command owners or block unrelated enclosing scopes.
+    fn query_command(
+        &self,
+        _host: &ContentHost,
+        _workbench: &SharedAgentWorkbench,
+        _command_id: u64,
+    ) -> CommandStatus {
+        CommandStatus::Unsupported
+    }
+
+    /// Execute an explicitly declared command after re-validation.
+    ///
+    /// Returns `Ok(true)` if executed, `Ok(false)` if not handled, or `Err` to
+    /// propagate a real failure without falling back.
+    fn execute_command(
         &mut self,
         _host: &mut ContentHost,
         _workbench: &SharedAgentWorkbench,
         _command_id: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Legacy command hook kept for explicit opt-in callers. Unimplemented
+    /// adapters fail explicitly rather than silently succeeding.
+    fn handle_command(
+        &mut self,
+        _host: &mut ContentHost,
+        _workbench: &SharedAgentWorkbench,
+        command_id: u64,
     ) -> Result<()> {
-        Ok(())
+        Err(anyhow::anyhow!(
+            "container adapter does not handle command {command_id}"
+        ))
     }
 
     /// Declare dynamic window/container toolbar items for this container.
@@ -169,6 +201,8 @@ pub trait AgentContainerAdapter {
         Ok(())
     }
 
+    fn post_render_sync(&mut self, _host: &mut ContentHost, _workbench: &SharedAgentWorkbench) {}
+
     fn handle_navigation_entry(
         &mut self,
         _host: &mut ContentHost,
@@ -189,6 +223,7 @@ pub struct ManagedAgentContainer<A: AgentContainerAdapter + 'static> {
     adapter: Rc<RefCell<A>>,
     emits_navigation: bool,
     active_flag: Rc<Cell<bool>>,
+    was_active: bool,
     arranged_width: Rc<Cell<f32>>,
     width_mode: Rc<Cell<ResponsiveWidthMode>>,
     last_applied_revision: u64,
@@ -272,6 +307,7 @@ impl<A: AgentContainerAdapter + 'static> ManagedAgentContainer<A> {
             adapter: adapter_rc,
             emits_navigation,
             active_flag,
+            was_active: true,
             arranged_width,
             width_mode,
             last_applied_revision: initial_rev,
@@ -302,6 +338,27 @@ impl<A: AgentContainerAdapter + 'static> ContainerContent for ManagedAgentContai
         visit(&mut self.host);
     }
 
+    fn with_host_ref(&self, visit: &mut dyn FnMut(&ContentHost)) {
+        visit(&self.host);
+    }
+
+    fn query_command(&self, command_id: u64) -> CommandStatus {
+        let Ok(adapter) = self.adapter.try_borrow() else {
+            return CommandStatus::disabled_with_reason("Container busy");
+        };
+        adapter.query_command(&self.host, &self.workbench, command_id)
+    }
+
+    fn execute_command(&mut self, command_id: u64) -> Result<bool> {
+        let status = self.query_command(command_id);
+        if !status.is_enabled() {
+            return Ok(false);
+        }
+        self.adapter
+            .borrow_mut()
+            .execute_command(&mut self.host, &self.workbench, command_id)
+    }
+
     fn prepare_for_render(&mut self) {
         self.workbench.poll_host_updates();
         if self.active_flag.get() {
@@ -311,10 +368,19 @@ impl<A: AgentContainerAdapter + 'static> ContainerContent for ManagedAgentContai
         }
         let current_rev = self.workbench.sync_background_revision();
         let current_width_mode = self.width_mode.get();
-        if !self.active_flag.get() {
+        let active = self.active_flag.get();
+        let became_active = active && !self.was_active;
+        self.was_active = active;
+        if !active {
             return;
         }
-        if current_rev != self.last_applied_revision
+        if became_active {
+            self.adapter
+                .borrow_mut()
+                .on_became_active(&mut self.host, &self.workbench);
+        }
+        if became_active
+            || current_rev != self.last_applied_revision
             || current_width_mode != self.last_applied_width_mode
         {
             self.adapter.borrow_mut().sync_from_workbench(
@@ -335,6 +401,9 @@ impl<A: AgentContainerAdapter + 'static> ContainerContent for ManagedAgentContai
     }
 
     fn finish_resources(&mut self, context: &mut ContainerRenderContext<'_>) -> Result<()> {
+        self.adapter
+            .borrow_mut()
+            .post_render_sync(&mut self.host, &self.workbench);
         self.adapter
             .borrow_mut()
             .finish_resources(&mut self.host, context)

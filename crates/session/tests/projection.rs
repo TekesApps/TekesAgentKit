@@ -455,3 +455,141 @@ fn a_confirmed_inventory_start_clears_only_its_sessions_operational_error() {
         Some("new failure")
     );
 }
+
+#[test]
+fn versioned_history_revision_rebaselines_unversioned_mirror_and_rejects_same_revision_conflicts() {
+    let old_error = json!({
+        "event": {
+            "seq": 2,
+            "type": "response/error",
+            "time": 2,
+            "data": {
+                "turn": 1,
+                "classification": "provider_terminal",
+                "recoverable": false,
+                "message": "The provider ended the response with an error."
+            }
+        }
+    });
+    let new_error = json!({
+        "event": {
+            "seq": 2,
+            "type": "response/error",
+            "time": 2,
+            "data": {
+                "turn": 1,
+                "classification": "provider_terminal",
+                "code": "provider_auth_failed",
+                "httpStatus": 401,
+                "recoverable": false,
+                "message": "Provider authentication failed (401). Check this provider's API key or credentials and retry."
+            }
+        }
+    });
+
+    // 1. Old unversioned mirror (None, journal_ready=false) upgraded to Kernel v8 (Some("projection-v8")):
+    //    existing strict AgentKit code cleanly re-baselines with zero crash and retains version identity.
+    let mut s = store();
+    s.apply(
+        "journal:s",
+        snapshot(
+            2,
+            vec![
+                event(0, "turn/start"),
+                event(1, "user/message"),
+                old_error.clone(),
+            ],
+            false,
+            None,
+        ),
+    )
+    .unwrap();
+    s.reset_journal("s"); // simulates mirror.load where journal_ready=false
+    s.apply(
+        "journal:s",
+        snapshot(
+            2,
+            vec![event(0, "turn/start"), event(1, "user/message"), new_error],
+            false,
+            Some("projection-v8"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(s.sessions["s"].tail_sequence, 2);
+    assert_eq!(s.sessions["s"].entries.len(), 3);
+    assert_eq!(
+        s.sessions["s"].history_revision.as_deref(),
+        Some("projection-v8")
+    );
+    assert_eq!(
+        s.sessions["s"].entries[&2].event.data["code"],
+        json!("provider_auth_failed")
+    );
+    assert_eq!(
+        s.sessions["s"].entries[&2].event.data["httpStatus"],
+        json!(401)
+    );
+    assert!(s.sessions["s"].journal_ready);
+
+    // 2. Same versioned revision (Some("projection-v8"), even after reset_journal / mirror reload)
+    //    receiving a conflicting duplicate MUST still reject it and leave entries untouched.
+    s.reset_journal("s");
+    let err = s
+        .apply(
+            "journal:s",
+            snapshot(
+                2,
+                vec![
+                    event(0, "turn/start"),
+                    event(1, "user/message"),
+                    old_error.clone(),
+                ],
+                false,
+                Some("projection-v8"),
+            ),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("conflicting snapshot duplicate"),
+        "expected conflicting snapshot duplicate on matching revision, got {err}"
+    );
+    assert_eq!(
+        s.sessions["s"].entries[&2].event.data["code"],
+        json!("provider_auth_failed")
+    );
+
+    // 3. Future revision bump (Some("projection-v8") -> Some("projection-v9")) cleanly re-baselines.
+    let v9_error = json!({
+        "event": {
+            "seq": 2,
+            "type": "response/error",
+            "time": 2,
+            "data": {
+                "turn": 1,
+                "classification": "provider_terminal",
+                "code": "provider_auth_failed",
+                "httpStatus": 401,
+                "recoverable": false,
+                "message": "Updated safe v9 message."
+            }
+        }
+    });
+    s.apply(
+        "journal:s",
+        snapshot(
+            2,
+            vec![event(0, "turn/start"), event(1, "user/message"), v9_error],
+            false,
+            Some("projection-v9"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        s.sessions["s"].history_revision.as_deref(),
+        Some("projection-v9")
+    );
+    assert_eq!(
+        s.sessions["s"].entries[&2].event.data["message"],
+        json!("Updated safe v9 message.")
+    );
+}

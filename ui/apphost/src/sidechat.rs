@@ -21,12 +21,16 @@ struct SideChatAdapter {
 }
 
 impl SideChatAdapter {
-    fn new(instance_id: impl Into<String>, skip_first_sync: bool) -> Self {
+    fn new(
+        instance_id: impl Into<String>,
+        locale: crate::AgentLocale,
+        skip_first_sync: bool,
+    ) -> Self {
         Self {
             instance_id: instance_id.into(),
             bound_key: None,
             skip_first_sync,
-            surface: SideChatSurface::new(),
+            surface: SideChatSurface::with_locale(locale),
             panel: Default::default(),
         }
     }
@@ -101,6 +105,7 @@ impl AgentContainerAdapter for SideChatAdapter {
             self.skip_first_sync = false;
             return;
         }
+        self.surface.set_locale(workbench.locale());
         let binding = self.ensure_binding(workbench);
         self.panel.sync(
             host,
@@ -109,6 +114,7 @@ impl AgentContainerAdapter for SideChatAdapter {
             binding.is_some(),
         );
         let Some(binding) = binding else {
+            self.surface.reset_transient_state();
             return;
         };
         let view = binding.view_snapshot();
@@ -140,10 +146,13 @@ impl AgentContainerAdapter for SideChatAdapter {
         workbench: &SharedAgentWorkbench,
         records: Vec<ContentActionRecord>,
     ) {
+        self.surface.set_locale(workbench.locale());
         let Some(binding) = workbench.sidechat_binding(self.binding_key()) else {
+            self.surface.reset_transient_state();
             return;
         };
         if !Self::current_binding(workbench, &binding) {
+            self.surface.reset_transient_state();
             return;
         }
         for intent in self.surface.handle_actions(host, &records) {
@@ -158,7 +167,8 @@ impl AgentContainerAdapter for SideChatAdapter {
                         })
                         && workbench.panel_parent_is_current(&parent)
                     {
-                        binding.create_for_parent(parent, Some("临时分支"));
+                        let default_title = workbench.locale().text("Side branch", "临时分支");
+                        binding.create_for_parent(parent, Some(default_title));
                     }
                 }
                 SideChatIntent::CloseDiscard => {
@@ -168,10 +178,34 @@ impl AgentContainerAdapter for SideChatAdapter {
                     binding.set_draft_text(text);
                 }
                 SideChatIntent::SendPrompt => {
-                    let _ = binding.send_prompt();
+                    if let Err(err) = binding.send_prompt() {
+                        binding.set_last_error(Some(err.user_facing_message()));
+                    }
                 }
             }
         }
+        // Immediately re-sync local collapse/confirm/send-error updates into ContentHost.
+        let view = binding.view_snapshot();
+        let access = match view.access {
+            SideChatAccess::Available => SideChatSurfaceAccess::Available,
+            SideChatAccess::Creating => SideChatSurfaceAccess::Creating,
+            SideChatAccess::Closing => SideChatSurfaceAccess::Closing,
+            SideChatAccess::Unsupported => SideChatSurfaceAccess::Unsupported,
+            SideChatAccess::Disconnected => SideChatSurfaceAccess::Disconnected,
+            SideChatAccess::Unknown(reason) => SideChatSurfaceAccess::Unknown(reason),
+            SideChatAccess::Closed => SideChatSurfaceAccess::Closed,
+        };
+        let title = view.chat.as_ref().map(|c| c.title.as_str());
+        let sid = view.chat.as_ref().map(|c| c.scope.session_id.as_str());
+        self.surface.sync(
+            host,
+            title,
+            sid,
+            &access,
+            view.run_snapshot.as_deref(),
+            view.error.as_deref(),
+            ResponsiveWidthMode::Expanded,
+        );
     }
 
     fn handle_container_key(&mut self, dedup_key: &str, _workbench: &SharedAgentWorkbench) {
@@ -189,13 +223,14 @@ impl SideChatContainer {
         skip_first_sync: bool,
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
-        let title = workbench.locale().text("SideChat", "侧边对话");
+        let locale = workbench.locale();
+        let title = locale.text("SideChat", "侧边对话");
         let container = ManagedAgentContainer::build_local(
             id.clone(),
             SIDECHAT_SHELL_ID,
-            SideChatSurface::build_content(),
+            SideChatSurface::build_content_with_locale(locale),
             workbench,
-            SideChatAdapter::new(id, skip_first_sync),
+            SideChatAdapter::new(id, locale, skip_first_sync),
             false,
         )?;
         Ok(container.title(title).switcher_icon("tekes-side-chat"))
@@ -212,9 +247,10 @@ impl SideChatContainer {
     /// Callers MUST NOT pre-declare `id` inside `OthersOptions.groups`.
     pub fn factory(id: impl Into<String>, workbench: SharedAgentWorkbench) -> ContainerFactory {
         let factory_id = id.into();
+        let factory_title = workbench.locale().text("SideChat", "侧边对话");
         ContainerFactory::local(
             factory_id,
-            "SideChat",
+            factory_title,
             ContainerMultiplicity::Multiple,
             move |instance_id| Self::build_inner(instance_id, workbench.clone(), true),
         )

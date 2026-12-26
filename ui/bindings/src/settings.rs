@@ -445,6 +445,8 @@ impl HarnessSettingsBinding {
             "settings-desc-{}",
             NEXT_SETTINGS_RPC.fetch_add(1, Ordering::Relaxed)
         );
+        let diag = std::env::var("TEKES_STARTUP_DIAG").as_deref() == Ok("1");
+        let t_hs = diag.then(std::time::Instant::now);
         self.handle.spawn(async move {
             let rt_check = Arc::clone(&runtime);
             let res = runtime
@@ -464,6 +466,7 @@ impl HarnessSettingsBinding {
                     },
                 )
                 .await;
+            let ok = res.is_ok();
             let mut guard = state.lock().expect("settings state lock");
             match res {
                 Ok(raw) => {
@@ -503,6 +506,12 @@ impl HarnessSettingsBinding {
             }
             guard.ui_revision = guard.ui_revision.saturating_add(1);
             drop(guard);
+            if let Some(t_hs) = t_hs {
+                eprintln!(
+                    "TEKES_STARTUP_PHASE phase=hs_refresh_done ok={ok} ms={:.2}",
+                    t_hs.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             wake.wake();
         });
     }

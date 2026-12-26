@@ -20,8 +20,9 @@ pub use fixture_wse::{DeterministicWorkspaceEndpoint, ReadOnlyFsWorkspaceEndpoin
 pub use run::{
     AVAILABLE_EFFORTS, AVAILABLE_HARNESSES, AVAILABLE_MODELS, AVAILABLE_PRESETS,
     ApprovalModeOption, DraftProjectTarget, HostDirectoryEntry, LockedSessionPreset,
-    ModelCatalogEntry, RunWorkbenchBinding, SessionPresetCatalogStatus, SessionPresetChoice,
-    SessionPresetEntry, SessionPresetSubmission, SidebarFilterMode, SidebarSessionRow,
+    ModelCatalogEntry, ModelToolbarOption, RunWorkbenchBinding, SessionPresetCatalogStatus,
+    SessionPresetChoice, SessionPresetEntry, SessionPresetSubmission, SidebarFilterMode,
+    SidebarSessionRow,
 };
 pub use settings::{
     HarnessSettingField, HarnessSettingKind, HarnessSettingsBinding, HarnessSettingsState,

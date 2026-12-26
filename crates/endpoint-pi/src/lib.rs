@@ -1202,7 +1202,20 @@ impl SessionEndpoint for PiSessionEndpoint {
                         .workspaces
                         .get(workspace_id)
                         .ok_or_else(|| unsupported("unknown workspace"))?;
-                    PathBuf::from(string(workspace, "path")?)
+                    let ws_path = PathBuf::from(string(workspace, "path")?);
+                    if let Some(requested_cwd) =
+                        payload["cwd"].as_str().filter(|s| !s.trim().is_empty())
+                    {
+                        let req_canon = PathBuf::from(requested_cwd)
+                            .canonicalize()
+                            .map_err(io_error)?;
+                        let ws_canon = ws_path.canonicalize().map_err(io_error)?;
+                        require(
+                            req_canon == ws_canon,
+                            "Pi workspaceId does not match requested cwd",
+                        )?;
+                    }
+                    ws_path
                 } else {
                     PathBuf::from(string(&payload, "cwd")?)
                 };
@@ -1721,5 +1734,65 @@ mod tests {
             .unwrap(),
             json!({"confirmed":true})
         );
+    }
+
+    #[tokio::test]
+    async fn session_create_rejects_mismatched_workspace_id_and_cwd() {
+        let root =
+            std::env::temp_dir().join(format!("agentkit-pi-mismatch-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("beta");
+        tokio::fs::create_dir_all(&dir_a).await.unwrap();
+        tokio::fs::create_dir_all(&dir_b).await.unwrap();
+        let connector = PiConnector::new(PiConfiguration::new(
+            PathBuf::from("/bin/false"),
+            root.join("data"),
+        ))
+        .await
+        .unwrap();
+        let ws_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut manifest = connector.context.manifest.lock().await;
+            manifest.workspaces.insert(
+                ws_id.clone(),
+                json!({
+                    "workspaceId": ws_id,
+                    "path": dir_a.canonicalize().unwrap(),
+                    "label": "alpha",
+                }),
+            );
+        }
+        let endpoint = PiSessionEndpoint {
+            context: connector.context.clone(),
+            generation: "test-mismatch".into(),
+            host: serde_json::from_value(json!({
+                "protocolVersion":3,
+                "product":{"name":"Pi","version":"1.3.0"},
+                "capabilities":[],"cwd":root,"home":root,
+                "attachedSessions":0,"canOpenPath":false
+            }))
+            .unwrap(),
+            windows: Arc::new(Mutex::new(BTreeMap::new())),
+            lifetime: tokio::sync::watch::channel(false).0,
+        };
+        let err = endpoint
+            .call(
+                "session.create",
+                json!({
+                    "workspaceId": ws_id,
+                    "cwd": dir_b.canonicalize().unwrap(),
+                }),
+                "mismatch-check",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("workspaceId does not match requested cwd"),
+            "unexpected error: {err}"
+        );
+        drop(endpoint);
+        drop(connector);
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 }
