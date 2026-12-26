@@ -2,6 +2,7 @@
 //! comparison scopes (`Last Turn`, `Uncommitted`, `Unstaged`, `Staged`, `Committed`, `Branch`),
 //! `Unified` / `Split` / `Stacked` diff layouts, branch switch/create, and selective file commit.
 
+use crate::AgentLocale;
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{card_panel, icon_button, icon_row, label_text, secondary_text};
@@ -160,6 +161,7 @@ pub enum ChangesReviewIntent {
 
 #[derive(Debug)]
 pub struct WorkspaceChangesSurface {
+    locale: AgentLocale,
     next_key: u64,
     dataset_gen: u64,
     last_workspace_key: String,
@@ -168,11 +170,13 @@ pub struct WorkspaceChangesSurface {
     last_list_sig: String,
     last_diff_sig: String,
     last_controls_sig: String,
+    last_banner_sig: String,
     last_drawer_sig: String,
     last_body_mode_sig: String,
     diff_revision_counter: u64,
     diff_context_lines: usize,
     branch_form_open: bool,
+    branch_form_repo: Option<(String, String)>,
     commit_drawer_open: bool,
     checkbox_paths: Vec<String>,
     last_cleared_notice: Option<String>,
@@ -186,7 +190,12 @@ impl Default for WorkspaceChangesSurface {
 
 impl WorkspaceChangesSurface {
     pub fn new() -> Self {
+        Self::with_locale(AgentLocale::En)
+    }
+
+    pub fn with_locale(locale: AgentLocale) -> Self {
         Self {
+            locale,
             next_key: 1,
             dataset_gen: 3,
             last_workspace_key: String::new(),
@@ -195,15 +204,21 @@ impl WorkspaceChangesSurface {
             last_list_sig: String::new(),
             last_diff_sig: String::new(),
             last_controls_sig: String::new(),
+            last_banner_sig: String::new(),
             last_drawer_sig: String::new(),
             last_body_mode_sig: String::new(),
             diff_revision_counter: 1,
             diff_context_lines: 3,
             branch_form_open: false,
+            branch_form_repo: None,
             commit_drawer_open: false,
             checkbox_paths: Vec::new(),
             last_cleared_notice: None,
         }
+    }
+
+    pub fn set_locale(&mut self, locale: AgentLocale) {
+        self.locale = locale;
     }
 
     pub fn diff_context_lines(&self) -> usize {
@@ -305,19 +320,29 @@ impl WorkspaceChangesSurface {
     }
 
     pub fn build_content() -> Content {
-        let mut repo_menu = MenuContent::new("Repository ▾", Vec::<String>::new());
+        Self::build_content_with_locale(AgentLocale::En)
+    }
+
+    pub fn build_content_with_locale(locale: AgentLocale) -> Content {
+        let mut repo_menu =
+            MenuContent::new(locale.text("Repository ▾", "仓库 ▾"), Vec::<String>::new());
         repo_menu.set_trigger_variant(ButtonVariant::Quiet);
-        repo_menu.set_trigger_accessible_name(Some("Repository".to_owned()));
+        repo_menu.set_trigger_accessible_name(Some(locale.text("Repository", "仓库").to_owned()));
 
-        let mut branch_menu = MenuContent::new("Branch ▾", Vec::<String>::new());
+        let mut branch_menu =
+            MenuContent::new(locale.text("Branch ▾", "分支 ▾"), Vec::<String>::new());
         branch_menu.set_trigger_variant(ButtonVariant::Quiet);
-        branch_menu.set_trigger_accessible_name(Some("Branch".to_owned()));
+        branch_menu.set_trigger_accessible_name(Some(locale.text("Branch", "分支").to_owned()));
 
-        let refresh_btn = icon_button(CHANGES_REFRESH_ICON_ID, "tekes-refresh", "Refresh review");
+        let refresh_btn = icon_button(
+            CHANGES_REFRESH_ICON_ID,
+            "tekes-refresh",
+            locale.text("Refresh review", "刷新审阅"),
+        );
         let quote_btn = icon_button(
             CHANGES_QUOTE_ICON_ID,
             "tekes-quote",
-            "Quote diff to conversation",
+            locale.text("Quote diff to conversation", "引用差异到对话"),
         );
 
         let header_row = StackContent::horizontal(
@@ -325,7 +350,10 @@ impl WorkspaceChangesSurface {
             vec![
                 Content::new(CHANGES_REPO_MENU_ID, repo_menu),
                 Content::new(CHANGES_BRANCH_MENU_ID, branch_menu),
-                Content::new(CHANGES_HEADER_ID, label_text("Changes")),
+                Content::new(
+                    CHANGES_HEADER_ID,
+                    label_text(locale.text("Changes", "变更")),
+                ),
                 Content::new(CHANGES_REFRESH_BTN_ID, refresh_btn),
                 Content::new(CHANGES_QUOTE_BTN_ID, quote_btn),
             ],
@@ -333,13 +361,20 @@ impl WorkspaceChangesSurface {
         .with_flexible_child(CHANGES_HEADER_ID)
         .into_content_with_distribution(CHANGES_HEADER_ROW_ID, MainAxisDistribution::SpaceBetween);
 
-        let mut scope_menu = MenuContent::new("Uncommitted ▾", Vec::<String>::new());
+        let mut scope_menu = MenuContent::new(
+            locale.text("Uncommitted ▾", "未提交 ▾"),
+            Vec::<String>::new(),
+        );
         scope_menu.set_trigger_variant(ButtonVariant::Quiet);
-        scope_menu.set_trigger_accessible_name(Some("Review scope".to_owned()));
+        scope_menu
+            .set_trigger_accessible_name(Some(locale.text("Review scope", "审阅范围").to_owned()));
 
-        let mut target_menu = MenuContent::new("Target ▾", Vec::<String>::new());
+        let mut target_menu =
+            MenuContent::new(locale.text("Target ▾", "目标 ▾"), Vec::<String>::new());
         target_menu.set_trigger_variant(ButtonVariant::Quiet);
-        target_menu.set_trigger_accessible_name(Some("Comparison target".to_owned()));
+        target_menu.set_trigger_accessible_name(Some(
+            locale.text("Comparison target", "对比目标").to_owned(),
+        ));
 
         let scope_row = Content::new(
             CHANGES_SCOPE_ROW_ID,
@@ -355,12 +390,17 @@ impl WorkspaceChangesSurface {
         );
 
         let layout_seg = SegmentedControlContent::new(
-            "Diff layout",
-            vec!["Unified".into(), "Split".into(), "Stacked".into()],
+            locale.text("Diff layout", "差异视图"),
+            match locale {
+                AgentLocale::En => vec!["Unified".into(), "Split".into(), "Stacked".into()],
+                AgentLocale::ZhHans => {
+                    vec!["统一视图".into(), "双栏对比".into(), "上下堆叠".into()]
+                }
+            },
         );
-        let mut new_branch_btn = Button::new("New Branch");
+        let mut new_branch_btn = Button::new(locale.text("New Branch", "新建分支"));
         new_branch_btn.set_variant(ButtonVariant::Quiet);
-        let mut commit_toggle_btn = Button::new("Commit files");
+        let mut commit_toggle_btn = Button::new(locale.text("Commit files", "提交文件"));
         commit_toggle_btn.set_variant(ButtonVariant::Quiet);
 
         let meta_row = StackContent::horizontal(
@@ -373,9 +413,17 @@ impl WorkspaceChangesSurface {
         )
         .into_content_with_distribution(CHANGES_META_ROW_ID, MainAxisDistribution::SpaceBetween);
 
+        let banner_slot = Content::new(
+            CHANGES_BANNER_SLOT_ID,
+            StackContent::vertical(0.0, Vec::new()),
+        );
+        let branch_slot = Content::new(
+            CHANGES_BRANCH_SLOT_ID,
+            StackContent::vertical(0.0, Vec::new()),
+        );
         let controls_slot = Content::new(
             CHANGES_CONTROLS_SLOT_ID,
-            StackContent::vertical(Spacing::Tight.value(), Vec::new()),
+            StackContent::vertical(0.0, vec![banner_slot, branch_slot]),
         );
         let drawer_slot = Content::new(
             CHANGES_COMMIT_DRAWER_SLOT_ID,
@@ -402,10 +450,12 @@ impl WorkspaceChangesSurface {
             .with_flexible_child(CHANGES_DIFF_SLOT_ID),
         );
 
-        let mut commit_input = TextFieldContent::new("Commit message", "");
+        let mut commit_input = TextFieldContent::new(locale.text("Commit message", "提交说明"), "");
         commit_input.show_metadata = false;
-        commit_input.set_placeholder(Some("Commit message…".to_owned()));
-        let mut commit_btn = Button::new("Commit");
+        commit_input.set_placeholder(Some(
+            locale.text("Commit message…", "输入提交说明…").to_owned(),
+        ));
+        let mut commit_btn = Button::new(locale.text("Commit", "提交"));
         commit_btn.set_variant(ButtonVariant::Primary);
 
         let commit_row = Content::new(
@@ -623,30 +673,41 @@ impl WorkspaceChangesSurface {
         menu.set_disabled(force_disabled || options.is_empty());
     }
 
-    fn scope_menu_options(active: ChangesReviewScopeKind) -> Vec<ChangesReviewMenuOption> {
+    fn scope_menu_options(
+        locale: AgentLocale,
+        active: ChangesReviewScopeKind,
+    ) -> Vec<ChangesReviewMenuOption> {
         let items = [
             (
                 ChangesReviewScopeKind::LastTurn,
                 "scope:last_turn",
-                "Last Turn",
+                locale.text("Last Turn", "上一轮"),
             ),
             (
                 ChangesReviewScopeKind::Uncommitted,
                 "scope:uncommitted",
-                "Uncommitted",
+                locale.text("Uncommitted", "未提交"),
             ),
             (
                 ChangesReviewScopeKind::Unstaged,
                 "scope:unstaged",
-                "Unstaged",
+                locale.text("Unstaged", "未暂存"),
             ),
-            (ChangesReviewScopeKind::Staged, "scope:staged", "Staged"),
+            (
+                ChangesReviewScopeKind::Staged,
+                "scope:staged",
+                locale.text("Staged", "已暂存"),
+            ),
             (
                 ChangesReviewScopeKind::Committed,
                 "scope:committed",
-                "Committed",
+                locale.text("Committed", "已提交"),
             ),
-            (ChangesReviewScopeKind::Branch, "scope:branch", "Branch"),
+            (
+                ChangesReviewScopeKind::Branch,
+                "scope:branch",
+                locale.text("Branch", "分支"),
+            ),
         ];
         items
             .into_iter()
@@ -688,7 +749,10 @@ impl WorkspaceChangesSurface {
                 CHANGES_BINARY_PANEL_ID,
                 Content::new(
                     CHANGES_BINARY_TEXT_ID,
-                    secondary_text("Binary file changed — text diff unavailable."),
+                    secondary_text(self.locale.text(
+                        "Binary file changed — text diff unavailable.",
+                        "二进制文件已变更，无法显示文本差异。",
+                    )),
                 ),
                 Insets::new(10.0, 12.0, 10.0, 12.0),
             );
@@ -795,6 +859,15 @@ impl WorkspaceChangesSurface {
             "{}|{}|{}",
             model.connection_id, model.workspace_id, model.repository_label
         );
+        let repo_key = (
+            model.workspace_id.clone(),
+            model
+                .repositories
+                .iter()
+                .find(|r| r.selected)
+                .map(|r| r.value.clone())
+                .unwrap_or_else(|| model.repository_label.clone()),
+        );
         if self.last_workspace_key != workspace_key {
             self.last_workspace_key = workspace_key;
             self.dataset_gen = self.dataset_gen.saturating_add(1);
@@ -803,10 +876,17 @@ impl WorkspaceChangesSurface {
             self.last_list_sig.clear();
             self.last_diff_sig.clear();
             self.last_controls_sig.clear();
+            self.last_banner_sig.clear();
             self.last_drawer_sig.clear();
             self.last_body_mode_sig.clear();
             self.branch_form_open = false;
+            self.branch_form_repo = None;
             self.commit_drawer_open = false;
+        }
+        if self.branch_form_open && self.branch_form_repo.as_ref() != Some(&repo_key) {
+            self.branch_form_open = false;
+            self.branch_form_repo = None;
+            self.last_controls_sig.clear();
         }
 
         if let Some(header) = host
@@ -814,7 +894,7 @@ impl WorkspaceChangesSurface {
             .and_then(|c| c.component_mut::<TextContent>())
         {
             let text = if model.counts_label.trim().is_empty() {
-                "Changes".to_owned()
+                self.locale.text("Changes", "变更").to_owned()
             } else {
                 model.counts_label.clone()
             };
@@ -846,7 +926,7 @@ impl WorkspaceChangesSurface {
             &model.branches,
             non_repo_or_unavail || model.branches.is_empty(),
         );
-        let scope_options = Self::scope_menu_options(model.scope);
+        let scope_options = Self::scope_menu_options(self.locale, model.scope);
         Self::sync_menu(
             host,
             CHANGES_SCOPE_MENU_ID,
@@ -886,8 +966,12 @@ impl WorkspaceChangesSurface {
             .iter()
             .filter(|f| f.checked_for_commit)
             .count();
-        let next_toggle_label =
-            format!("Files ({checked_count}/{})", model.commit_candidates.len());
+        let next_toggle_label = match self.locale {
+            AgentLocale::En => format!("Files ({checked_count}/{})", model.commit_candidates.len()),
+            AgentLocale::ZhHans => {
+                format!("文件 ({checked_count}/{})", model.commit_candidates.len())
+            }
+        };
         if let Some(btn) = host
             .get_mut(CHANGES_COMMIT_TOGGLE_BTN_ID)
             .and_then(|c| c.component_mut::<Button>())
@@ -900,6 +984,7 @@ impl WorkspaceChangesSurface {
 
         if !model.can_change_branch {
             self.branch_form_open = false;
+            self.branch_form_repo = None;
         }
         if model.commit_candidates.is_empty() {
             self.commit_drawer_open = false;
@@ -908,53 +993,84 @@ impl WorkspaceChangesSurface {
         let banner_text = model
             .banner_error
             .as_deref()
-            .map(|e| format!("Error: {e}"))
+            .map(|e| format!("{}{e}", self.locale.text("Error: ", "错误：")))
             .or_else(|| model.banner_notice.clone());
+
+        // Update the permanent banner slot independently so CHANGES_BRANCH_ROW_ID
+        // is never removed or re-inserted when banners appear, change, or clear.
+        let banner_sig = format!("{banner_text:?}|locale={:?}", self.locale);
+        if banner_sig != self.last_banner_sig {
+            self.last_banner_sig = banner_sig;
+            if let Some(msg) = banner_text {
+                if let Some(text) = host
+                    .get_mut(CHANGES_BANNER_TEXT_ID)
+                    .and_then(|c| c.component_mut::<TextContent>())
+                {
+                    text.set_text(msg);
+                } else {
+                    let banner_panel = card_panel(
+                        CHANGES_BANNER_PANEL_ID,
+                        Content::new(
+                            CHANGES_BANNER_STACK_ID,
+                            StackContent::vertical(
+                                Spacing::Tight.value(),
+                                vec![Content::new(CHANGES_BANNER_TEXT_ID, secondary_text(msg))],
+                            ),
+                        ),
+                        Insets::new(6.0, 8.0, 6.0, 8.0),
+                    );
+                    let padded = StackContent::vertical(0.0, vec![banner_panel])
+                        .into_content_with_padding(
+                            CHANGES_BANNER_PAD_ID,
+                            Insets::new(0.0, 0.0, Spacing::Tight.value(), 0.0),
+                        );
+                    replace_stack_children(host, CHANGES_BANNER_SLOT_ID, vec![padded]);
+                }
+            } else {
+                replace_stack_children(host, CHANGES_BANNER_SLOT_ID, Vec::new());
+            }
+        }
+
         let controls_sig = format!(
-            "{:?}|branch_open={}|can_branch={}",
-            banner_text, self.branch_form_open, model.can_change_branch
+            "branch_open={}|can_branch={}|repo={repo_key:?}|locale={:?}",
+            self.branch_form_open, model.can_change_branch, self.locale
         );
         if controls_sig != self.last_controls_sig {
             self.last_controls_sig = controls_sig;
-            let mut slot_children = Vec::new();
-            if let Some(msg) = banner_text {
-                slot_children.push(card_panel(
-                    CHANGES_BANNER_PANEL_ID,
-                    Content::new(
-                        CHANGES_BANNER_STACK_ID,
-                        StackContent::vertical(
+            let same_repo = self.branch_form_repo.as_ref() == Some(&repo_key);
+            let keep_existing_branch_row = self.branch_form_open
+                && model.can_change_branch
+                && same_repo
+                && host.get(CHANGES_BRANCH_ROW_ID).is_some();
+            if !keep_existing_branch_row {
+                let mut branch_children = Vec::new();
+                if self.branch_form_open && model.can_change_branch {
+                    let mut branch_input =
+                        TextFieldContent::new(self.locale.text("Branch name", "分支名称"), "");
+                    branch_input.show_metadata = false;
+                    branch_input.set_placeholder(Some("feature/branch-name".to_owned()));
+                    let mut create_btn = Button::new(self.locale.text("Create", "创建"));
+                    create_btn.set_variant(ButtonVariant::Primary);
+                    let mut cancel_btn = Button::new(self.locale.text("Cancel", "取消"));
+                    cancel_btn.set_variant(ButtonVariant::Secondary);
+                    branch_children.push(Content::new(
+                        CHANGES_BRANCH_ROW_ID,
+                        StackContent::horizontal(
                             Spacing::Tight.value(),
-                            vec![Content::new(CHANGES_BANNER_TEXT_ID, secondary_text(msg))],
-                        ),
-                    ),
-                    Insets::new(6.0, 8.0, 6.0, 8.0),
-                ));
+                            vec![
+                                Content::new(CHANGES_BRANCH_INPUT_ID, branch_input),
+                                Content::new(CHANGES_BRANCH_CREATE_BTN_ID, create_btn),
+                                Content::new(CHANGES_BRANCH_CANCEL_BTN_ID, cancel_btn),
+                            ],
+                        )
+                        .with_flexible_child(CHANGES_BRANCH_INPUT_ID),
+                    ));
+                }
+                replace_stack_children(host, CHANGES_BRANCH_SLOT_ID, branch_children);
             }
-            if self.branch_form_open && model.can_change_branch {
-                let mut branch_input = TextFieldContent::new("Branch name", "");
-                branch_input.show_metadata = false;
-                branch_input.set_placeholder(Some("feature/branch-name".to_owned()));
-                let mut create_btn = Button::new("Create");
-                create_btn.set_variant(ButtonVariant::Primary);
-                let mut cancel_btn = Button::new("Cancel");
-                cancel_btn.set_variant(ButtonVariant::Secondary);
-                slot_children.push(Content::new(
-                    CHANGES_BRANCH_ROW_ID,
-                    StackContent::horizontal(
-                        Spacing::Tight.value(),
-                        vec![
-                            Content::new(CHANGES_BRANCH_INPUT_ID, branch_input),
-                            Content::new(CHANGES_BRANCH_CREATE_BTN_ID, create_btn),
-                            Content::new(CHANGES_BRANCH_CANCEL_BTN_ID, cancel_btn),
-                        ],
-                    )
-                    .with_flexible_child(CHANGES_BRANCH_INPUT_ID),
-                ));
-            }
-            replace_stack_children(host, CHANGES_CONTROLS_SLOT_ID, slot_children);
         }
 
-        let mut drawer_sig = format!("open={}|", self.commit_drawer_open);
+        let mut drawer_sig = format!("open={}|locale={:?}|", self.commit_drawer_open, self.locale);
         for c in &model.commit_candidates {
             drawer_sig.push_str(&format!(
                 "{}:{}:{}|",
@@ -978,7 +1094,7 @@ impl WorkspaceChangesSurface {
                     };
                     let mut label = row.label.clone();
                     if row.is_conflict {
-                        label.push_str(" [conflict]");
+                        label.push_str(self.locale.text(" [conflict]", " [冲突]"));
                     }
                     let mut cb = CheckboxContent::new(label, state);
                     cb.set_availability(row.is_conflict, false);
@@ -1040,7 +1156,12 @@ impl WorkspaceChangesSurface {
                 self.last_diff_sig.clear();
             } else {
                 let (message, show_retry) = match &model.status {
-                    ChangesReviewStatusKind::Loading => ("Loading Git review…".to_owned(), false),
+                    ChangesReviewStatusKind::Loading => (
+                        self.locale
+                            .text("Loading Git review…", "正在加载 Git 审阅…")
+                            .to_owned(),
+                        false,
+                    ),
                     ChangesReviewStatusKind::NotRepository(msg)
                     | ChangesReviewStatusKind::Empty(msg) => (msg.clone(), false),
                     ChangesReviewStatusKind::Unavailable(msg)
@@ -1052,7 +1173,7 @@ impl WorkspaceChangesSurface {
                     secondary_text(message),
                 )];
                 if show_retry {
-                    let mut retry_btn = Button::new("Retry");
+                    let mut retry_btn = Button::new(self.locale.text("Retry", "重试"));
                     retry_btn.set_variant(ButtonVariant::Secondary);
                     stack_children.push(Content::new(CHANGES_STATUS_RETRY_BTN_ID, retry_btn));
                 }
@@ -1129,7 +1250,7 @@ impl WorkspaceChangesSurface {
         }
 
         if let Some(notice) = &model.banner_notice
-            && notice.starts_with("Committed ")
+            && (notice.starts_with("Committed ") || notice.starts_with("已提交 "))
             && self.last_cleared_notice.as_deref() != Some(notice.as_str())
         {
             self.last_cleared_notice = Some(notice.clone());
@@ -1273,10 +1394,22 @@ impl WorkspaceChangesSurface {
                     }
                     id if id == CHANGES_NEW_BRANCH_BTN_ID && model.can_change_branch => {
                         self.branch_form_open = !self.branch_form_open;
+                        self.branch_form_repo = self.branch_form_open.then(|| {
+                            (
+                                model.workspace_id.clone(),
+                                model
+                                    .repositories
+                                    .iter()
+                                    .find(|r| r.selected)
+                                    .map(|r| r.value.clone())
+                                    .unwrap_or_else(|| model.repository_label.clone()),
+                            )
+                        });
                         self.last_controls_sig.clear();
                     }
                     id if id == CHANGES_BRANCH_CANCEL_BTN_ID => {
                         self.branch_form_open = false;
+                        self.branch_form_repo = None;
                         self.last_controls_sig.clear();
                     }
                     id if id == CHANGES_BRANCH_CREATE_BTN_ID && model.can_change_branch => {
@@ -1287,6 +1420,7 @@ impl WorkspaceChangesSurface {
                             .unwrap_or_default();
                         if !name.is_empty() {
                             self.branch_form_open = false;
+                            self.branch_form_repo = None;
                             self.last_controls_sig.clear();
                             out.push(ChangesReviewIntent::CreateBranch(name));
                         }
@@ -1695,5 +1829,198 @@ diff --git a/src/lib.rs b/src/lib.rs
         model.status = ChangesReviewStatusKind::Error("helper failed".to_owned());
         surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
         assert!(host.get(CHANGES_STATUS_RETRY_BTN_ID).is_some());
+    }
+
+    #[test]
+    fn issue_154_changes_zh_localizes_actions_while_preserving_branch_and_code() {
+        let mut host = ContentHost::new(WorkspaceChangesSurface::build_content_with_locale(
+            AgentLocale::ZhHans,
+        ))
+        .unwrap();
+        let mut surface = WorkspaceChangesSurface::with_locale(AgentLocale::ZhHans);
+        let model = sample_review_model();
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            host.get(CHANGES_NEW_BRANCH_BTN_ID)
+                .unwrap()
+                .component::<Button>()
+                .unwrap()
+                .label(),
+            "新建分支"
+        );
+        assert_eq!(
+            host.get(CHANGES_COMMIT_BTN_ID)
+                .unwrap()
+                .component::<Button>()
+                .unwrap()
+                .label(),
+            "提交"
+        );
+        assert!(
+            host.get(CHANGES_COMMIT_TOGGLE_BTN_ID)
+                .unwrap()
+                .component::<Button>()
+                .unwrap()
+                .label()
+                .starts_with("文件 (")
+        );
+    }
+
+    #[test]
+    fn branch_draft_and_focus_survive_same_repo_banner_rebuild_but_clear_on_repo_switch() {
+        let mut host = ContentHost::with_actions(WorkspaceChangesSurface::build_content()).unwrap();
+        let mut surface = WorkspaceChangesSurface::new();
+        let mut model = sample_review_model();
+        model.repositories = vec![
+            ChangesReviewMenuOption {
+                value: "alpha".into(),
+                label: "alpha".into(),
+                selected: true,
+                disabled: false,
+            },
+            ChangesReviewMenuOption {
+                value: "beta".into(),
+                label: "beta".into(),
+                selected: false,
+                disabled: false,
+            },
+        ];
+        model.banner_notice = Some("Loading changes…".into());
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+
+        let activate = |target: ComponentId| ContentActionRecord {
+            action: tekes_ui_controls::composition::ContentAction {
+                target,
+                kind: ContentActionKind::Activate,
+                source: tekes_ui_controls::composition::ContentActionSource::Pointer,
+            },
+            mount: 0,
+            payload: None,
+        };
+        // Open New Branch while loading banner is visible.
+        let _ =
+            surface.handle_review_actions(&host, &model, &[activate(CHANGES_NEW_BRANCH_BTN_ID)]);
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+
+        let vp = tekes_ui_scene::Rect::new(0.0, 0.0, 960.0, 720.0);
+        let mut text = crate::test_support::StubTextRenderer::default();
+        host.render(
+            &mut tekes_ui_scene::Scene::new(),
+            &mut text,
+            vp,
+            vp,
+            tekes_ui_tokens::Theme::LIGHT.into(),
+        )
+        .unwrap();
+
+        // Focus Branch name input and type a branch name.
+        assert!(host.focus(Some(CHANGES_BRANCH_INPUT_ID), true));
+        {
+            let field = host
+                .get_mut(CHANGES_BRANCH_INPUT_ID)
+                .unwrap()
+                .component_mut::<TextFieldContent>()
+                .unwrap();
+            let baseline = field.input().external_baseline();
+            let _ = field.apply_external_value(
+                &baseline,
+                &tekes_ui_controls::DraftRevision {
+                    identity: "branch-test".into(),
+                    version: 1,
+                    payload: "feat/review-ui-branch".into(),
+                },
+                tekes_ui_controls::ExternalSelection::Preserve,
+                tekes_ui_controls::ExternalUndo::Reset,
+            );
+        }
+
+        // Banner clears on same repo -> rebuild must preserve draft and focus.
+        let initial_mount = host.get(CHANGES_BRANCH_INPUT_ID).unwrap().mount_identity();
+        model.banner_notice = None;
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            host.get(CHANGES_BRANCH_INPUT_ID).unwrap().mount_identity(),
+            initial_mount,
+            "clearing banner must not remount branch input"
+        );
+        assert_eq!(
+            host.get(CHANGES_BRANCH_INPUT_ID)
+                .unwrap()
+                .component::<TextFieldContent>()
+                .unwrap()
+                .text(),
+            "feat/review-ui-branch"
+        );
+        assert_eq!(host.focused(), Some(CHANGES_BRANCH_INPUT_ID));
+
+        // Banner transitions None -> Some(error) on same repo -> must keep exact mount identity,
+        // focus, and draft without removing/re-inserting CHANGES_BRANCH_ROW_ID.
+        model.banner_error = Some("git busy".into());
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            host.get(CHANGES_BRANCH_INPUT_ID).unwrap().mount_identity(),
+            initial_mount,
+            "appearing banner must not remount branch input"
+        );
+        assert_eq!(
+            host.get(CHANGES_BRANCH_INPUT_ID)
+                .unwrap()
+                .component::<TextFieldContent>()
+                .unwrap()
+                .text(),
+            "feat/review-ui-branch"
+        );
+        assert_eq!(host.focused(), Some(CHANGES_BRANCH_INPUT_ID));
+        assert!(
+            host.get(CHANGES_BANNER_TEXT_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text()
+                .contains("git busy")
+        );
+        model.banner_error = None;
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+
+        // Create emits CreateBranch with the preserved draft.
+        let intents =
+            surface.handle_review_actions(&host, &model, &[activate(CHANGES_BRANCH_CREATE_BTN_ID)]);
+        assert!(
+            intents
+                .iter()
+                .any(|i| matches!(i, ChangesReviewIntent::CreateBranch(name) if name == "feat/review-ui-branch")),
+            "expected CreateBranch intent, got {intents:?}"
+        );
+
+        // Re-open branch form, type a draft, then switch repository -> must close and drop draft.
+        let _ =
+            surface.handle_review_actions(&host, &model, &[activate(CHANGES_NEW_BRANCH_BTN_ID)]);
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        {
+            let field = host
+                .get_mut(CHANGES_BRANCH_INPUT_ID)
+                .unwrap()
+                .component_mut::<TextFieldContent>()
+                .unwrap();
+            let baseline = field.input().external_baseline();
+            let _ = field.apply_external_value(
+                &baseline,
+                &tekes_ui_controls::DraftRevision {
+                    identity: "branch-test-2".into(),
+                    version: 2,
+                    payload: "alpha-only".into(),
+                },
+                tekes_ui_controls::ExternalSelection::Preserve,
+                tekes_ui_controls::ExternalUndo::Reset,
+            );
+        }
+        model.repositories[0].selected = false;
+        model.repositories[1].selected = true;
+        model.repository_label = "beta".into();
+        surface.sync_review(&mut host, &model, ResponsiveWidthMode::Expanded);
+        assert!(
+            host.get(CHANGES_BRANCH_INPUT_ID).is_none(),
+            "branch form must close on repository switch so drafts cannot leak across repos"
+        );
     }
 }

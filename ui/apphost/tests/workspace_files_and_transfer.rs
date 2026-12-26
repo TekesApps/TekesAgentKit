@@ -574,3 +574,484 @@ fn files_and_artifact_containers_surface_status_and_transfer_bar() {
     };
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn p23_183_files_single_click_nested_after_hidden_toggle() {
+    use tekes_ui_controls::composition::ContentEvent;
+    use tekes_ui_scene::{Point, Rect, Scene, Size};
+    use tekes_ui_text::{
+        coretext::{CoreTextFonts, CoreTextShaper},
+        traits::Shaper,
+    };
+    use tekes_ui_tokens::{Palette, Theme, proposal};
+
+    struct TestText(CoreTextShaper, f32);
+    impl tekes_ui_controls::TextSurfaceTextRenderer for TestText {
+        fn push_visible(
+            &mut self,
+            _: &mut Scene,
+            _: &tekes_ui_text::Paragraph,
+            _: Point,
+            _: tekes_ui_tokens::Rgba,
+            _: Rect,
+        ) {
+        }
+    }
+    impl tekes_ui_controls::TextSurfaceHost for TestText {
+        fn shape_surface(
+            &mut self,
+            text: &str,
+            role: proposal::TextRole,
+            width: Option<f32>,
+        ) -> std::rc::Rc<tekes_ui_text::Paragraph> {
+            std::rc::Rc::new(self.0.shape(
+                text,
+                &tekes_ui_text::TextStyle::system(role.style().size),
+                &tekes_ui_text::ShapeOptions {
+                    width: width.map(f64::from),
+                    line_spacing: 0.0,
+                },
+            ))
+        }
+    }
+    impl tekes_ui_controls::layout_view::IconRenderer for TestText {
+        fn draw_icon(&mut self, _: &mut Scene, _: &str, _: Rect, _: tekes_ui_tokens::Rgba) {}
+        fn prepare_icon(
+            &mut self,
+            _: &str,
+            _: f32,
+            _: f32,
+            _: tekes_ui_tokens::Rgba,
+        ) -> Result<
+            tekes_ui_controls::composition::IconImage,
+            tekes_ui_controls::composition::IconRenderError,
+        > {
+            Ok(tekes_ui_controls::composition::IconImage::new(
+                tekes_ui_scene::ImageId(1),
+                std::rc::Rc::new(()),
+            ))
+        }
+    }
+    impl tekes_ui_controls::ButtonTextRenderer for TestText {
+        fn backing_scale(&self) -> f32 {
+            self.1
+        }
+        fn text_surface_host(&mut self) -> Option<&mut dyn tekes_ui_controls::TextSurfaceHost> {
+            Some(self)
+        }
+        fn icon_renderer(
+            &mut self,
+        ) -> Option<&mut dyn tekes_ui_controls::layout_view::IconRenderer> {
+            Some(self)
+        }
+        fn measure(&mut self, text: &str, role: proposal::TextRole, width: f32) -> Size {
+            let p =
+                tekes_ui_controls::TextSurfaceHost::shape_surface(self, text, role, Some(width));
+            Size::new(p.width as f32, p.height as f32)
+        }
+        fn draw(
+            &mut self,
+            _: &mut Scene,
+            _: &str,
+            _: proposal::TextRole,
+            _: Rect,
+            _: tekes_ui_controls::ButtonTextAlign,
+            _: tekes_ui_tokens::Rgba,
+        ) {
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let wake = Arc::new(NoopWakeNotifier);
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("tekes-p23-183-{uniq}"));
+    std::fs::create_dir_all(tmp.join("dir-1")).unwrap();
+    std::fs::create_dir_all(tmp.join("dir-2")).unwrap();
+    std::fs::create_dir_all(tmp.join("nested")).unwrap();
+    std::fs::write(tmp.join("dir-1/dup.txt"), "one").unwrap();
+    std::fs::write(tmp.join("dir-2/dup.txt"), "two").unwrap();
+    std::fs::write(tmp.join("nested/deep.txt"), "deep").unwrap();
+    std::fs::write(tmp.join("large.txt"), "large").unwrap();
+    std::fs::write(tmp.join("same.txt"), "same").unwrap();
+    std::fs::write(tmp.join(".hidden_secret"), "secret").unwrap();
+
+    let wse: Arc<dyn WorkspaceServiceEndpoint> =
+        Arc::new(ReadOnlyFsWorkspaceEndpoint::open("ws-a", &tmp).unwrap());
+    let ws = WorkspaceBinding::new("ws-a", wse, rt.handle().clone(), wake);
+    ws.refresh_all_blocking().unwrap();
+    let workbench = SharedAgentWorkbench::new();
+    workbench.set_locale(AgentLocale::En);
+    workbench.register_open_project("local-wse:ws-a", &tmp.to_string_lossy(), false);
+    workbench.activate_project("local-wse:ws-a", &tmp.to_string_lossy(), false);
+    workbench.attach_workspace_binding(Arc::clone(&ws));
+
+    let mut text = TestText(CoreTextShaper::new(CoreTextFonts::new()), 2.0);
+    let bounds = Rect::new(1000.19, 58.0, 423.81, 846.0);
+    let mut surface = tekes_agent_components_ui::WorkspaceFilesSurface::localized(AgentLocale::En);
+    let mut host = ContentHost::with_actions(surface.content()).unwrap();
+    host.set_window_active(true);
+    let sync_view = |s: &mut tekes_agent_components_ui::WorkspaceFilesSurface,
+                     h: &mut ContentHost,
+                     ws: &WorkspaceBinding| {
+        let items: Vec<tekes_agent_components_ui::FileTreeRowModel> = ws
+            .visible_tree_items()
+            .into_iter()
+            .map(|i| tekes_agent_components_ui::FileTreeRowModel {
+                path: i.path,
+                parent_path: i.parent_path,
+                name: i.name,
+                is_dir: i.is_dir,
+            })
+            .collect();
+        let status = match ws.files_status() {
+            WorkspaceFilesStatus::Loading => tekes_agent_components_ui::FilesStatusKind::Loading,
+            WorkspaceFilesStatus::Ready {
+                truncated,
+                is_search,
+                total_entries,
+            } => tekes_agent_components_ui::FilesStatusKind::Ready {
+                truncated,
+                is_search,
+                total_entries,
+            },
+            WorkspaceFilesStatus::Empty { is_search } => {
+                tekes_agent_components_ui::FilesStatusKind::Empty { is_search }
+            }
+            WorkspaceFilesStatus::PermissionDenied(m) => {
+                tekes_agent_components_ui::FilesStatusKind::PermissionDenied(m)
+            }
+            WorkspaceFilesStatus::Disconnected(m) => {
+                tekes_agent_components_ui::FilesStatusKind::Disconnected(m)
+            }
+            WorkspaceFilesStatus::Error(m) => tekes_agent_components_ui::FilesStatusKind::Error(m),
+        };
+        let cur_dir = ws.current_dir();
+        let sel = ws.selected_file();
+        let cid = ws.connection_id();
+        let wid = ws.workspace_id();
+        let vm = tekes_agent_components_ui::FilesViewModel {
+            connection_id: &cid,
+            workspace_id: &wid,
+            current_dir: &cur_dir,
+            show_hidden: ws.show_hidden(),
+            is_searching: !ws.file_search_query().trim().is_empty(),
+            status: &status,
+            items: &items,
+            selected_path: sel.as_deref(),
+        };
+        s.sync_project(
+            h,
+            Some("proj-a"),
+            Some((&vm, &ws.file_search_query())),
+            tekes_agent_components_ui::ResponsiveWidthMode::Expanded,
+        );
+    };
+
+    // Exact sequence matching verify-workspace-files.py on a single persistent ContentHost.
+    sync_view(&mut surface, &mut host, &ws);
+    tekes_agent_components_ui::WorkspaceFilesSurface::bind_context_menu(&mut host);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        bounds,
+        bounds,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+
+    use tekes_ui_controls::composition::Component;
+    // Select `dir-1` via real pointer click + adapter state update, then toggle hidden files
+    // to confirm TreeContent stays mounted and preserves selection.
+    let pre_parts = host
+        .get(FILES_TREE_ID)
+        .unwrap()
+        .component::<TreeContent>()
+        .unwrap()
+        .semantic_parts();
+    let dir1 = pre_parts
+        .iter()
+        .find(|p| p.semantics.name == "dir-1")
+        .expect("dir-1 row");
+    let _ = host
+        .event_with_text(&ContentEvent::PointerDown(dir1.frame.center()), &mut text)
+        .unwrap();
+    let _ = host
+        .event_with_text(&ContentEvent::PointerUp(dir1.frame.center()), &mut text)
+        .unwrap();
+    let _ = host.drain_action_records();
+    ws.select_file(Some("dir-1".to_owned()));
+    sync_view(&mut surface, &mut host, &ws);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        bounds,
+        bounds,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let selected_before_toggle = host
+        .get(FILES_TREE_ID)
+        .unwrap()
+        .component::<TreeContent>()
+        .unwrap()
+        .selected_key();
+    assert!(selected_before_toggle.is_some());
+
+    // Click Show hidden
+    let p_show = host.get(FILES_HIDDEN_BTN_ID).unwrap().frame().center();
+    let _ = host.event_with_text(&ContentEvent::PointerDown(p_show), &mut text);
+    let _ = host.event_with_text(&ContentEvent::PointerUp(p_show), &mut text);
+    let _ = host.drain_action_records();
+    ws.toggle_show_hidden();
+    sync_view(&mut surface, &mut host, &ws);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        bounds,
+        bounds,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+
+    // Click Hide hidden
+    let p_hide = host.get(FILES_HIDDEN_BTN_ID).unwrap().frame().center();
+    let _ = host.event_with_text(&ContentEvent::PointerDown(p_hide), &mut text);
+    let _ = host.event_with_text(&ContentEvent::PointerUp(p_hide), &mut text);
+    let _ = host.drain_action_records();
+    ws.toggle_show_hidden();
+    sync_view(&mut surface, &mut host, &ws);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        bounds,
+        bounds,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    assert_eq!(
+        host.get(FILES_TREE_ID)
+            .unwrap()
+            .component::<TreeContent>()
+            .unwrap()
+            .selected_key(),
+        selected_before_toggle,
+        "hidden-file toggle must keep TreeContent mounted and preserve selection"
+    );
+
+    // Click `nested` row (unselected directory -> NavigateDir("nested"))
+    let tree_parts = host
+        .get(FILES_TREE_ID)
+        .unwrap()
+        .component::<TreeContent>()
+        .unwrap()
+        .semantic_parts();
+    let nested = tree_parts
+        .iter()
+        .find(|p| p.semantics.name == "nested")
+        .expect("nested row");
+    let nested_pt = nested.frame.center();
+    let d_nested = host
+        .event_with_text(&ContentEvent::PointerDown(nested_pt), &mut text)
+        .unwrap();
+    let u_nested = host
+        .event_with_text(&ContentEvent::PointerUp(nested_pt), &mut text)
+        .unwrap();
+    let recs = host.drain_action_records();
+    let intents = surface.handle_actions(&mut host, None, &recs);
+    assert!(
+        d_nested.consumed && u_nested.activated,
+        "nested down={d_nested:?} up={u_nested:?}"
+    );
+    assert!(
+        intents.iter().any(
+            |i| matches!(i, tekes_agent_components_ui::FilesIntent::NavigateDir(p) if p == "nested")
+        ),
+        "expected NavigateDir(nested), got {intents:?}"
+    );
+
+    // Re-click already-selected `nested` row -> still emits NavigateDir("nested")
+    ws.select_file(Some("nested".to_owned()));
+    sync_view(&mut surface, &mut host, &ws);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        bounds,
+        bounds,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let tree_parts_sel = host
+        .get(FILES_TREE_ID)
+        .unwrap()
+        .component::<TreeContent>()
+        .unwrap()
+        .semantic_parts();
+    let nested_sel = tree_parts_sel
+        .iter()
+        .find(|p| p.semantics.name == "nested")
+        .expect("selected nested row");
+    let d_sel = host
+        .event_with_text(
+            &ContentEvent::PointerDown(nested_sel.frame.center()),
+            &mut text,
+        )
+        .unwrap();
+    let u_sel = host
+        .event_with_text(
+            &ContentEvent::PointerUp(nested_sel.frame.center()),
+            &mut text,
+        )
+        .unwrap();
+    let recs_sel = host.drain_action_records();
+    let intents_sel = surface.handle_actions(&mut host, Some("nested"), &recs_sel);
+    assert!(
+        d_sel.consumed && u_sel.activated,
+        "reclick down={d_sel:?} up={u_sel:?}"
+    );
+    assert!(
+        intents_sel.iter().any(
+            |i| matches!(i, tekes_agent_components_ui::FilesIntent::NavigateDir(p) if p == "nested")
+        ),
+        "expected NavigateDir(nested) on already-selected dir, got {intents_sel:?}"
+    );
+
+    // Enter `nested`, verify `deep.txt` click emits OpenFile("nested/deep.txt")
+    ws.navigate_to_dir("nested").unwrap();
+    sync_view(&mut surface, &mut host, &ws);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        bounds,
+        bounds,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let deep_parts = host
+        .get(FILES_TREE_ID)
+        .unwrap()
+        .component::<TreeContent>()
+        .unwrap()
+        .semantic_parts();
+    let deep = deep_parts
+        .iter()
+        .find(|p| p.semantics.name == "deep.txt")
+        .expect("deep.txt row");
+    let d_deep = host
+        .event_with_text(&ContentEvent::PointerDown(deep.frame.center()), &mut text)
+        .unwrap();
+    let u_deep = host
+        .event_with_text(&ContentEvent::PointerUp(deep.frame.center()), &mut text)
+        .unwrap();
+    let recs_deep = host.drain_action_records();
+    let intents_deep = surface.handle_actions(&mut host, None, &recs_deep);
+    assert!(d_deep.consumed && u_deep.activated);
+    assert!(
+        intents_deep.iter().any(|i| matches!(i, tekes_agent_components_ui::FilesIntent::OpenFile(p) if p == "nested/deep.txt")),
+        "expected OpenFile(nested/deep.txt), got {intents_deep:?}"
+    );
+
+    // Parent directory button -> GoToParentDir
+    let parent_pt = host.get(FILES_PARENT_BTN_ID).unwrap().frame().center();
+    let _ = host
+        .event_with_text(&ContentEvent::PointerDown(parent_pt), &mut text)
+        .unwrap();
+    let _ = host
+        .event_with_text(&ContentEvent::PointerUp(parent_pt), &mut text)
+        .unwrap();
+    let parent_recs = host.drain_action_records();
+    let parent_intents = surface.handle_actions(&mut host, None, &parent_recs);
+    assert!(parent_intents.contains(&tekes_agent_components_ui::FilesIntent::GoToParentDir));
+    ws.go_to_parent_dir().unwrap();
+
+    // Same-name search (`dup.txt`) distinguishes dir-1/dup.txt and dir-2/dup.txt
+    ws.set_file_search_query("dup.txt".to_owned());
+    sync_view(&mut surface, &mut host, &ws);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        bounds,
+        bounds,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let dup_parts = host
+        .get(FILES_TREE_ID)
+        .unwrap()
+        .component::<TreeContent>()
+        .unwrap()
+        .semantic_parts();
+    assert!(
+        dup_parts
+            .iter()
+            .any(|p| p.semantics.name == "dir-1/dup.txt")
+    );
+    let dup2 = dup_parts
+        .iter()
+        .find(|p| p.semantics.name == "dir-2/dup.txt")
+        .expect("dir-2/dup.txt row");
+    let _ = host
+        .event_with_text(&ContentEvent::PointerDown(dup2.frame.center()), &mut text)
+        .unwrap();
+    let _ = host
+        .event_with_text(&ContentEvent::PointerUp(dup2.frame.center()), &mut text)
+        .unwrap();
+    let dup_recs = host.drain_action_records();
+    let dup_intents = surface.handle_actions(&mut host, None, &dup_recs);
+    assert!(
+        dup_intents.iter().any(|i| matches!(i, tekes_agent_components_ui::FilesIntent::OpenFile(p) if p == "dir-2/dup.txt")),
+        "expected OpenFile(dir-2/dup.txt), got {dup_intents:?}"
+    );
+
+    // Overflowing directory (30 entries) at scale=2.0 still accepts single click on row 3 & after scroll
+    for i in 0..30 {
+        std::fs::write(tmp.join(format!("extra-{i:02}.txt")), "x").unwrap();
+    }
+    ws.set_file_search_query(String::new());
+    ws.refresh_all_blocking().unwrap();
+    sync_view(&mut surface, &mut host, &ws);
+    let compact_bounds = Rect::new(1000.19, 58.0, 423.81, 320.0);
+    host.render(
+        &mut Scene::new(),
+        &mut text,
+        compact_bounds,
+        compact_bounds,
+        Palette::from(Theme::LIGHT),
+    )
+    .unwrap();
+    let ov_parts = host
+        .get(FILES_TREE_ID)
+        .unwrap()
+        .component::<TreeContent>()
+        .unwrap()
+        .semantic_parts();
+    let ov_nested = ov_parts
+        .iter()
+        .find(|p| p.semantics.name == "nested")
+        .expect("overflow nested row");
+    let d_ov = host
+        .event_with_text(
+            &ContentEvent::PointerDown(ov_nested.frame.center()),
+            &mut text,
+        )
+        .unwrap();
+    let u_ov = host
+        .event_with_text(
+            &ContentEvent::PointerUp(ov_nested.frame.center()),
+            &mut text,
+        )
+        .unwrap();
+    let ov_recs = host.drain_action_records();
+    let ov_intents = surface.handle_actions(&mut host, None, &ov_recs);
+    assert!(d_ov.consumed && u_ov.activated);
+    assert!(
+        ov_intents.iter().any(
+            |i| matches!(i, tekes_agent_components_ui::FilesIntent::NavigateDir(p) if p == "nested")
+        ),
+        "overflow click expected NavigateDir(nested), got {ov_intents:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

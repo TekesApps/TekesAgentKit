@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tekes_agent_apphost::{
     AgentRunContainer, AppHostWakeHub, RUN_TOOLBAR_APPROVAL_CMD, RUN_TOOLBAR_EFFORT_CMD,
-    RUN_TOOLBAR_HARNESS_CMD, RUN_TOOLBAR_MODEL_CMD, RUN_TOOLBAR_SETUP_GROUP_ID,
-    SessionSidebarContainer, SharedAgentWorkbench, SummaryContainer,
+    RUN_TOOLBAR_HARNESS_CMD, RUN_TOOLBAR_MODEL_CMD, SessionSidebarContainer, SharedAgentWorkbench,
+    SummaryContainer,
 };
 use tekes_agent_components_ui::{
     COMPOSER_ATTACH_BTN_ID, COMPOSER_CARD_ID, COMPOSER_CONTROLS_STACK_ID, COMPOSER_EDITOR_ID,
@@ -25,8 +25,8 @@ use tekes_agent_ui_bindings::{
     SidebarFilterMode, UiWakeNotifier,
 };
 use tekes_ui_app_host::{
-    AppWindow, Container, LocalToolbarAction, LocalToolbarGroupOverflow, LocalToolbarItem,
-    LocalToolbarTone, OthersOptions, PresentationOptions, navigation,
+    AppWindow, Container, LocalToolbarAction, LocalToolbarItem, LocalToolbarTone, OthersOptions,
+    PresentationOptions, navigation,
 };
 use tekes_ui_controls::{
     ReadingAnchorUpdate,
@@ -503,60 +503,45 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
     binding.set_preset(0);
     binding.set_effort(1);
     let initial_items = AgentRunContainer::build_toolbar_items(&workbench);
-    assert_eq!(initial_items.len(), 3);
-    match &initial_items[0] {
+    assert_eq!(initial_items.len(), 1);
+    let LocalToolbarItem::Group(initial_group) = &initial_items[0] else {
+        panic!("expected single setup group, got {initial_items:?}");
+    };
+    assert!(initial_group.plain);
+    assert_eq!(initial_group.items.len(), 3);
+    match &initial_group.items[0] {
         LocalToolbarItem::Menu(m) => {
             assert_eq!(m.id, RUN_TOOLBAR_HARNESS_CMD);
             assert_eq!(m.title, "Tekes");
-            assert_eq!(m.icon.as_deref(), Some("tekes-app-server"));
+            assert!(m.icon.is_none());
             assert!(!m.dropdown_indicator);
+            assert!(!m.enabled);
             assert_eq!(m.tone, LocalToolbarTone::Secondary);
-            assert!(
-                m.entries
-                    .iter()
-                    .all(|e| matches!(e, MenuEntry::Item { disabled: true, .. }))
-            );
+            assert!(m.entries.is_empty());
         }
         other => panic!("expected Harness menu item, got {other:?}"),
     }
-    match &initial_items[1] {
+    match &initial_group.items[1] {
         LocalToolbarItem::Menu(m) => {
             assert_eq!(m.id, RUN_TOOLBAR_APPROVAL_CMD);
             assert_eq!(m.title, "Workspace Write");
-            assert_eq!(m.icon.as_deref(), Some("tekes-access-workspace"));
-            assert!(m.dropdown_indicator);
+            assert!(m.icon.is_none());
+            assert!(!m.dropdown_indicator);
+            assert!(m.enabled);
             assert_eq!(m.tone, LocalToolbarTone::Secondary);
         }
         other => panic!("expected Approval menu item, got {other:?}"),
     }
-    match &initial_items[2] {
-        LocalToolbarItem::Group(group) => {
-            assert_eq!(group.id, RUN_TOOLBAR_SETUP_GROUP_ID);
-            assert!(group.divided);
-            assert_eq!(group.overflow, LocalToolbarGroupOverflow::Together);
-            assert_eq!(group.label.as_deref(), Some("Model and effort"));
-            assert_eq!(group.items.len(), 2);
-
-            match &group.items[0] {
-                LocalToolbarItem::Menu(m) => {
-                    assert_eq!(m.id, RUN_TOOLBAR_MODEL_CMD);
-                    assert_eq!(m.title, "claude-sonnet-4");
-                    assert!(m.dropdown_indicator);
-                    assert_eq!(m.tone, LocalToolbarTone::Secondary);
-                }
-                other => panic!("expected Model menu segment, got {other:?}"),
-            }
-            match &group.items[1] {
-                LocalToolbarItem::Menu(m) => {
-                    assert_eq!(m.id, RUN_TOOLBAR_EFFORT_CMD);
-                    assert_eq!(m.title, "Medium");
-                    assert!(m.dropdown_indicator);
-                    assert_eq!(m.tone, LocalToolbarTone::Secondary);
-                }
-                other => panic!("expected Effort menu segment, got {other:?}"),
-            }
+    match &initial_group.items[2] {
+        LocalToolbarItem::Button(status) => {
+            assert_eq!(status.id, tekes_agent_apphost::RUN_TOOLBAR_MODEL_STATUS_CMD);
+            assert!(!status.enabled);
+            assert_eq!(status.title, "No models");
+            assert!(status.tooltip.is_some());
         }
-        other => panic!("expected Model + Effort toolbar group, got {other:?}"),
+        other => {
+            panic!("expected non-menu model status button when catalog is empty, got {other:?}")
+        }
     }
 
     // Locked Harness ignores toolbar selection while keeping action handled.
@@ -571,7 +556,7 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
     ));
     assert_eq!(binding.selected_harness(), "Tekes");
 
-    // Effort selection updates binding & commits `reasoningEffort` to draft settings.
+    // Empty-catalog endpoint ignores fake Model/Effort menu selections.
     let effort_action = LocalToolbarAction {
         id: RUN_TOOLBAR_EFFORT_CMD,
         source: ContentActionSource::Pointer,
@@ -581,18 +566,8 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
         &workbench,
         &effort_action
     ));
-    assert_eq!(binding.selected_effort(), "High");
-    assert_eq!(
-        binding
-            .run_snapshot()
-            .draft
-            .settings
-            .get("reasoningEffort")
-            .and_then(|v| v.as_str()),
-        Some("high")
-    );
+    assert!(!binding.has_model_selection());
 
-    // Model and Approval toolbar actions update binding & refreshed Window Toolbar segment icons/labels.
     let model_action = LocalToolbarAction {
         id: RUN_TOOLBAR_MODEL_CMD,
         source: ContentActionSource::Pointer,
@@ -602,7 +577,7 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
         &workbench,
         &model_action
     ));
-    assert_eq!(binding.selected_model(), "gpt-5");
+    assert!(!binding.has_model_selection());
 
     let approval_read_only = LocalToolbarAction {
         id: RUN_TOOLBAR_APPROVAL_CMD,
@@ -616,20 +591,23 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
     assert_eq!(binding.selected_preset(), "Read Only");
 
     let refreshed_read_only = AgentRunContainer::build_toolbar_items(&workbench);
-    match &refreshed_read_only[1] {
+    let LocalToolbarItem::Group(refreshed_group) = &refreshed_read_only[0] else {
+        panic!("expected setup group");
+    };
+    match &refreshed_group.items[1] {
         LocalToolbarItem::Menu(m) => {
             assert_eq!(m.title, "Read Only");
-            assert_eq!(m.icon.as_deref(), Some("tekes-access-read"));
+            assert!(m.icon.is_none());
             assert_eq!(m.tone, LocalToolbarTone::Secondary);
-            assert!(m.dropdown_indicator);
+            assert!(!m.dropdown_indicator);
+            assert!(m.enabled);
         }
         other => panic!("expected Approval menu, got {other:?}"),
     }
-    let LocalToolbarItem::Group(ro_group) = &refreshed_read_only[2] else {
-        panic!("expected Model + Effort group after read-only switch");
-    };
-    assert_eq!(ro_group.items[0].title(), "gpt-5");
-    assert_eq!(ro_group.items[1].title(), "High");
+    assert!(matches!(
+        &refreshed_group.items[2],
+        LocalToolbarItem::Button(b) if b.id == tekes_agent_apphost::RUN_TOOLBAR_MODEL_STATUS_CMD && !b.enabled
+    ));
 
     let approval_full_access = LocalToolbarAction {
         id: RUN_TOOLBAR_APPROVAL_CMD,
@@ -653,10 +631,14 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
     ));
     assert_eq!(binding.selected_preset(), "Full Access");
     let refreshed_full = AgentRunContainer::build_toolbar_items(&workbench);
-    match &refreshed_full[1] {
+    let LocalToolbarItem::Group(refreshed_full_group) = &refreshed_full[0] else {
+        panic!("expected setup group");
+    };
+    match &refreshed_full_group.items[1] {
         LocalToolbarItem::Menu(m) => {
             assert_eq!(m.title, "Full Access");
-            assert_eq!(m.icon.as_deref(), Some("tekes-access-full"));
+            assert!(m.icon.is_none());
+            assert!(!m.dropdown_indicator);
             assert_eq!(m.tone, LocalToolbarTone::Warning);
         }
         other => panic!("expected Full Access Approval menu, got {other:?}"),
@@ -1091,13 +1073,12 @@ fn transcript_structural_reading_anchor_and_activity_toggle_work() {
 #[test]
 fn phase1_grouped_sidebar_switches_modes_collapses_and_selects_across_endpoints() {
     use tekes_agent_components_ui::{
-        SIDEBAR_GROUP_DISC_BASE, SIDEBAR_SEARCH_ID, SIDEBAR_VIEW_MENU_ID, SidebarIntent,
-        SidebarSurface, SidebarViewModel,
+        SIDEBAR_GROUP_DISC_BASE, SIDEBAR_SEARCH_ID, SidebarIntent, SidebarSurface, SidebarViewModel,
     };
     use tekes_agent_presentation::{SidebarGroupBy, SidebarGroupKey};
     use tekes_agent_ui_bindings::SidebarWorkbenchBinding;
     use tekes_ui_controls::composition::{
-        ContentRole, DisclosureContent, KeyedSelectableListContent, PointerButton, PointerEvent,
+        DisclosureContent, KeyedSelectableListContent, PointerButton, PointerEvent,
         PointerModifiers, PointerPhase,
     };
 
@@ -1244,40 +1225,30 @@ fn phase1_grouped_sidebar_switches_modes_collapses_and_selects_across_endpoints(
             .expanded()
     );
 
-    // Drive View Options menu directly to switch across all 5 Group By modes + Show Archived + Sort.
+    // Drive View Options menu via the P11 window Toolbar menu value API across all 5 Group By modes + Show Archived.
     let activate_view_menu = |host: &mut ContentHost,
                               surface: &mut SidebarSurface,
                               scene: &mut Scene,
                               text: &mut TestTextBackend,
                               item_label: &str| {
-        let resp =
-            host.accessibility_action(SIDEBAR_VIEW_MENU_ID, None, AccessibilityAction::Press);
-        assert!(resp.consumed, "View Options menu must open");
-        host.render(scene, text, area, area, palette).unwrap();
-        let part_id = host
-            .get(SIDEBAR_VIEW_MENU_ID)
-            .and_then(|c| c.component::<MenuContent>())
-            .unwrap()
-            .semantic_parts()
-            .into_iter()
-            .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == item_label)
-            .unwrap_or_else(|| panic!("missing View Options item `{item_label}`"))
-            .index;
-        let pick = host.accessibility_action(
-            SIDEBAR_VIEW_MENU_ID,
-            Some(part_id),
-            AccessibilityAction::Press,
-        );
-        assert!(pick.activated);
-        let records = host.drain_action_records();
-        let active = workbench.active_session();
-        for intent in surface.handle_actions(host, active.as_ref(), &records) {
-            match intent {
-                SidebarIntent::SetGroupBy(mode) => sidebar_binding.set_group_by(mode),
-                SidebarIntent::SetSort(sort) => sidebar_binding.set_sort(sort),
-                SidebarIntent::ToggleShowArchived => sidebar_binding.toggle_show_archived(),
-                _ => {}
-            }
+        let prefs = sidebar_binding.preferences();
+        let entries =
+            surface.view_menu_entries_for(prefs.group_by, prefs.sort, prefs.show_archived);
+        let value = entries
+            .iter()
+            .find_map(|entry| match entry {
+                MenuEntry::Item { label, value, .. } if label == item_label => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing View Options item `{item_label}`"));
+        let intent = surface
+            .handle_view_menu_value(&value)
+            .unwrap_or_else(|| panic!("unhandled View Options value `{value}`"));
+        match intent {
+            SidebarIntent::SetGroupBy(mode) => sidebar_binding.set_group_by(mode),
+            SidebarIntent::SetSort(sort) => sidebar_binding.set_sort(sort),
+            SidebarIntent::ToggleShowArchived => sidebar_binding.toggle_show_archived(),
+            _ => {}
         }
         sync_and_render(surface, host, scene, text);
         // Active session NEVER changes during grouping, sorting, or archive-visibility toggles.
@@ -1308,7 +1279,8 @@ fn phase1_grouped_sidebar_switches_modes_collapses_and_selects_across_endpoints(
     assert!(sidebar_binding.projection().archived.is_some());
     assert_eq!(workbench.active_session(), Some(initial_selected.clone()));
 
-    // Filter out all other rows via inline Search -> active selection remains intact!
+    // Filter out all other rows via collapsible Search -> open via toolbar toggle API first, then type; active selection remains intact!
+    let _ = surface.set_search_open(&mut host, true, true);
     let _ = host.focus(Some(SIDEBAR_SEARCH_ID), true);
     let _ = host.event(&ContentEvent::Commit {
         text: "pi-session-2".to_owned(),
@@ -1732,7 +1704,19 @@ async fn chinese_clean_start_localizes_mounted_actions_and_preserves_project_nam
     };
     sidebar.with_host(&mut |host| {
         let labels = render(host, 300.0);
-        assert!(labels.contains("在「Today」中新建对话"), "{labels:?}");
+        assert!(labels.contains("Today"), "{labels:?}");
+        assert!(labels.contains("新建项目"), "{labels:?}");
+        assert!(
+            !labels.contains("暂无对话"),
+            "P12 empty project must not render filler row: {labels:?}"
+        );
+        assert!(!labels.contains("在「Today」中新建对话"), "{labels:?}");
+        assert!(
+            host.semantics()
+                .iter()
+                .any(|row| row.semantics.name == "在「Today」中新建对话"),
+            "trailing + button must preserve localized accessible name"
+        );
         assert!(
             host.semantics()
                 .iter()

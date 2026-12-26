@@ -423,6 +423,7 @@ pub fn with_kernel_prompt(
         identity_profile: None,
         preset: Some(composed),
         execution: req.execution.clone(),
+        project_folders: req.project_folders.clone(),
     })
 }
 

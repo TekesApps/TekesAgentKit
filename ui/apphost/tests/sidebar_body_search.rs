@@ -481,6 +481,8 @@ fn sidebar_search_publishes_only_committed_input() {
     let mut surface = SidebarSurface::new();
     let mut text = TestTextBackend::new();
     render_host(&mut host, &mut text);
+    assert!(surface.set_search_open(&mut host, true, true).is_empty());
+    render_host(&mut host, &mut text);
     host.focus(Some(SIDEBAR_SEARCH_ID), true);
 
     let mut edit = |host: &mut ContentHost, event: ContentEvent, expected: Option<&str>| {

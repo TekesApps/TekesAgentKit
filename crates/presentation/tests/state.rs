@@ -129,6 +129,56 @@ fn abort_clears_only_last_transport_error_and_stops_unfinished_tools() {
     assert_eq!(result.tools[0].phase, "stopped");
 }
 #[test]
+fn response_error_forwards_structured_code_and_http_status_when_present() {
+    let session = session(vec![
+        event(0, "turn/start", json!({"turn":1})),
+        event(
+            1,
+            "response/error",
+            json!({
+                "turn": 1,
+                "message": "Provider authentication failed (401). Check this provider's API key or credentials and retry.",
+                "classification": "provider_terminal",
+                "code": "provider_auth_failed",
+                "httpStatus": 401,
+                "recoverable": false,
+            }),
+        ),
+        event(
+            2,
+            "response/error",
+            json!({
+                "turn": 1,
+                "message": "The provider ended the response with an error.",
+                "classification": "provider_terminal",
+                "recoverable": false,
+            }),
+        ),
+    ]);
+    let result = TranscriptSnapshot::read(&scope("a"), &session).unwrap();
+    let errors: Vec<_> = result
+        .items
+        .iter()
+        .filter(|i| i.kind == tekes_agent_presentation::TranscriptItemKind::Error)
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(
+        errors[0].metadata["errorCode"],
+        json!("provider_auth_failed")
+    );
+    assert_eq!(errors[0].metadata["httpStatus"], json!(401));
+    assert_eq!(
+        errors[0].metadata["classification"],
+        json!("provider_terminal")
+    );
+    assert_eq!(
+        errors[0].text,
+        "Provider authentication failed (401). Check this provider's API key or credentials and retry."
+    );
+    assert!(errors[1].metadata.get("errorCode").is_none());
+    assert!(errors[1].metadata.get("httpStatus").is_none());
+}
+#[test]
 fn explicit_final_survives_commentary_and_usage_is_not_doubled() {
     let mut first = assistant(0, "answer");
     first.event.data["sessionFinal"] = json!(true);

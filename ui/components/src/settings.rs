@@ -1,6 +1,7 @@
 //! Normalized Harness settings view (`HarnessSettingsSurface`) with CAS revision display,
 //! read-only warning, conflict notice, native `SwitchContent` toggles, and strict secret masking (`••••••••`).
 
+use crate::AgentLocale;
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{heading_text, icon_button, label_text, secondary_text};
@@ -71,25 +72,51 @@ enum ControlTarget {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HarnessSettingsSurface {
+    locale: AgentLocale,
     last_sig: String,
     controls: Vec<(ComponentId, ControlTarget)>,
 }
 
+impl Default for HarnessSettingsSurface {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HarnessSettingsSurface {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_locale(AgentLocale::En)
+    }
+
+    pub fn with_locale(locale: AgentLocale) -> Self {
+        Self {
+            locale,
+            last_sig: String::new(),
+            controls: Vec::new(),
+        }
+    }
+
+    pub fn set_locale(&mut self, locale: AgentLocale) {
+        self.locale = locale;
     }
 
     pub fn build_content() -> Content {
-        let header = Content::new(SETTINGS_HEADER_ID, heading_text("Harness Settings"));
+        Self::build_content_with_locale(AgentLocale::En)
+    }
+
+    pub fn build_content_with_locale(locale: AgentLocale) -> Content {
+        let header = Content::new(
+            SETTINGS_HEADER_ID,
+            heading_text(locale.text("Harness Settings", "引擎设置")),
+        );
         let refresh = Content::new(
             SETTINGS_REFRESH_BTN_ID,
             icon_button(
                 SETTINGS_REFRESH_ICON_ID,
                 "tekes-refresh",
-                "Refresh settings",
+                locale.text("Refresh settings", "刷新设置"),
             ),
         );
         let header_row = StackContent::horizontal(Spacing::Tight.value(), vec![header, refresh])
@@ -127,7 +154,11 @@ impl HarnessSettingsSurface {
             "{} · CAS rev {}{}",
             model.namespace_label,
             model.revision,
-            if model.read_only { " [只读]" } else { "" }
+            if model.read_only {
+                self.locale.text(" [Read-only]", " [只读]")
+            } else {
+                ""
+            }
         );
         if let Some(node) = host.get_mut(SETTINGS_HEADER_ID)
             && let Some(txt) = node.component_mut::<TextContent>()
@@ -135,11 +166,32 @@ impl HarnessSettingsSurface {
         {
             txt.set_text(header_text);
         }
+        if let Some(btn) = host
+            .get_mut(SETTINGS_REFRESH_BTN_ID)
+            .and_then(|c| c.component_mut::<Button>())
+        {
+            let refresh_label = self.locale.text("Refresh settings", "刷新设置");
+            btn.set_accessible_name(Some(refresh_label.to_owned()));
+            btn.set_help(Some(refresh_label.to_owned()));
+        }
 
         let banner_text = if let Some(err) = &model.error {
-            format!("异常 / 冲突: {err}")
+            if model.read_only {
+                format!(
+                    "{} · {}{err}",
+                    self.locale.text("Read-only", "只读"),
+                    self.locale.text("Error / Conflict: ", "异常 / 冲突：")
+                )
+            } else {
+                format!(
+                    "{}{err}",
+                    self.locale.text("Error / Conflict: ", "异常 / 冲突：")
+                )
+            }
         } else if model.read_only {
-            "只读模式 · Read-only harness settings".to_owned()
+            self.locale
+                .text("Read-only harness settings", "只读引擎设置")
+                .to_owned()
         } else {
             model.status.clone().unwrap_or_default()
         };
@@ -150,7 +202,7 @@ impl HarnessSettingsSurface {
             txt.set_text(banner_text);
         }
 
-        let sig = format!("{model:?}");
+        let sig = format!("{:?}|{model:?}", self.locale);
         if self.last_sig == sig {
             // A retry can fail with the same error and CAS revision. Restore both
             // the switch and its dispatch baseline without remounting the form.
@@ -280,7 +332,10 @@ impl HarnessSettingsSurface {
         if children.is_empty() {
             children.push(Content::new(
                 ComponentId(SETTINGS_FIELD_BASE),
-                secondary_text("Loading harness settings…"),
+                secondary_text(
+                    self.locale
+                        .text("Loading harness settings…", "正在加载引擎设置…"),
+                ),
             ));
         }
         replace_stack_children(host, SETTINGS_FIELDS_STACK_ID, children);
@@ -354,5 +409,80 @@ impl HarnessSettingsSurface {
             }
         }
         intents
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_settings_surface_localizes_en_and_zh() {
+        let mut host = ContentHost::with_actions(
+            HarnessSettingsSurface::build_content_with_locale(AgentLocale::ZhHans),
+        )
+        .unwrap();
+        let mut surface = HarnessSettingsSurface::with_locale(AgentLocale::ZhHans);
+        let model = HarnessSettingsViewModel {
+            loaded: false,
+            namespace_label: "kernel".into(),
+            revision: 3,
+            read_only: true,
+            fields: Vec::new(),
+            status: None,
+            error: None,
+            conflict_revision: None,
+        };
+        surface.sync(&mut host, &model, ResponsiveWidthMode::Expanded);
+        assert!(
+            host.get(SETTINGS_HEADER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text()
+                .ends_with("[只读]")
+        );
+        assert_eq!(
+            host.get(SETTINGS_BANNER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "只读引擎设置"
+        );
+        assert_eq!(
+            host.get(ComponentId(SETTINGS_FIELD_BASE))
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "正在加载引擎设置…"
+        );
+        surface.set_locale(AgentLocale::En);
+        surface.sync(&mut host, &model, ResponsiveWidthMode::Expanded);
+        assert!(
+            host.get(SETTINGS_HEADER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text()
+                .ends_with("[Read-only]")
+        );
+        assert_eq!(
+            host.get(SETTINGS_BANNER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "Read-only harness settings"
+        );
+        assert_eq!(
+            host.get(ComponentId(SETTINGS_FIELD_BASE))
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "Loading harness settings…"
+        );
     }
 }

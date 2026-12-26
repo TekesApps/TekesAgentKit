@@ -63,11 +63,57 @@ pub struct ActiveProjectContext {
     pub is_remote: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedProjectInfo {
+    pub project_id: String,
+    pub endpoint_id: String,
+    pub name: String,
+    pub folders: Vec<String>,
+    pub primary_folder: String,
+    pub archived: bool,
+    pub is_remote: bool,
+    pub historical_folders: Vec<String>,
+}
+
+impl ManagedProjectInfo {
+    pub fn owns_folder(&self, endpoint_id: &str, cwd: &str) -> bool {
+        if self.endpoint_id != endpoint_id {
+            return false;
+        }
+        let target = cwd.trim().trim_end_matches('/');
+        if target.is_empty() {
+            return false;
+        }
+        self.folders
+            .iter()
+            .chain(self.historical_folders.iter())
+            .any(|p| p.trim().trim_end_matches('/') == target)
+    }
+
+    pub fn to_sidebar_entry(&self) -> SidebarWorkspaceEntry {
+        SidebarWorkspaceEntry {
+            workspace_id: self.project_id.clone(),
+            label: self.name.clone(),
+            path: Some(self.primary_folder.clone()),
+            is_remote: self.is_remote,
+            project_id: Some(self.project_id.clone()),
+            folders: self.folders.clone(),
+            historical_folders: self.historical_folders.clone(),
+            archived: self.archived,
+        }
+    }
+}
+
 type WorkspaceResolverFn = Rc<dyn Fn(&str, &str, bool) -> anyhow::Result<Arc<WorkspaceBinding>>>;
 type LocalFilesPickerFn = Rc<dyn Fn(Option<&str>) -> Vec<std::path::PathBuf>>;
 type LocalPathPickerFn = Rc<dyn Fn(Option<&str>) -> Option<String>>;
 type HostFolderPickerFn = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
 type ProjectChangedHookFn = Rc<dyn Fn(&ActiveProjectContext)>;
+type CreateProjectHookFn =
+    Rc<dyn Fn(&str, &str, &[String], Option<&str>, bool) -> Result<ManagedProjectInfo, String>>;
+type UpdateProjectHookFn =
+    Rc<dyn Fn(&str, &str, &[String], Option<&str>) -> Result<ManagedProjectInfo, String>>;
+type SetProjectArchivedHookFn = Rc<dyn Fn(&str, bool) -> Result<ManagedProjectInfo, String>>;
 type NewThreadHookFn = Rc<dyn Fn(&SharedAgentWorkbench, &str, &str, bool)>;
 type OpenSettingsHookFn = Rc<dyn Fn()>;
 type ClipboardHookFn = Rc<dyn Fn(&str)>;
@@ -115,6 +161,10 @@ struct WorkbenchInner {
     active_project: Option<ActiveProjectContext>,
     navigation_confirmed: bool,
     known_projects: BTreeMap<(String, String), ActiveProjectContext>,
+    managed_projects: Vec<ManagedProjectInfo>,
+    create_project_hook: Option<CreateProjectHookFn>,
+    update_project_hook: Option<UpdateProjectHookFn>,
+    set_project_archived_hook: Option<SetProjectArchivedHookFn>,
     workspace_cache: BTreeMap<(String, String), Arc<WorkspaceBinding>>,
     workspace_resolver: Option<WorkspaceResolverFn>,
     local_folder_picker: Option<LocalPathPickerFn>,
@@ -124,6 +174,7 @@ struct WorkbenchInner {
     host_folder_picker: Option<HostFolderPickerFn>,
     project_changed_hook: Option<ProjectChangedHookFn>,
     open_settings_hook: Option<OpenSettingsHookFn>,
+    configure_agent_hook: Option<OpenSettingsHookFn>,
     clipboard_hook: Option<ClipboardHookFn>,
     open_external_url_hook: Option<OpenExternalUrlHookFn>,
     new_thread_hook: Option<NewThreadHookFn>,
@@ -158,6 +209,8 @@ struct WorkbenchInner {
     sidechats: BTreeMap<String, Arc<SideChatBinding>>,
     harness_settings: Option<Arc<HarnessSettingsBinding>>,
     background_text_updates: BTreeMap<String, String>,
+    latest_sidebar_diagnostics: Option<tekes_agent_components_ui::SidebarSelectionDiagnostics>,
+    latest_paged_output_diagnostics: Option<tekes_agent_components_ui::PagedOutputDiagnostics>,
 }
 
 /// Shared UI-thread coordinator passed into all AgentKit `AppHost` containers in a window.
@@ -208,6 +261,10 @@ impl SharedAgentWorkbench {
                 active_project: None,
                 navigation_confirmed: true, // Hosts without navigation never receive a status.
                 known_projects: BTreeMap::new(),
+                managed_projects: Vec::new(),
+                create_project_hook: None,
+                update_project_hook: None,
+                set_project_archived_hook: None,
                 workspace_cache: BTreeMap::new(),
                 workspace_resolver: None,
                 local_folder_picker: None,
@@ -217,6 +274,7 @@ impl SharedAgentWorkbench {
                 host_folder_picker: None,
                 project_changed_hook: None,
                 open_settings_hook: None,
+                configure_agent_hook: None,
                 clipboard_hook: None,
                 open_external_url_hook: None,
                 new_thread_hook: None,
@@ -253,6 +311,8 @@ impl SharedAgentWorkbench {
                 sidechats: BTreeMap::new(),
                 harness_settings: None,
                 background_text_updates: BTreeMap::new(),
+                latest_sidebar_diagnostics: None,
+                latest_paged_output_diagnostics: None,
             })),
             wake_hub: AppHostWakeHub::new(),
             background_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -564,8 +624,14 @@ impl SharedAgentWorkbench {
         self.bump_revision();
     }
 
+    pub fn set_configure_agent_hook<F: Fn() + 'static>(&self, hook: F) {
+        self.inner.borrow_mut().configure_agent_hook = Some(Rc::new(hook));
+        self.bump_revision();
+    }
+
     pub(crate) fn has_settings_hook(&self) -> bool {
-        self.inner.borrow().open_settings_hook.is_some()
+        let inner = self.inner.borrow();
+        inner.open_settings_hook.is_some() || inner.configure_agent_hook.is_some()
     }
 
     /// Invoke the host’s settings action from the sidebar, a menu, or navigation recovery.
@@ -573,6 +639,17 @@ impl SharedAgentWorkbench {
         let hook = self.inner.borrow().open_settings_hook.clone();
         if let Some(cb) = hook {
             cb();
+        }
+    }
+
+    /// Invoke the host’s agent-configuration destination when triggered from the
+    /// transcript setup CTA; falls back to [`Self::trigger_open_settings`] when unset.
+    pub fn trigger_configure_agent(&self) {
+        let hook = self.inner.borrow().configure_agent_hook.clone();
+        if let Some(cb) = hook {
+            cb();
+        } else {
+            self.trigger_open_settings();
         }
     }
 
@@ -992,6 +1069,32 @@ impl SharedAgentWorkbench {
             .background_text_updates
             .get("background_status")
             .cloned()
+    }
+
+    pub fn publish_sidebar_diagnostics(
+        &self,
+        diag: tekes_agent_components_ui::SidebarSelectionDiagnostics,
+    ) {
+        self.inner.borrow_mut().latest_sidebar_diagnostics = Some(diag);
+    }
+
+    pub fn latest_sidebar_diagnostics(
+        &self,
+    ) -> Option<tekes_agent_components_ui::SidebarSelectionDiagnostics> {
+        self.inner.borrow().latest_sidebar_diagnostics.clone()
+    }
+
+    pub fn publish_paged_output_diagnostics(
+        &self,
+        diag: tekes_agent_components_ui::PagedOutputDiagnostics,
+    ) {
+        self.inner.borrow_mut().latest_paged_output_diagnostics = Some(diag);
+    }
+
+    pub fn latest_paged_output_diagnostics(
+        &self,
+    ) -> Option<tekes_agent_components_ui::PagedOutputDiagnostics> {
+        self.inner.borrow().latest_paged_output_diagnostics.clone()
     }
 
     pub fn active_session(&self) -> Option<SessionAddress> {
@@ -1416,6 +1519,451 @@ impl SharedAgentWorkbench {
         self.inner.borrow_mut().project_changed_hook = Some(Rc::new(hook));
     }
 
+    pub fn set_create_project_hook<F>(&self, hook: F)
+    where
+        F: Fn(&str, &str, &[String], Option<&str>, bool) -> Result<ManagedProjectInfo, String>
+            + 'static,
+    {
+        self.inner.borrow_mut().create_project_hook = Some(Rc::new(hook));
+    }
+
+    pub fn set_update_project_hook<F>(&self, hook: F)
+    where
+        F: Fn(&str, &str, &[String], Option<&str>) -> Result<ManagedProjectInfo, String> + 'static,
+    {
+        self.inner.borrow_mut().update_project_hook = Some(Rc::new(hook));
+    }
+
+    pub fn set_set_project_archived_hook<F>(&self, hook: F)
+    where
+        F: Fn(&str, bool) -> Result<ManagedProjectInfo, String> + 'static,
+    {
+        self.inner.borrow_mut().set_project_archived_hook = Some(Rc::new(hook));
+    }
+
+    pub fn set_managed_projects(&self, projects: Vec<ManagedProjectInfo>) {
+        let (sidebar_opt, per_ep) = {
+            let mut inner = self.inner.borrow_mut();
+            let mut per_ep: BTreeMap<String, Vec<SidebarWorkspaceEntry>> = BTreeMap::new();
+            for old in &inner.managed_projects {
+                per_ep.entry(old.endpoint_id.clone()).or_default();
+            }
+            inner.managed_projects = projects;
+            inner.known_projects.clear();
+            let mut active_contexts = Vec::new();
+            for p in &inner.managed_projects {
+                per_ep
+                    .entry(p.endpoint_id.clone())
+                    .or_default()
+                    .push(p.to_sidebar_entry());
+                if !p.archived {
+                    active_contexts.push(ActiveProjectContext {
+                        endpoint_id: p.endpoint_id.clone(),
+                        workspace_id: p.project_id.clone(),
+                        cwd: p.primary_folder.clone(),
+                        label: p.name.clone(),
+                        is_remote: p.is_remote,
+                    });
+                }
+            }
+            for ctx in active_contexts {
+                inner
+                    .known_projects
+                    .insert((ctx.endpoint_id.clone(), ctx.cwd.clone()), ctx);
+            }
+            inner.revision = inner.revision.saturating_add(1);
+            (inner.sidebar.clone(), per_ep)
+        };
+        if let Some(sb) = sidebar_opt {
+            for (ep, entries) in per_ep {
+                sb.replace_registered_workspaces(ep, entries);
+            }
+        }
+        self.notify_wakes();
+    }
+
+    fn upsert_managed_project(&self, info: ManagedProjectInfo) {
+        let mut list = self.managed_projects();
+        if let Some(existing) = list.iter_mut().find(|p| p.project_id == info.project_id) {
+            *existing = info;
+        } else {
+            list.push(info);
+        }
+        self.set_managed_projects(list);
+    }
+
+    fn clear_active_session_if_owned(&self, project: &ManagedProjectInfo) {
+        let active_addr = self.inner.borrow().active_session.clone();
+        if let Some(addr) = active_addr
+            && addr.endpoint_id == project.endpoint_id
+        {
+            let cwd_opt = self
+                .run_binding_for(&addr.endpoint_id)
+                .and_then(|r| r.session_cwd(&addr.session_id));
+            let owned = cwd_opt.is_some_and(|cwd| {
+                let canon = Self::canonicalize_project_cwd(&cwd, project.is_remote);
+                project.owns_folder(&addr.endpoint_id, &canon)
+                    || project.owns_folder(&addr.endpoint_id, &cwd)
+            });
+            if owned {
+                let mut inner = self.inner.borrow_mut();
+                if inner.active_session.as_ref() == Some(&addr) {
+                    inner.active_session = None;
+                    inner.revision = inner.revision.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    pub fn managed_projects(&self) -> Vec<ManagedProjectInfo> {
+        self.inner.borrow().managed_projects.clone()
+    }
+
+    pub fn active_managed_projects(&self) -> Vec<ManagedProjectInfo> {
+        self.inner
+            .borrow()
+            .managed_projects
+            .iter()
+            .filter(|p| !p.archived)
+            .cloned()
+            .collect()
+    }
+
+    pub fn archived_managed_projects(&self) -> Vec<ManagedProjectInfo> {
+        self.inner
+            .borrow()
+            .managed_projects
+            .iter()
+            .filter(|p| p.archived)
+            .cloned()
+            .collect()
+    }
+
+    pub fn project_by_id(&self, project_id: &str) -> Option<ManagedProjectInfo> {
+        self.inner
+            .borrow()
+            .managed_projects
+            .iter()
+            .find(|p| p.project_id == project_id)
+            .cloned()
+    }
+
+    pub fn project_for_cwd(&self, endpoint_id: &str, cwd: &str) -> Option<ManagedProjectInfo> {
+        let canon = Self::canonicalize_project_cwd(cwd, false);
+        self.inner
+            .borrow()
+            .managed_projects
+            .iter()
+            .find(|p| p.owns_folder(endpoint_id, &canon) || p.owns_folder(endpoint_id, cwd))
+            .cloned()
+    }
+
+    fn normalize_folder_list(folders: &[String], is_remote: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in folders {
+            let canon = Self::canonicalize_project_cwd(raw, is_remote);
+            if !canon.is_empty() && !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+        out
+    }
+
+    pub fn create_managed_project(
+        &self,
+        endpoint_id: &str,
+        name: &str,
+        folders: &[String],
+        primary_folder: Option<&str>,
+        is_remote: bool,
+    ) -> Result<ManagedProjectInfo, String> {
+        let ep = if endpoint_id.trim().is_empty() {
+            self.run_binding()
+                .map(|r| r.endpoint_id())
+                .unwrap_or_else(|| "default".to_owned())
+        } else {
+            endpoint_id.to_owned()
+        };
+        let hook = self.inner.borrow().create_project_hook.clone();
+        let created = if let Some(hook) = hook {
+            let info = hook(&ep, name, folders, primary_folder, is_remote)?;
+            self.upsert_managed_project(info.clone());
+            info
+        } else {
+            let deduped = Self::normalize_folder_list(folders, is_remote);
+            if deduped.is_empty() {
+                return Err(self
+                    .locale()
+                    .text(
+                        "Project must contain at least one folder",
+                        "项目至少需要包含一个文件夹",
+                    )
+                    .to_owned());
+            }
+            let primary = primary_folder
+                .map(|p| Self::canonicalize_project_cwd(p, is_remote))
+                .filter(|p| deduped.contains(p))
+                .unwrap_or_else(|| deduped[0].clone());
+            let final_name = if name.trim().is_empty() {
+                Self::project_label_for(&primary)
+            } else {
+                name.trim().to_owned()
+            };
+            {
+                let inner = self.inner.borrow();
+                for f in &deduped {
+                    if let Some(conflict) = inner
+                        .managed_projects
+                        .iter()
+                        .find(|p| p.owns_folder(&ep, f))
+                    {
+                        let base = Self::project_label_for(f);
+                        return Err(match self.locale() {
+                            crate::AgentLocale::ZhHans => {
+                                format!("文件夹「{base}」已属于项目「{}」", conflict.name)
+                            }
+                            crate::AgentLocale::En => {
+                                format!(
+                                    "Folder \"{base}\" already belongs to \"{}\"",
+                                    conflict.name
+                                )
+                            }
+                        });
+                    }
+                }
+            }
+            let info = ManagedProjectInfo {
+                project_id: format!("proj-{}", uuid::Uuid::new_v4()),
+                endpoint_id: ep.clone(),
+                name: final_name,
+                folders: deduped,
+                primary_folder: primary,
+                archived: false,
+                is_remote,
+                historical_folders: Vec::new(),
+            };
+            let mut list = self.managed_projects();
+            list.push(info.clone());
+            self.set_managed_projects(list);
+            info
+        };
+        Ok(created)
+    }
+
+    pub fn update_managed_project(
+        &self,
+        project_id: &str,
+        name: &str,
+        folders: &[String],
+        primary_folder: Option<&str>,
+    ) -> Result<ManagedProjectInfo, String> {
+        let hook = self.inner.borrow().update_project_hook.clone();
+        if let Some(hook) = hook {
+            let info = hook(project_id, name, folders, primary_folder)?;
+            self.upsert_managed_project(info.clone());
+            return Ok(info);
+        }
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(self
+                .locale()
+                .text("Project name cannot be empty", "项目名称不能为空")
+                .to_owned());
+        }
+        let mut list = self.managed_projects();
+        let idx = if let Some(idx) = list.iter().position(|p| p.project_id == project_id) {
+            idx
+        } else if let Some(rest) = project_id.strip_prefix("implicit:")
+            && let Some((ep_raw, orig_path)) = rest.split_once('\x1f')
+        {
+            let canon = Self::canonicalize_project_cwd(orig_path, false);
+            if let Some(existing) = list.iter().position(|p| p.owns_folder(ep_raw, &canon)) {
+                existing
+            } else {
+                let is_remote = false;
+                let deduped = Self::normalize_folder_list(folders, is_remote);
+                if deduped.is_empty() {
+                    return Err(self
+                        .locale()
+                        .text(
+                            "Project must contain at least one folder",
+                            "项目至少需要包含一个文件夹",
+                        )
+                        .to_owned());
+                }
+                for f in &deduped {
+                    if let Some(conflict) = list.iter().find(|p| p.owns_folder(ep_raw, f)) {
+                        let base = Self::project_label_for(f);
+                        return Err(match self.locale() {
+                            crate::AgentLocale::ZhHans => {
+                                format!("文件夹「{base}」已属于项目「{}」", conflict.name)
+                            }
+                            crate::AgentLocale::En => {
+                                format!(
+                                    "Folder \"{base}\" already belongs to \"{}\"",
+                                    conflict.name
+                                )
+                            }
+                        });
+                    }
+                }
+                let primary = primary_folder
+                    .map(|p| Self::canonicalize_project_cwd(p, is_remote))
+                    .filter(|p| deduped.contains(p))
+                    .unwrap_or_else(|| deduped[0].clone());
+                let mut historical_folders = Vec::new();
+                if !canon.is_empty() && !deduped.contains(&canon) {
+                    historical_folders.push(canon);
+                }
+                let created = ManagedProjectInfo {
+                    project_id: format!("proj-{}", uuid::Uuid::new_v4()),
+                    endpoint_id: ep_raw.to_owned(),
+                    name: trimmed_name.to_owned(),
+                    folders: deduped,
+                    primary_folder: primary,
+                    archived: false,
+                    is_remote,
+                    historical_folders,
+                };
+                list.push(created.clone());
+                self.set_managed_projects(list);
+                return Ok(created);
+            }
+        } else {
+            return Err(format!("Project not found: {project_id}"));
+        };
+        let ep = list[idx].endpoint_id.clone();
+        let is_remote = list[idx].is_remote;
+        let deduped = Self::normalize_folder_list(folders, is_remote);
+        if deduped.is_empty() {
+            return Err(self
+                .locale()
+                .text(
+                    "Project must contain at least one folder",
+                    "项目至少需要包含一个文件夹",
+                )
+                .to_owned());
+        }
+        for f in &deduped {
+            if let Some(conflict) = list
+                .iter()
+                .find(|p| p.project_id != project_id && p.owns_folder(&ep, f))
+            {
+                let base = Self::project_label_for(f);
+                return Err(match self.locale() {
+                    crate::AgentLocale::ZhHans => {
+                        format!("文件夹「{base}」已属于项目「{}」", conflict.name)
+                    }
+                    crate::AgentLocale::En => {
+                        format!("Folder \"{base}\" already belongs to \"{}\"", conflict.name)
+                    }
+                });
+            }
+        }
+        let primary = primary_folder
+            .map(|p| Self::canonicalize_project_cwd(p, is_remote))
+            .filter(|p| deduped.contains(p))
+            .unwrap_or_else(|| deduped[0].clone());
+        let old = list[idx].folders.clone();
+        for removed in old {
+            if !deduped.contains(&removed) && !list[idx].historical_folders.contains(&removed) {
+                list[idx].historical_folders.push(removed);
+            }
+        }
+        list[idx]
+            .historical_folders
+            .retain(|f| !deduped.contains(f));
+        list[idx].name = trimmed_name.to_owned();
+        list[idx].folders = deduped;
+        list[idx].primary_folder = primary;
+        let updated = list[idx].clone();
+        self.set_managed_projects(list);
+        Ok(updated)
+    }
+
+    pub fn set_managed_project_archived(
+        &self,
+        project_id: &str,
+        archived: bool,
+    ) -> Result<ManagedProjectInfo, String> {
+        let hook = self.inner.borrow().set_project_archived_hook.clone();
+        if let Some(hook) = hook {
+            let info = hook(project_id, archived)?;
+            self.upsert_managed_project(info.clone());
+            if archived {
+                self.clear_active_session_if_owned(&info);
+            }
+            return Ok(info);
+        }
+        let mut list = self.managed_projects();
+        let Some(idx) = list.iter().position(|p| p.project_id == project_id) else {
+            return Err(format!("Project not found: {project_id}"));
+        };
+        list[idx].archived = archived;
+        let updated = list[idx].clone();
+        self.set_managed_projects(list);
+        if archived {
+            self.clear_active_session_if_owned(&updated);
+        }
+        Ok(updated)
+    }
+
+    pub fn retarget_draft_folder(&self, endpoint_id: &str, project_id: &str, cwd: &str) {
+        let Some(project) = self.project_by_id(project_id) else {
+            return;
+        };
+        if project.archived || project.endpoint_id != endpoint_id {
+            return;
+        }
+        let canon = Self::canonicalize_project_cwd(cwd, project.is_remote);
+        if !project
+            .folders
+            .iter()
+            .any(|f| Self::canonicalize_project_cwd(f, project.is_remote) == canon)
+        {
+            return;
+        }
+        let (Some(source), Some(receiver)) =
+            (self.run_binding(), self.run_binding_for(endpoint_id))
+        else {
+            return;
+        };
+        // Use a cwd-scoped workspace_id when selecting a non-primary folder so
+        // strict workspaceId-first adapters (e.g. Pi) never resolve the primary path instead.
+        let target_workspace_id = if Self::canonicalize_project_cwd(
+            &project.primary_folder,
+            project.is_remote,
+        ) == canon
+        {
+            project.project_id.clone()
+        } else {
+            Self::workspace_id_for(endpoint_id, &canon)
+        };
+        let target = DraftProjectTarget {
+            endpoint_id: endpoint_id.to_owned(),
+            workspace_id: target_workspace_id,
+            cwd: canon.clone(),
+            label: project.name.clone(),
+            is_remote: project.is_remote,
+        };
+        match receiver.retarget_new_thread_draft_from(&source, target) {
+            Ok(Some((previous, next))) => {
+                let hook = self.inner.borrow().draft_retarget.clone();
+                if let Some(hook) = hook {
+                    hook(&previous, &next);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.set_navigation_notice(Some(error.user_facing_message()));
+                return;
+            }
+        }
+        receiver.set_active_draft_project_folders(project.folders.clone());
+        self.inner.borrow_mut().active_session = None;
+        self.activate_project(endpoint_id, &canon, project.is_remote);
+    }
+
     fn canonicalize_project_cwd(cwd: &str, is_remote: bool) -> String {
         let trimmed = cwd.trim();
         if trimmed.is_empty() {
@@ -1492,18 +2040,28 @@ impl SharedAgentWorkbench {
     }
 
     pub fn known_projects(&self) -> Vec<ActiveProjectContext> {
-        let (mut known, runs) = {
+        let (mut known, runs, managed) = {
             let inner = self.inner.borrow();
             let runs = inner
                 .run_order
                 .iter()
                 .filter_map(|id| inner.run_bindings.get(id).cloned())
                 .collect::<Vec<_>>();
-            (inner.known_projects.clone(), runs)
+            (
+                inner.known_projects.clone(),
+                runs,
+                inner.managed_projects.clone(),
+            )
         };
         for run in runs {
             let endpoint_id = run.endpoint_id();
             for raw_cwd in run.project_directories() {
+                let canon = Self::canonicalize_project_cwd(&raw_cwd, false);
+                if managed.iter().any(|p| {
+                    p.owns_folder(&endpoint_id, &canon) || p.owns_folder(&endpoint_id, &raw_cwd)
+                }) {
+                    continue;
+                }
                 let ctx = Self::make_project_context(&endpoint_id, &raw_cwd, false);
                 if !ctx.cwd.is_empty() {
                     known
@@ -1521,6 +2079,15 @@ impl SharedAgentWorkbench {
         cwd: &str,
         is_remote: bool,
     ) -> ActiveProjectContext {
+        if let Some(managed) = self.project_for_cwd(endpoint_id, cwd) {
+            return ActiveProjectContext {
+                endpoint_id: managed.endpoint_id,
+                workspace_id: managed.project_id,
+                cwd: Self::canonicalize_project_cwd(cwd, is_remote),
+                label: managed.name,
+                is_remote: managed.is_remote,
+            };
+        }
         let ctx = Self::make_project_context(endpoint_id, cwd, is_remote);
         if ctx.cwd.is_empty() {
             return ctx;
@@ -1543,6 +2110,7 @@ impl SharedAgentWorkbench {
                     label: ctx.label.clone(),
                     path: Some(ctx.cwd.clone()),
                     is_remote: ctx.is_remote,
+                    ..Default::default()
                 },
             );
         }
@@ -1823,6 +2391,10 @@ impl SharedAgentWorkbench {
             inner.active_session = None;
             inner.revision = inner.revision.saturating_add(1);
         }
+        let managed_folders = self
+            .project_for_cwd(&ctx.endpoint_id, &ctx.cwd)
+            .map(|p| p.folders)
+            .unwrap_or_default();
         run.begin_new_thread_draft(DraftProjectTarget {
             endpoint_id: ctx.endpoint_id,
             workspace_id: ctx.workspace_id,
@@ -1830,6 +2402,7 @@ impl SharedAgentWorkbench {
             label: ctx.label,
             is_remote: ctx.is_remote,
         });
+        run.set_active_draft_project_folders(managed_folders);
         self.notify_wakes();
     }
 
@@ -1875,6 +2448,11 @@ impl SharedAgentWorkbench {
                 return;
             }
         }
+        let managed_folders = self
+            .project_for_cwd(&ctx.endpoint_id, &ctx.cwd)
+            .map(|p| p.folders)
+            .unwrap_or_default();
+        receiver.set_active_draft_project_folders(managed_folders);
         self.inner.borrow_mut().active_session = None;
         self.activate_project(&ctx.endpoint_id, &ctx.cwd, ctx.is_remote);
     }

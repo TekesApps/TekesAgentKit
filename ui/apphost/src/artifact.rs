@@ -17,7 +17,8 @@ use tekes_agent_ui_bindings::{
     WorkspaceBinding, WorkspaceFileTransferState,
 };
 use tekes_ui_app_host::{
-    ContainerFactory, ContainerMultiplicity, ContainerRenderContext, LocalContainer,
+    CommandStatus, ContainerFactory, ContainerMultiplicity, ContainerRenderContext, LocalContainer,
+    SAVE_DOCUMENT_COMMAND,
 };
 use tekes_ui_controls::composition::{Content, ContentActionRecord, ContentHost, ImageLoadOutcome};
 use tekes_ui_scene::Size;
@@ -223,6 +224,28 @@ impl ArtifactViewerAdapter {
 }
 
 impl AgentContainerAdapter for ArtifactViewerAdapter {
+    fn query_command(
+        &self,
+        _host: &ContentHost,
+        _workbench: &SharedAgentWorkbench,
+        command_id: u64,
+    ) -> CommandStatus {
+        if command_id == SAVE_DOCUMENT_COMMAND {
+            CommandStatus::disabled_with_reason("Read-only artifact preview")
+        } else {
+            CommandStatus::Unsupported
+        }
+    }
+
+    fn execute_command(
+        &mut self,
+        _host: &mut ContentHost,
+        _workbench: &SharedAgentWorkbench,
+        _command_id: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn sync_from_workbench(
         &mut self,
         host: &mut ContentHost,
@@ -359,6 +382,24 @@ impl ResourceAwareArtifactAdapter {
 }
 
 impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
+    fn query_command(
+        &self,
+        host: &ContentHost,
+        workbench: &SharedAgentWorkbench,
+        command_id: u64,
+    ) -> CommandStatus {
+        self.inner.query_command(host, workbench, command_id)
+    }
+
+    fn execute_command(
+        &mut self,
+        host: &mut ContentHost,
+        workbench: &SharedAgentWorkbench,
+        command_id: u64,
+    ) -> Result<bool> {
+        self.inner.execute_command(host, workbench, command_id)
+    }
+
     fn sync_from_workbench(
         &mut self,
         host: &mut ContentHost,
@@ -370,6 +411,7 @@ impl AgentContainerAdapter for ResourceAwareArtifactAdapter {
             return;
         }
         let target = self.inner.resolve_target(workbench);
+        self.inner.surface.set_locale(workbench.locale());
         self.panel.sync(
             host,
             tekes_agent_components_ui::ARTIFACT_ROOT_ID,
@@ -528,12 +570,13 @@ impl ArtifactViewerContainer {
         skip_first_sync: bool,
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
+        let locale = workbench.locale();
         let adapter = ResourceAwareArtifactAdapter::new(id.clone(), provider, skip_first_sync);
-        let title = workbench.locale().text("Artifact", "产物");
+        let title = locale.text("Artifact", "产物");
         let container = ManagedAgentContainer::build_local(
             id,
             ARTIFACT_SHELL_ID,
-            ArtifactViewerSurface::build_content(),
+            ArtifactViewerSurface::build_content_with_locale(locale),
             workbench,
             adapter,
             false,
@@ -557,9 +600,10 @@ impl ArtifactViewerContainer {
         provider: Option<Arc<dyn ArtifactViewerProvider>>,
     ) -> ContainerFactory {
         let factory_id = id.into();
+        let factory_title = workbench.locale().text("Artifact", "产物");
         ContainerFactory::local(
             factory_id,
-            "Artifact",
+            factory_title,
             ContainerMultiplicity::Multiple,
             move |instance_id| {
                 Self::build_inner(instance_id, workbench.clone(), provider.clone(), true)
@@ -770,5 +814,179 @@ mod tests {
             assert!(h.get(ARTIFACT_QUOTE_BTN_ID).is_some());
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artifact_viewer_is_read_only_for_save_and_undeclared_adapter_errors() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tekes_ui_app_host::{
+            AppWindow, CommandDispatchOutcome, CommandSource, LocalContainer, OthersOptions,
+            PresentationOptions,
+        };
+        use tekes_ui_controls::composition::{ComponentId, TextContent};
+
+        let wb = SharedAgentWorkbench::new();
+        let artifact = ArtifactViewerContainer::build("artifact-ro", wb.clone(), None).unwrap();
+
+        let doc_saves = Arc::new(AtomicUsize::new(0));
+        let ds = Arc::clone(&doc_saves);
+        let editable = LocalContainer::new(
+            "test-editable-doc",
+            Content::new(ComponentId(99001), TextContent::new("doc")),
+        )
+        .unwrap()
+        .document_commands([SAVE_DOCUMENT_COMMAND])
+        .command_responder(
+            |_, cmd| {
+                if cmd == SAVE_DOCUMENT_COMMAND {
+                    CommandStatus::enabled()
+                } else {
+                    CommandStatus::Unsupported
+                }
+            },
+            move |_, _| {
+                ds.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+        let pres = PresentationOptions::new("artifact-ro")
+            .others(OthersOptions::new(vec!["test-editable-doc".into()]));
+        let app = AppWindow::from_containers(vec![artifact.into(), editable.into()], pres).unwrap();
+        let (_menus, hosted) = app.into_window_handler().unwrap();
+        // When artifact viewer is focused, Save MUST be disabled even though a writable doc is open.
+        assert!(!hosted.command_enabled(tekes_ui_platform_macos::CommandId(
+            SAVE_DOCUMENT_COMMAND as u32
+        )));
+        let res = hosted.resolve_command(SAVE_DOCUMENT_COMMAND, CommandSource::Menu, None);
+        assert!(res.status.is_disabled());
+        assert_eq!(
+            res.status.disabled_reason(),
+            Some("Read-only artifact preview")
+        );
+        assert_eq!(doc_saves.load(Ordering::SeqCst), 0);
+
+        // Undeclared AgentContainerAdapter returns Unsupported and legacy handle_command errors.
+        struct Undeclared;
+        impl AgentContainerAdapter for Undeclared {
+            fn sync_from_workbench(
+                &mut self,
+                _: &mut ContentHost,
+                _: &SharedAgentWorkbench,
+                _: ResponsiveWidthMode,
+            ) {
+            }
+        }
+        let mut dummy_host =
+            ContentHost::new(Content::new(ComponentId(99002), TextContent::new("u"))).unwrap();
+        let mut undeclared = Undeclared;
+        assert!(
+            undeclared
+                .query_command(&dummy_host, &wb, SAVE_DOCUMENT_COMMAND)
+                .is_unsupported()
+        );
+        assert!(
+            undeclared
+                .handle_command(&mut dummy_host, &wb, SAVE_DOCUMENT_COMMAND)
+                .is_err()
+        );
+        assert!(
+            !undeclared
+                .execute_command(&mut dummy_host, &wb, SAVE_DOCUMENT_COMMAND)
+                .unwrap()
+        );
+
+        // Explicit writable test adapter executes once and propagates real Err.
+        struct WritableAdapter(Arc<AtomicUsize>, bool);
+        impl AgentContainerAdapter for WritableAdapter {
+            fn sync_from_workbench(
+                &mut self,
+                _: &mut ContentHost,
+                _: &SharedAgentWorkbench,
+                _: ResponsiveWidthMode,
+            ) {
+            }
+            fn query_command(
+                &self,
+                _: &ContentHost,
+                _: &SharedAgentWorkbench,
+                cmd: u64,
+            ) -> CommandStatus {
+                if cmd == SAVE_DOCUMENT_COMMAND {
+                    CommandStatus::enabled()
+                } else {
+                    CommandStatus::Unsupported
+                }
+            }
+            fn execute_command(
+                &mut self,
+                _: &mut ContentHost,
+                _: &SharedAgentWorkbench,
+                cmd: u64,
+            ) -> Result<bool> {
+                if cmd == SAVE_DOCUMENT_COMMAND {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    if self.1 {
+                        anyhow::bail!("adapter write failed");
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
+        let writes = Arc::new(AtomicUsize::new(0));
+        let ok_container = ManagedAgentContainer::build_local(
+            "writable-ok",
+            ComponentId(99003),
+            Content::new(ComponentId(99004), TextContent::new("ok")),
+            wb.clone(),
+            WritableAdapter(Arc::clone(&writes), false),
+            false,
+        )
+        .unwrap()
+        .document_commands([SAVE_DOCUMENT_COMMAND]);
+        let mut hosted_ok = AppWindow::from_containers(
+            vec![ok_container.into()],
+            PresentationOptions::new("writable-ok"),
+        )
+        .unwrap()
+        .into_window_handler()
+        .unwrap()
+        .1;
+        assert!(
+            hosted_ok.command_enabled(tekes_ui_platform_macos::CommandId(
+                SAVE_DOCUMENT_COMMAND as u32
+            ))
+        );
+        let outcome = hosted_ok
+            .dispatch_command(SAVE_DOCUMENT_COMMAND, CommandSource::Menu, None)
+            .unwrap();
+        assert!(matches!(outcome, CommandDispatchOutcome::Executed(_)));
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        let err_container = ManagedAgentContainer::build_local(
+            "writable-err",
+            ComponentId(99005),
+            Content::new(ComponentId(99006), TextContent::new("err")),
+            wb,
+            WritableAdapter(Arc::clone(&writes), true),
+            false,
+        )
+        .unwrap()
+        .document_commands([SAVE_DOCUMENT_COMMAND]);
+        let mut hosted_err = AppWindow::from_containers(
+            vec![err_container.into()],
+            PresentationOptions::new("writable-err"),
+        )
+        .unwrap()
+        .into_window_handler()
+        .unwrap()
+        .1;
+        let err = hosted_err
+            .dispatch_command(SAVE_DOCUMENT_COMMAND, CommandSource::Menu, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("adapter write failed"));
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
     }
 }

@@ -456,9 +456,33 @@ fn phase3_sidechat_isolation_ime_preedit_and_settings_cas_masking() {
     let mut hs_readonly =
         HarnessSettingsContainer::build_tab("harness-settings", workbench.clone()).unwrap();
     hs_readonly.with_host(&mut |h| {
-        assert!(host_contains_text(h, SETTINGS_HEADER_ID, "[只读]"));
-        assert!(host_contains_text(h, SETTINGS_BANNER_ID, "只读"));
+        assert!(host_contains_text(h, SETTINGS_HEADER_ID, "[Read-only]"));
+        assert!(host_contains_text(h, SETTINGS_BANNER_ID, "Read-only"));
     });
+    {
+        use tekes_agent_components_ui::{
+            AgentLocale, HarnessSettingsSurface, HarnessSettingsViewModel, ResponsiveWidthMode,
+        };
+        let snap = hs_binding.snapshot();
+        let zh_model = HarnessSettingsViewModel {
+            loaded: snap.loaded,
+            namespace_label: snap.namespace_label,
+            revision: snap.revision,
+            read_only: snap.read_only,
+            fields: Vec::new(),
+            status: snap.last_status,
+            error: snap.last_error,
+            conflict_revision: snap.conflict_revision,
+        };
+        let mut zh_surface = HarnessSettingsSurface::with_locale(AgentLocale::ZhHans);
+        let mut zh_host = ContentHost::with_actions(
+            HarnessSettingsSurface::build_content_with_locale(AgentLocale::ZhHans),
+        )
+        .unwrap();
+        zh_surface.sync(&mut zh_host, &zh_model, ResponsiveWidthMode::Expanded);
+        assert!(host_contains_text(&zh_host, SETTINGS_HEADER_ID, "[只读]"));
+        assert!(host_contains_text(&zh_host, SETTINGS_BANNER_ID, "只读"));
+    }
 
     // Mount SideChat factory + HarnessSettings + shared_settings into AppWindow cleanly.
     let side_factory = SideChatContainer::factory("sidechat", workbench.clone());
@@ -621,4 +645,47 @@ fn rejected_switch_retry_dispatches_once_and_restores_the_server_value() {
         assert!(!switch.is_checked(), "retry = {retry}");
         assert!(surface.handle_actions(&host, &[]).is_empty());
     }
+}
+
+#[test]
+fn issue_182_sidechat_sync_prepare_failure_surfaces_error_and_preserves_draft() {
+    let (rt, _endpoint, runtime, _run_binding, workbench) = setup_phase3_workbench();
+    let side_binding = SideChatBinding::new(
+        Arc::clone(&runtime),
+        rt.handle().clone(),
+        workbench.wake_hub(),
+    );
+    workbench.attach_sidechat_binding("sidechat-err", Arc::clone(&side_binding));
+
+    // Sync failure before branch exists: records error in view_snapshot().error.
+    assert!(side_binding.send_prompt().is_err());
+    let no_branch_err = side_binding.view_snapshot().error.unwrap_or_default();
+    assert!(
+        no_branch_err.contains("SideChat is not ready"),
+        "expected neutral EN error, got {no_branch_err}"
+    );
+
+    // Create valid branch, set whitespace-only draft: sync prepare() fails, records error, keeps draft.
+    let parent_scope = RunScope::main("fixture", DEFAULT_MAIN_SESSION_ID);
+    side_binding
+        .create_for_parent_blocking(parent_scope, Some("Error check"))
+        .unwrap();
+    side_binding.set_draft_text("   ".to_owned());
+    assert!(side_binding.send_prompt().is_err());
+    let snap = side_binding.view_snapshot();
+    assert!(
+        snap.error
+            .as_deref()
+            .is_some_and(|e| e.contains("empty submission")),
+        "expected prepare error surfaced, got {:?}",
+        snap.error
+    );
+    assert_eq!(
+        snap.run_snapshot.as_ref().map(|r| r.draft.text.as_str()),
+        Some("   "),
+        "draft must be preserved on sync prepare failure"
+    );
+
+    // Closing cleanly clears active chat.
+    side_binding.close_owned_blocking().unwrap();
 }

@@ -163,6 +163,7 @@ async fn spawn_mock_kernel(
 
 fn base_req() -> CreateSessionRequest {
     CreateSessionRequest {
+        project_folders: Vec::new(),
         cwd: Some("/project".to_owned()),
         workspace_id: Some("ws-1".to_owned()),
         session_id: None,

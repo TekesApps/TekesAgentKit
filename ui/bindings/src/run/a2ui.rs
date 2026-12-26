@@ -160,11 +160,7 @@ impl RunWorkbenchBinding {
     /// Passing `(None, None)` disables A2UI and immediately revokes any active grant.
     /// `bind` is a lightweight synchronous per-connection callback `(session_id, grant) -> ok`.
     /// Non-Kernel endpoints pass `(None, Some(bind))`; Kernel endpoints also pass `kernel_prompt`.
-    pub fn set_a2ui(
-        &self,
-        kernel_prompt: Option<String>,
-        bind: Option<Arc<dyn Fn(&str, bool) -> bool + Send + Sync>>,
-    ) {
+    pub fn set_a2ui(&self, kernel_prompt: Option<String>, bind: Option<A2uiBindCallback>) {
         let normalized_prompt = kernel_prompt.and_then(|p| (!p.trim().is_empty()).then_some(p));
         let prev_revoke = {
             let mut guard = self.ui.lock().expect("run ui lock");
@@ -1427,6 +1423,7 @@ mod tests {
         assert_eq!(grants.lock().unwrap()[0], (scope.session_id, true));
 
         let base_req = CreateSessionRequest {
+            project_folders: Vec::new(),
             cwd: Some("/fixture".to_owned()),
             workspace_id: None,
             session_id: None,

@@ -2,6 +2,7 @@
 //! transparent icon actions (Quote / Attach / Reload), hairline separator, and borderless
 //! code, Markdown, image, or diagnostic preview.
 
+use crate::AgentLocale;
 use crate::ResponsiveWidthMode;
 use crate::ids::*;
 use crate::ui_helpers::{card_panel, icon_button, label_text, secondary_text};
@@ -88,6 +89,7 @@ pub enum ArtifactIntent {
 }
 
 pub struct ArtifactViewerSurface {
+    locale: AgentLocale,
     last_render_sig: String,
     pending_image_request: Option<ImageLoadRequest>,
     last_image_identity: Option<(String, u64)>,
@@ -109,25 +111,42 @@ impl Default for ArtifactViewerSurface {
 
 impl ArtifactViewerSurface {
     pub fn new() -> Self {
+        Self::with_locale(AgentLocale::En)
+    }
+
+    pub fn with_locale(locale: AgentLocale) -> Self {
         Self {
+            locale,
             last_render_sig: String::new(),
             pending_image_request: None,
             last_image_identity: None,
         }
     }
 
+    pub fn set_locale(&mut self, locale: AgentLocale) {
+        self.locale = locale;
+    }
+
     pub fn build_content() -> Content {
+        Self::build_content_with_locale(AgentLocale::En)
+    }
+
+    pub fn build_content_with_locale(locale: AgentLocale) -> Content {
         let quote_btn = icon_button(
             ARTIFACT_QUOTE_ICON_ID,
             "tekes-quote",
-            "Quote selection to conversation",
+            locale.text("Quote selection to conversation", "引用选中内容到对话"),
         );
         let attach_btn = icon_button(
             ARTIFACT_ATTACH_ICON_ID,
             "tekes-attach",
-            "Attach file to conversation",
+            locale.text("Attach file to conversation", "将文件添加为附件"),
         );
-        let reload_btn = icon_button(ARTIFACT_RELOAD_ICON_ID, "tekes-refresh", "Reload file");
+        let reload_btn = icon_button(
+            ARTIFACT_RELOAD_ICON_ID,
+            "tekes-refresh",
+            locale.text("Reload file", "重新加载文件"),
+        );
 
         let actions = Content::new(
             ARTIFACT_ACTIONS_ROW_ID,
@@ -144,7 +163,10 @@ impl ArtifactViewerSurface {
         let header_row = StackContent::horizontal(
             Spacing::Tight.value(),
             vec![
-                Content::new(ARTIFACT_HEADER_ID, label_text("Artifact")),
+                Content::new(
+                    ARTIFACT_HEADER_ID,
+                    label_text(locale.text("Artifact", "产物")),
+                ),
                 actions,
             ],
         )
@@ -157,7 +179,10 @@ impl ArtifactViewerSurface {
                 Spacing::Regular.value(),
                 vec![Content::new(
                     ARTIFACT_DIAG_TEXT_ID,
-                    secondary_text("Select a file from Files or Summary to preview."),
+                    secondary_text(locale.text(
+                        "Select a file from Files or Summary to preview.",
+                        "从文件或摘要中选择一个文件进行预览。",
+                    )),
                 )],
             )
             .with_flexible_child(ARTIFACT_BODY_SCROLL_ID),
@@ -196,97 +221,100 @@ impl ArtifactViewerSurface {
                 .map(|b| format!(" · {b}"))
                 .unwrap_or_default();
             if model.path.is_empty() {
-                header.set_text("Artifact");
+                header.set_text(self.locale.text("Artifact", "产物"));
             } else {
                 header.set_text(format!("{}{badge}", model.path));
             }
         }
 
-        let sig = match &model.kind {
-            ArtifactViewKind::Empty => {
-                format!("empty:{}:{}", model.connection_id, model.workspace_id)
-            }
-            ArtifactViewKind::Loading => {
-                format!(
-                    "loading:{}:{}:{}:{:?}",
-                    model.connection_id, model.workspace_id, model.path, model.transfer
-                )
-            }
-            ArtifactViewKind::CodeText { text, language } => {
-                format!(
-                    "code:{}:{}:{}:{}:{language}:{}:{}:{:?}",
-                    model.connection_id,
-                    model.workspace_id,
-                    model.path,
-                    model.revision,
-                    text.len(),
-                    text,
-                    model.transfer
-                )
-            }
-            ArtifactViewKind::Markdown(md) => {
-                format!(
-                    "md:{}:{}:{}:{}:{}:{}:{:?}",
-                    model.connection_id,
-                    model.workspace_id,
-                    model.path,
-                    model.revision,
-                    md.len(),
-                    md,
-                    model.transfer
-                )
-            }
-            ArtifactViewKind::Image { width, height } => {
-                format!(
-                    "img:{}:{}:{}:{}:{width}x{height}:{:?}",
-                    model.connection_id,
-                    model.workspace_id,
-                    model.path,
-                    model.revision,
-                    model.transfer
-                )
-            }
-            ArtifactViewKind::Binary { size } => {
-                format!(
-                    "bin:{}:{}:{}:{}:{size}:{:?}",
-                    model.connection_id,
-                    model.workspace_id,
-                    model.path,
-                    model.revision,
-                    model.transfer
-                )
-            }
-            ArtifactViewKind::Truncated { size, preview_text } => {
-                let bounded =
-                    bounded_truncated_preview(preview_text, MAX_TRUNCATED_PREVIEW_DISPLAY_BYTES);
-                format!(
-                    "trunc:{}:{}:{}:{}:{size}:{}:{}:{:?}",
-                    model.connection_id,
-                    model.workspace_id,
-                    model.path,
-                    model.revision,
-                    preview_text.len(),
-                    bounded,
-                    model.transfer
-                )
-            }
-            ArtifactViewKind::Error(err) => {
-                format!(
-                    "err:{}:{}:{}:{err}:{:?}",
-                    model.connection_id, model.workspace_id, model.path, model.transfer
-                )
-            }
-            ArtifactViewKind::CustomHandled { summary_label } => {
-                format!(
-                    "custom:{}:{}:{}:{}:{summary_label}:{:?}",
-                    model.connection_id,
-                    model.workspace_id,
-                    model.path,
-                    model.revision,
-                    model.transfer
-                )
-            }
-        };
+        let sig = format!("{:?}|", self.locale)
+            + &match &model.kind {
+                ArtifactViewKind::Empty => {
+                    format!("empty:{}:{}", model.connection_id, model.workspace_id)
+                }
+                ArtifactViewKind::Loading => {
+                    format!(
+                        "loading:{}:{}:{}:{:?}",
+                        model.connection_id, model.workspace_id, model.path, model.transfer
+                    )
+                }
+                ArtifactViewKind::CodeText { text, language } => {
+                    format!(
+                        "code:{}:{}:{}:{}:{language}:{}:{}:{:?}",
+                        model.connection_id,
+                        model.workspace_id,
+                        model.path,
+                        model.revision,
+                        text.len(),
+                        text,
+                        model.transfer
+                    )
+                }
+                ArtifactViewKind::Markdown(md) => {
+                    format!(
+                        "md:{}:{}:{}:{}:{}:{}:{:?}",
+                        model.connection_id,
+                        model.workspace_id,
+                        model.path,
+                        model.revision,
+                        md.len(),
+                        md,
+                        model.transfer
+                    )
+                }
+                ArtifactViewKind::Image { width, height } => {
+                    format!(
+                        "img:{}:{}:{}:{}:{width}x{height}:{:?}",
+                        model.connection_id,
+                        model.workspace_id,
+                        model.path,
+                        model.revision,
+                        model.transfer
+                    )
+                }
+                ArtifactViewKind::Binary { size } => {
+                    format!(
+                        "bin:{}:{}:{}:{}:{size}:{:?}",
+                        model.connection_id,
+                        model.workspace_id,
+                        model.path,
+                        model.revision,
+                        model.transfer
+                    )
+                }
+                ArtifactViewKind::Truncated { size, preview_text } => {
+                    let bounded = bounded_truncated_preview(
+                        preview_text,
+                        MAX_TRUNCATED_PREVIEW_DISPLAY_BYTES,
+                    );
+                    format!(
+                        "trunc:{}:{}:{}:{}:{size}:{}:{}:{:?}",
+                        model.connection_id,
+                        model.workspace_id,
+                        model.path,
+                        model.revision,
+                        preview_text.len(),
+                        bounded,
+                        model.transfer
+                    )
+                }
+                ArtifactViewKind::Error(err) => {
+                    format!(
+                        "err:{}:{}:{}:{err}:{:?}",
+                        model.connection_id, model.workspace_id, model.path, model.transfer
+                    )
+                }
+                ArtifactViewKind::CustomHandled { summary_label } => {
+                    format!(
+                        "custom:{}:{}:{}:{}:{summary_label}:{:?}",
+                        model.connection_id,
+                        model.workspace_id,
+                        model.path,
+                        model.revision,
+                        model.transfer
+                    )
+                }
+            };
 
         if sig != self.last_render_sig {
             self.last_render_sig = sig;
@@ -303,15 +331,21 @@ impl ArtifactViewerSurface {
                 let mut body_children = match &model.kind {
                     ArtifactViewKind::Empty => vec![Content::new(
                         ARTIFACT_DIAG_TEXT_ID,
-                        secondary_text("Select a file from Files or Summary to preview."),
+                        secondary_text(self.locale.text(
+                            "Select a file from Files or Summary to preview.",
+                            "从文件或摘要中选择一个文件进行预览。",
+                        )),
                     )],
                     ArtifactViewKind::Loading => vec![Content::new(
                         ARTIFACT_DIAG_TEXT_ID,
-                        secondary_text(format!("Loading {}…", model.path)),
+                        secondary_text(match self.locale {
+                            AgentLocale::En => format!("Loading {}…", model.path),
+                            AgentLocale::ZhHans => format!("正在加载 {}…", model.path),
+                        }),
                     )],
                     ArtifactViewKind::CodeText { text, .. } => {
                         let mut field = TextFieldContent::read_only_content(
-                            "Source preview",
+                            self.locale.text("Source preview", "源码预览"),
                             text,
                             tekes_ui_tokens::proposal::TextRole::Code,
                         );
@@ -345,7 +379,10 @@ impl ArtifactViewerSurface {
                         let h = (*height).max(1) as f32;
                         let mut img = ImageContent::loading(
                             Size::new(w, h),
-                            ImageSemantics::Alternative(format!("Image preview: {}", model.path)),
+                            ImageSemantics::Alternative(match self.locale {
+                                AgentLocale::En => format!("Image preview: {}", model.path),
+                                AgentLocale::ZhHans => format!("图片预览：{}", model.path),
+                            }),
                         )
                         .expect("valid ImageContent size");
                         self.pending_image_request = img.begin_load().ok();
@@ -359,10 +396,14 @@ impl ArtifactViewerSurface {
                     }
                     ArtifactViewKind::Binary { size } => vec![Content::new(
                         ARTIFACT_DIAG_TEXT_ID,
-                        secondary_text(format!(
-                            "Binary file cannot be previewed ({} bytes).",
-                            size
-                        )),
+                        secondary_text(match self.locale {
+                            AgentLocale::En => {
+                                format!("Binary file cannot be previewed ({size} bytes).")
+                            }
+                            AgentLocale::ZhHans => {
+                                format!("二进制文件无法预览（{size} 字节）。")
+                            }
+                        }),
                     )],
                     ArtifactViewKind::Truncated { preview_text, size } => {
                         let snippet = bounded_truncated_preview(
@@ -370,15 +411,28 @@ impl ArtifactViewerSurface {
                             MAX_TRUNCATED_PREVIEW_DISPLAY_BYTES,
                         );
                         let display_text = if preview_text.len() > snippet.len() {
-                            format!(
-                                "Preview truncated ({size} bytes total; showing first {} bytes)\n\n{snippet}\n\n…",
-                                snippet.len()
-                            )
+                            match self.locale {
+                                AgentLocale::En => format!(
+                                    "Preview truncated ({size} bytes total; showing first {} bytes)\n\n{snippet}\n\n…",
+                                    snippet.len()
+                                ),
+                                AgentLocale::ZhHans => format!(
+                                    "预览已截断（共 {size} 字节，显示前 {} 字节）\n\n{snippet}\n\n…",
+                                    snippet.len()
+                                ),
+                            }
                         } else {
-                            format!("Preview truncated ({size} bytes total)\n\n{snippet}")
+                            match self.locale {
+                                AgentLocale::En => {
+                                    format!("Preview truncated ({size} bytes total)\n\n{snippet}")
+                                }
+                                AgentLocale::ZhHans => {
+                                    format!("预览已截断（共 {size} 字节）\n\n{snippet}")
+                                }
+                            }
                         };
                         let mut field = TextFieldContent::read_only_content(
-                            "Truncated preview",
+                            self.locale.text("Truncated preview", "截断预览"),
                             &display_text,
                             tekes_ui_tokens::proposal::TextRole::Code,
                         );
@@ -395,7 +449,10 @@ impl ArtifactViewerSurface {
                     }
                     ArtifactViewKind::Error(err) => vec![Content::new(
                         ARTIFACT_DIAG_TEXT_ID,
-                        secondary_text(format!("Failed to load artifact: {err}")),
+                        secondary_text(match self.locale {
+                            AgentLocale::En => format!("Failed to load artifact: {err}"),
+                            AgentLocale::ZhHans => format!("加载产物失败：{err}"),
+                        }),
                     )],
                     ArtifactViewKind::CustomHandled { summary_label } => {
                         vec![Content::new(
@@ -405,7 +462,7 @@ impl ArtifactViewerSurface {
                     }
                 };
                 if !model.path.is_empty() && model.transfer != ArtifactTransferStatus::None {
-                    let bar = build_transfer_bar(&model.transfer);
+                    let bar = build_transfer_bar(&model.transfer, self.locale);
                     body_children.insert(0, bar);
                 }
                 replace_stack_children(host, ARTIFACT_BODY_SLOT_ID, body_children);
@@ -541,26 +598,30 @@ impl ArtifactViewerSurface {
     }
 }
 
-fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
+fn build_transfer_bar(status: &ArtifactTransferStatus, locale: AgentLocale) -> Content {
     let mut row_children = Vec::new();
     match status {
         ArtifactTransferStatus::None | ArtifactTransferStatus::Available => {
             row_children.push(Content::new(
                 ARTIFACT_TRANSFER_TEXT_ID,
-                secondary_text(
+                secondary_text(locale.text(
                     "Bounded preview shown — download complete file via isolated worker",
-                ),
+                    "当前为分段预览，可通过隔离进程下载完整文件。",
+                )),
             ));
-            let mut btn = Button::new("Download Full File");
+            let mut btn = Button::new(locale.text("Download Full File", "下载完整文件"));
             btn.set_variant(ButtonVariant::Secondary);
             row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, btn));
         }
         ArtifactTransferStatus::InProgress => {
             row_children.push(Content::new(
                 ARTIFACT_TRANSFER_TEXT_ID,
-                secondary_text("Downloading complete file in isolated worker…"),
+                secondary_text(locale.text(
+                    "Downloading complete file in isolated worker…",
+                    "正在隔离进程中下载完整文件…",
+                )),
             ));
-            let mut btn = Button::new("Cancel Download");
+            let mut btn = Button::new(locale.text("Cancel Download", "取消下载"));
             btn.set_variant(ButtonVariant::Secondary);
             row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, btn));
         }
@@ -572,11 +633,16 @@ fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
             let short_rev: String = revision.chars().take(12).collect();
             row_children.push(Content::new(
                 ARTIFACT_TRANSFER_TEXT_ID,
-                secondary_text(format!(
-                    "Complete download ready ({size} bytes, sha256:{short_rev}…) -> {file_path}"
-                )),
+                secondary_text(match locale {
+                    AgentLocale::En => format!(
+                        "Complete download ready ({size} bytes, sha256:{short_rev}…) -> {file_path}"
+                    ),
+                    AgentLocale::ZhHans => format!(
+                        "完整文件已下载就绪（{size} 字节，sha256:{short_rev}…） -> {file_path}"
+                    ),
+                }),
             ));
-            let mut release_btn = Button::new("Release Cache");
+            let mut release_btn = Button::new(locale.text("Release Cache", "释放缓存"));
             release_btn.set_variant(ButtonVariant::Secondary);
             row_children.push(Content::new(
                 ARTIFACT_TRANSFER_SECONDARY_BTN_ID,
@@ -588,7 +654,7 @@ fn build_transfer_bar(status: &ArtifactTransferStatus) -> Content {
                 ARTIFACT_TRANSFER_TEXT_ID,
                 secondary_text(msg.clone()),
             ));
-            let mut retry_btn = Button::new("Retry Download");
+            let mut retry_btn = Button::new(locale.text("Retry Download", "重试下载"));
             retry_btn.set_variant(ButtonVariant::Secondary);
             row_children.push(Content::new(ARTIFACT_TRANSFER_PRIMARY_BTN_ID, retry_btn));
         }
@@ -690,5 +756,43 @@ mod tests {
             .and_then(|c| c.component::<Button>())
             .map(|b| b.label().to_owned());
         assert_eq!(retry_label.as_deref(), Some("Retry Download"));
+    }
+
+    #[test]
+    fn issue_154_artifact_zh_localizes_transfer_actions_and_preserves_paths() {
+        let mut host = ContentHost::new(ArtifactViewerSurface::build_content_with_locale(
+            AgentLocale::ZhHans,
+        ))
+        .expect("artifact zh ContentHost valid");
+        let mut surface = ArtifactViewerSurface::with_locale(AgentLocale::ZhHans);
+        let model = ArtifactViewModel {
+            connection_id: "local:ep".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            path: "src/main.rs".to_owned(),
+            revision: "rev-1".to_owned(),
+            kind: ArtifactViewKind::Truncated {
+                size: 1024,
+                preview_text: "fn main() {}".to_owned(),
+            },
+            quote_status_badge: None,
+            transfer: ArtifactTransferStatus::Available,
+        };
+        surface.sync_with_custom_body(&mut host, &model, None, ResponsiveWidthMode::Expanded);
+        assert_eq!(
+            host.get(ARTIFACT_HEADER_ID)
+                .unwrap()
+                .component::<TextContent>()
+                .unwrap()
+                .text(),
+            "src/main.rs"
+        );
+        assert_eq!(
+            host.get(ARTIFACT_TRANSFER_PRIMARY_BTN_ID)
+                .unwrap()
+                .component::<Button>()
+                .unwrap()
+                .label(),
+            "下载完整文件"
+        );
     }
 }

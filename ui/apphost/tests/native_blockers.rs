@@ -1403,6 +1403,7 @@ fn visible_sidebar_names(host: &ContentHost, surface: &SidebarSurface) -> Vec<St
                 .map(|list| {
                     list.semantic_parts()
                         .into_iter()
+                        .filter(|p| p.semantics.role != ContentRole::Button)
                         .map(|p| p.semantics.name)
                         .collect::<Vec<_>>()
                 })
@@ -1579,13 +1580,13 @@ fn session_sidebar_container_renders_confirmed_titles_matches_search_and_routes_
         }
     };
 
-    // Archive B, restore B externally, reconnect -> B reappears active -> menu "Archive" sends session.archive to B.
+    // Archive B, restore B externally, reconnect -> B reappears active -> menu "Archive thread" sends session.archive to B.
     trigger_menu_item(
         &mut host,
         &mut surface,
         &mut text,
         "Acceptance B",
-        "Archive",
+        "Archive thread",
     );
     for _ in 0..80 {
         if endpoint
@@ -1618,7 +1619,7 @@ fn session_sidebar_container_renders_confirmed_titles_matches_search_and_routes_
         &mut surface,
         &mut text,
         "Acceptance B",
-        "Archive",
+        "Archive thread",
     );
     for _ in 0..80 {
         if endpoint.inner.lock().unwrap().rpcs[rpc_start..]
@@ -1829,7 +1830,7 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         &mut text,
         "Acceptance C",
         "c",
-        "Archive",
+        "Archive thread",
     );
     assert_eq!(intents_c, vec![SidebarIntent::ArchiveSession(addr("c"))]);
     for intent in intents_c {
@@ -1868,7 +1869,7 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
         &mut text,
         "Archived B (Archived)",
         "b",
-        "Pin / Unpin",
+        "Pin",
     );
     assert_eq!(pin_intents, vec![SidebarIntent::TogglePin(addr("b"))]);
     assert_eq!(binding.current_scope().unwrap().session_id, "a");
@@ -1947,7 +1948,9 @@ fn sidebar_secondary_click_targets_clicked_row_preserving_selection_and_cancels_
             .unwrap()
             .semantic_parts()
             .into_iter()
-            .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive")
+            .find(|p| {
+                p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive thread"
+            })
             .unwrap()
             .index;
         let _ = host.accessibility_action(
@@ -2053,7 +2056,8 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
                 .semantic_parts()
                 .into_iter()
                 .find(|p| {
-                    p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive"
+                    p.semantics.role == ContentRole::MenuItem
+                        && p.semantics.name == "Archive thread"
                 })
                 .unwrap()
                 .index;
@@ -2163,17 +2167,14 @@ fn list_context_menu_pins_or_retires_target_across_accessibility_keyboard_and_po
         Palette::from(Theme::LIGHT),
     )
     .unwrap();
-    assert_eq!(
-        surface.open_context_menu_id(&host),
-        Some(SIDEBAR_CONTEXT_MENU_ID)
-    );
+    let a_menu_id = surface
+        .row_context_menu_id(&addr("a"))
+        .expect("per-row menu bound to a");
+    assert_eq!(surface.open_context_menu_id(&host), Some(a_menu_id));
     binding.select_session("c");
     sync_binding_sidebar(&binding, &prefs, &mut host, &mut surface, &mut text, rect);
-    assert_eq!(
-        surface.open_context_menu_id(&host),
-        Some(SIDEBAR_CONTEXT_MENU_ID)
-    );
-    let kbd_intents = trigger_archive_item(&mut host, &mut surface, SIDEBAR_CONTEXT_MENU_ID);
+    assert_eq!(surface.open_context_menu_id(&host), Some(a_menu_id));
+    let kbd_intents = trigger_archive_item(&mut host, &mut surface, a_menu_id);
     assert_eq!(kbd_intents, vec![SidebarIntent::ArchiveSession(addr("a"))]);
 
     // 4. Pointer right-click on non-current row B -> switch selection to C + sync -> archives B.
@@ -2299,7 +2300,7 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
         .unwrap()
         .semantic_parts()
         .into_iter()
-        .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive")
+        .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive thread")
         .unwrap()
         .index;
 
@@ -2368,7 +2369,7 @@ fn list_context_menu_dismiss_refocus_reopen_targets_new_focused_row_after_backgr
         .unwrap()
         .semantic_parts()
         .into_iter()
-        .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive")
+        .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive thread")
         .unwrap()
         .index;
     assert_ne!(first_archive_idx, next_archive_idx);
@@ -2521,7 +2522,9 @@ fn list_context_menu_same_open_refocus_preserves_original_target_and_bridge_sync
             .unwrap()
             .semantic_parts()
             .into_iter()
-            .find(|p| p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive")
+            .find(|p| {
+                p.semantics.role == ContentRole::MenuItem && p.semantics.name == "Archive thread"
+            })
             .unwrap()
             .index;
 
@@ -2815,7 +2818,7 @@ fn dual_endpoint_same_session_id_context_menu_routes_strictly_by_endpoint_and_ke
         &mut text,
         "Alpha Row B",
         &alpha_b,
-        "Archive",
+        "Archive thread",
     );
     for _ in 0..80 {
         if alpha_ep.inner.lock().unwrap().rpcs[alpha_rpc_0..]
@@ -2919,7 +2922,7 @@ fn dual_endpoint_same_session_id_context_menu_routes_strictly_by_endpoint_and_ke
         &mut text,
         "Beta Colliding Renamed",
         &beta_shared,
-        "Archive",
+        "Archive thread",
     );
     for _ in 0..80 {
         if beta_ep.inner.lock().unwrap().rpcs[beta_rpc_2..]
@@ -3519,10 +3522,11 @@ fn archived_list_keyboard_and_ax_menu_uses_target_row_without_intervening_sync()
     let menu_id_c = surface
         .open_context_menu_id(&host)
         .expect("Shift+F10 opens Archived list menu");
-    assert_eq!(
-        Some(menu_id_c),
-        surface.list_context_menu_id(archived_list_id)
-    );
+    let addr_c = SessionAddress {
+        endpoint_id: "error-scope".to_owned(),
+        session_id: "c".to_owned(),
+    };
+    assert_eq!(Some(menu_id_c), surface.row_context_menu_id(&addr_c));
     let menu_labels_c: Vec<String> = host
         .get(menu_id_c)
         .and_then(|c| c.component::<MenuContent>())
@@ -3534,7 +3538,7 @@ fn archived_list_keyboard_and_ax_menu_uses_target_row_without_intervening_sync()
         .collect();
     assert!(
         menu_labels_c.iter().any(|l| l == "Unarchive")
-            && !menu_labels_c.iter().any(|l| l == "Archive"),
+            && !menu_labels_c.iter().any(|l| l == "Archive thread"),
         "expected Unarchive (never Archive) on Shift+F10 for C: {menu_labels_c:?}"
     );
     let unarchive_part_c = host
@@ -3629,7 +3633,7 @@ fn archived_list_keyboard_and_ax_menu_uses_target_row_without_intervening_sync()
         .collect();
     assert!(
         menu_labels_d.iter().any(|l| l == "Unarchive")
-            && !menu_labels_d.iter().any(|l| l == "Archive"),
+            && !menu_labels_d.iter().any(|l| l == "Archive thread"),
         "expected Unarchive (never Archive) on AXShowMenu for D: {menu_labels_d:?}"
     );
     let unarchive_part_d = host
@@ -3683,7 +3687,7 @@ fn archived_list_keyboard_and_ax_menu_uses_target_row_without_intervening_sync()
     assert_eq!(workbench.active_session(), Some(active_a.clone()));
     sync_ui(&mut host, &mut surface, &mut text);
 
-    // 3. Re-archive C -> switch to flat None view -> open list menu on C, then retire stale menu when target changes.
+    // 3. Re-archive C -> switch to flat None view -> open list menu on C via AXShowMenu, then retire stale menu when target changes.
     let addr_c = SessionAddress {
         endpoint_id: "error-scope".to_owned(),
         session_id: "c".to_owned(),
@@ -3706,7 +3710,10 @@ fn archived_list_keyboard_and_ax_menu_uses_target_row_without_intervening_sync()
             .consumed
     );
     let _ = host.drain_action_records();
-    assert!(host.event(&shift_f10).consumed);
+    assert!(
+        host.accessibility_action(flat_list_id, None, AccessibilityAction::ShowMenu)
+            .consumed
+    );
     let open_records_flat = host.drain_action_records();
     assert!(
         surface
@@ -3734,7 +3741,8 @@ fn archived_list_keyboard_and_ax_menu_uses_target_row_without_intervening_sync()
         .map(|p| p.semantics.name)
         .collect();
     assert!(
-        flat_labels.iter().any(|l| l == "Unarchive") && !flat_labels.iter().any(|l| l == "Archive"),
+        flat_labels.iter().any(|l| l == "Unarchive")
+            && !flat_labels.iter().any(|l| l == "Archive thread"),
         "expected Unarchive in flat view: {flat_labels:?}"
     );
     // Focus active row A in Threads + sync() must retire the stale open list menu for C.
@@ -3905,7 +3913,7 @@ fn same_endpoint_same_title_same_tail6_archived_rows_disambiguate_visual_ax_and_
     let visual_titles: Vec<String> = (1..=32)
         .filter_map(|k| {
             let title_id =
-                ComponentId(tekes_agent_components_ui::SIDEBAR_ROW_DECOR_BASE + k * 4 + 2);
+                ComponentId(tekes_agent_components_ui::SIDEBAR_ROW_DECOR_BASE + k * 12 + 2);
             host.get(title_id)
                 .and_then(|node| node.component::<TextContent>())
                 .map(|t| t.text().to_owned())
@@ -4200,7 +4208,7 @@ fn archived_final_display_title_collision_with_literal_disambiguated_title_and_c
     let visual_archived: Vec<String> = (1..=32)
         .filter_map(|k| {
             let title_id =
-                ComponentId(tekes_agent_components_ui::SIDEBAR_ROW_DECOR_BASE + k * 4 + 2);
+                ComponentId(tekes_agent_components_ui::SIDEBAR_ROW_DECOR_BASE + k * 12 + 2);
             host.get(title_id)
                 .and_then(|node| node.component::<TextContent>())
                 .map(|t| t.text().to_owned())
@@ -4437,7 +4445,7 @@ fn archived_final_display_title_collision_with_literal_disambiguated_title_and_c
     let visual_cross: BTreeSet<String> = (1..=32)
         .filter_map(|k| {
             let title_id =
-                ComponentId(tekes_agent_components_ui::SIDEBAR_ROW_DECOR_BASE + k * 4 + 2);
+                ComponentId(tekes_agent_components_ui::SIDEBAR_ROW_DECOR_BASE + k * 12 + 2);
             host2
                 .get(title_id)
                 .and_then(|node| node.component::<TextContent>())

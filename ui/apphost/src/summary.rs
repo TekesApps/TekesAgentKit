@@ -14,9 +14,9 @@ struct SummaryAdapter {
 }
 
 impl SummaryAdapter {
-    fn new() -> Self {
+    fn new_with_locale(locale: tekes_agent_components_ui::AgentLocale) -> Self {
         Self {
-            surface: SummarySurface::new(),
+            surface: SummarySurface::with_locale(locale),
         }
     }
 }
@@ -28,6 +28,7 @@ impl AgentContainerAdapter for SummaryAdapter {
         workbench: &SharedAgentWorkbench,
         width_mode: ResponsiveWidthMode,
     ) {
+        self.surface.set_locale(workbench.locale());
         let Some(run) = workbench.run_binding() else {
             return;
         };
@@ -96,13 +97,14 @@ impl SummaryContainer {
         id: impl Into<String>,
         workbench: SharedAgentWorkbench,
     ) -> Result<LocalContainer> {
-        let title = workbench.locale().text("Summary", "摘要");
+        let locale = workbench.locale();
+        let title = locale.text("Summary", "摘要");
         let container = ManagedAgentContainer::build_local(
             id,
             SUMMARY_SHELL_ID,
-            SummarySurface::build_content(),
+            SummarySurface::build_content_with_locale(locale),
             workbench,
-            SummaryAdapter::new(),
+            SummaryAdapter::new_with_locale(locale),
             false,
         )?;
         Ok(container
@@ -117,13 +119,14 @@ impl SummaryContainer {
         height: f32,
         workbench: SharedAgentWorkbench,
     ) -> Result<LocalContainer> {
-        let title = workbench.locale().text("Summary", "摘要");
+        let locale = workbench.locale();
+        let title = locale.text("Summary", "摘要");
         let container = ManagedAgentContainer::build_local(
             id,
             SUMMARY_SHELL_ID,
-            SummarySurface::build_content(),
+            SummarySurface::build_content_with_locale(locale),
             workbench,
-            SummaryAdapter::new(),
+            SummaryAdapter::new_with_locale(locale),
             false,
         )?;
         Ok(container

@@ -25,9 +25,9 @@ struct WorkspaceChangesAdapter {
 }
 
 impl WorkspaceChangesAdapter {
-    fn new() -> Self {
+    fn new(locale: crate::AgentLocale) -> Self {
         Self {
-            surface: WorkspaceChangesSurface::new(),
+            surface: WorkspaceChangesSurface::with_locale(locale),
             last_width_mode: ResponsiveWidthMode::Expanded,
         }
     }
@@ -71,6 +71,7 @@ impl WorkspaceChangesAdapter {
     }
 
     fn format_file_row(
+        locale: crate::AgentLocale,
         f: &WorkspaceGitFileChange,
         checked_for_commit: bool,
     ) -> ChangesReviewFileRow {
@@ -81,7 +82,11 @@ impl WorkspaceChangesAdapter {
         };
         let label = match (f.additions, f.deletions) {
             (Some(add), Some(del)) => format!("{badge} {} (+{add} -{del})", f.path),
-            _ if f.is_binary => format!("{badge} {} (binary)", f.path),
+            _ if f.is_binary => format!(
+                "{badge} {} {}",
+                f.path,
+                locale.text("(binary)", "（二进制）")
+            ),
             _ => format!("{badge} {}", f.path),
         };
         ChangesReviewFileRow {
@@ -135,7 +140,10 @@ impl WorkspaceChangesAdapter {
         ws.set_session_turns_async(session_id, turns);
     }
 
-    fn review_view_model(ws: &WorkspaceBinding) -> ChangesReviewViewModel {
+    fn review_view_model(
+        locale: crate::AgentLocale,
+        ws: &WorkspaceBinding,
+    ) -> ChangesReviewViewModel {
         let snap = ws.snapshot_git_review();
         let status = match &snap.status_state {
             WorkspaceGitStatusState::Loading => ChangesReviewStatusKind::Loading,
@@ -152,16 +160,30 @@ impl WorkspaceChangesAdapter {
                         .scope_notice
                         .clone()
                         .unwrap_or_else(|| match snap.scope {
-                            ChangesScope::LastTurn => {
-                                "No recorded edits for the selected turn.".to_owned()
-                            }
-                            ChangesScope::Uncommitted => "Working tree is clean.".to_owned(),
-                            ChangesScope::Unstaged => "No unstaged changes.".to_owned(),
-                            ChangesScope::Staged => "No staged changes.".to_owned(),
-                            ChangesScope::Committed => "No commit files to inspect.".to_owned(),
-                            ChangesScope::Branch => {
-                                "No changes compared to base branch.".to_owned()
-                            }
+                            ChangesScope::LastTurn => locale
+                                .text(
+                                    "No recorded edits for the selected turn.",
+                                    "所选轮次没有记录到文件修改。",
+                                )
+                                .to_owned(),
+                            ChangesScope::Uncommitted => locale
+                                .text("Working tree is clean.", "工作区干净。")
+                                .to_owned(),
+                            ChangesScope::Unstaged => locale
+                                .text("No unstaged changes.", "没有未暂存的变更。")
+                                .to_owned(),
+                            ChangesScope::Staged => locale
+                                .text("No staged changes.", "没有已暂存的变更。")
+                                .to_owned(),
+                            ChangesScope::Committed => locale
+                                .text("No commit files to inspect.", "没有可查看的提交文件。")
+                                .to_owned(),
+                            ChangesScope::Branch => locale
+                                .text(
+                                    "No changes compared to base branch.",
+                                    "与基准分支相比没有变更。",
+                                )
+                                .to_owned(),
                         });
                     ChangesReviewStatusKind::Empty(msg)
                 } else {
@@ -232,7 +254,9 @@ impl WorkspaceChangesAdapter {
                 if snap.next_commit_offset.is_some() {
                     opts.push(ChangesReviewMenuOption {
                         value: "load_more".to_owned(),
-                        label: "Load more commits…".to_owned(),
+                        label: locale
+                            .text("Load more commits…", "加载更多提交…")
+                            .to_owned(),
                         selected: false,
                         disabled: false,
                     });
@@ -242,7 +266,7 @@ impl WorkspaceChangesAdapter {
                     .iter()
                     .find(|c| snap.selected_commit_id.as_deref() == Some(c.id.as_str()))
                     .map(|c| c.short_id.clone())
-                    .unwrap_or_else(|| "Commit".to_owned());
+                    .unwrap_or_else(|| locale.text("Commit", "提交").to_owned());
                 (lbl, opts)
             }
             ChangesScope::Branch => {
@@ -259,7 +283,7 @@ impl WorkspaceChangesAdapter {
                 let lbl = snap
                     .base_branch
                     .clone()
-                    .unwrap_or_else(|| "Base branch".to_owned());
+                    .unwrap_or_else(|| locale.text("Base branch", "基准分支").to_owned());
                 (lbl, opts)
             }
             ChangesScope::LastTurn => {
@@ -277,8 +301,11 @@ impl WorkspaceChangesAdapter {
                     .session_turns
                     .iter()
                     .find(|t| snap.selected_turn_id.as_deref() == Some(t.turn_id.as_str()))
-                    .map(|t| format!("Turn {}", t.turn_id))
-                    .unwrap_or_else(|| "Turn".to_owned());
+                    .map(|t| match locale {
+                        crate::AgentLocale::En => format!("Turn {}", t.turn_id),
+                        crate::AgentLocale::ZhHans => format!("第 {} 轮", t.turn_id),
+                    })
+                    .unwrap_or_else(|| locale.text("Turn", "轮次").to_owned());
                 (lbl, opts)
             }
             ChangesScope::Uncommitted | ChangesScope::Unstaged | ChangesScope::Staged => {
@@ -289,24 +316,32 @@ impl WorkspaceChangesAdapter {
         let files: Vec<ChangesReviewFileRow> = snap
             .files
             .iter()
-            .map(|f| Self::format_file_row(f, snap.checked_commit_paths.contains(&f.path)))
+            .map(|f| Self::format_file_row(locale, f, snap.checked_commit_paths.contains(&f.path)))
             .collect();
         let commit_candidates: Vec<ChangesReviewFileRow> = snap
             .uncommitted_files
             .iter()
-            .map(|f| Self::format_file_row(f, snap.checked_commit_paths.contains(&f.path)))
+            .map(|f| Self::format_file_row(locale, f, snap.checked_commit_paths.contains(&f.path)))
             .collect();
 
         let counts_label = if matches!(status, ChangesReviewStatusKind::Ready) {
-            format!(
-                "{} {} (+{} -{})",
-                files.len(),
-                if files.len() == 1 { "file" } else { "files" },
-                snap.total_additions,
-                snap.total_deletions
-            )
+            match locale {
+                crate::AgentLocale::En => format!(
+                    "{} {} (+{} -{})",
+                    files.len(),
+                    if files.len() == 1 { "file" } else { "files" },
+                    snap.total_additions,
+                    snap.total_deletions
+                ),
+                crate::AgentLocale::ZhHans => format!(
+                    "{} 个文件 (+{} -{})",
+                    files.len(),
+                    snap.total_additions,
+                    snap.total_deletions
+                ),
+            }
         } else {
-            "Changes".to_owned()
+            locale.text("Changes", "变更").to_owned()
         };
 
         let banner_notice = snap.mutation_notice.clone().or_else(|| {
@@ -357,8 +392,10 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
         let Some(ws) = workbench.workspace_binding() else {
             return;
         };
+        let locale = workbench.locale();
+        self.surface.set_locale(locale);
         Self::sync_session_turns(workbench, &ws);
-        let model = Self::review_view_model(&ws);
+        let model = Self::review_view_model(locale, &ws);
         self.surface
             .set_diff_context_lines(workbench.diff_context_lines());
         self.surface.sync_review(host, &model, width_mode);
@@ -376,7 +413,7 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
         let Some(ws) = workbench.workspace_binding() else {
             return;
         };
-        let model = Self::review_view_model(&ws);
+        let model = Self::review_view_model(workbench.locale(), &ws);
 
         for intent in self.surface.handle_review_actions(host, &model, &records) {
             match intent {
@@ -461,7 +498,9 @@ impl AgentContainerAdapter for WorkspaceChangesAdapter {
 
         // Re-sync immediately so local panel toggles (inline New Branch form, commit file
         // drawer, checkbox state) take effect in ContentHost even without a revision bump.
-        let updated = Self::review_view_model(&ws);
+        let locale = workbench.locale();
+        self.surface.set_locale(locale);
+        let updated = Self::review_view_model(locale, &ws);
         self.surface
             .sync_review(host, &updated, self.last_width_mode);
     }
@@ -471,13 +510,14 @@ pub struct WorkspaceChangesContainer;
 
 impl WorkspaceChangesContainer {
     pub fn build(id: impl Into<String>, workbench: SharedAgentWorkbench) -> Result<LocalContainer> {
-        let title = workbench.locale().text("Review", "审阅");
+        let locale = workbench.locale();
+        let title = locale.text("Review", "审阅");
         let container = ManagedAgentContainer::build_local(
             id,
             CHANGES_SHELL_ID,
-            WorkspaceChangesSurface::build_content(),
+            WorkspaceChangesSurface::build_content_with_locale(locale),
             workbench,
-            WorkspaceChangesAdapter::new(),
+            WorkspaceChangesAdapter::new(locale),
             false,
         )?;
         Ok(container.title(title).switcher_icon("tekes-tab-diffs"))

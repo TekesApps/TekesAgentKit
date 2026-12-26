@@ -785,6 +785,9 @@ impl SessionEndpoint for DshSessionEndpoint {
                     payload.get("execution").is_none(),
                     "Kernel execution configuration cannot authorize a DSH session",
                 )?;
+                if let Some(map) = payload.as_object_mut() {
+                    map.remove("projectFolders");
+                }
                 "session/create"
             }
             "session.rename" => "session/rename",

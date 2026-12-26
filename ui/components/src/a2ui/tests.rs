@@ -791,7 +791,7 @@ fn ime_composition_and_enter_do_not_penetrate_outer_host() {
     host.event(&ContentEvent::Preedit {
         text: "nihao".to_owned(),
         selection: 5..5,
-        clauses: vec![0..5],
+        clauses: std::iter::once(0..5).collect(),
         replacement: None,
     });
     assert!(host.is_composing());

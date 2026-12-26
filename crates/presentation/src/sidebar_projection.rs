@@ -38,9 +38,17 @@ pub struct SidebarSessionItem {
     pub activity: ThreadActivity,
     pub updated_at_ms: i64,
     pub pinned: bool,
+    #[serde(default)]
+    pub application_pinned: bool,
+    #[serde(default)]
+    pub harness_pinned: bool,
+    #[serde(default)]
+    pub can_unpin: bool,
     pub archived: bool,
     pub application_archived: bool,
     pub harness_archived: bool,
+    #[serde(default)]
+    pub can_unarchive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_snippet: Option<String>,
 }
@@ -64,7 +72,7 @@ pub struct SidebarEndpointSource<'a> {
     pub application_archived: &'a BTreeSet<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarWorkspaceEntry {
     pub workspace_id: String,
@@ -73,6 +81,60 @@ pub struct SidebarWorkspaceEntry {
     pub path: Option<String>,
     #[serde(default)]
     pub is_remote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub historical_folders: Vec<String>,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+impl SidebarWorkspaceEntry {
+    /// All active folder paths belonging to this project (`folders` if populated, else `path`).
+    pub fn active_folders(&self) -> Vec<&str> {
+        if !self.folders.is_empty() {
+            self.folders.iter().map(String::as_str).collect()
+        } else {
+            self.path.as_deref().into_iter().collect()
+        }
+    }
+
+    /// Primary folder path (first active folder, else `path`).
+    pub fn primary_path(&self) -> Option<&str> {
+        self.path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.folders.first().map(String::as_str))
+    }
+
+    /// Whether `raw_cwd` matches any active or historical folder of this entry.
+    pub fn owns_folder(&self, raw_cwd: &str) -> bool {
+        let target = normalize_folder_cmp(raw_cwd);
+        if target.is_empty() {
+            return false;
+        }
+        self.path
+            .as_deref()
+            .is_some_and(|p| normalize_folder_cmp(p) == target)
+            || self
+                .folders
+                .iter()
+                .any(|p| normalize_folder_cmp(p) == target)
+            || self
+                .historical_folders
+                .iter()
+                .any(|p| normalize_folder_cmp(p) == target)
+    }
+}
+
+fn normalize_folder_cmp(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        return "/";
+    }
+    trimmed.trim_end_matches(['/', '\\'])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +146,10 @@ pub struct SidebarGroup {
     pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
     pub collapsed: bool,
     pub items: Vec<SidebarSessionItem>,
 }
@@ -141,6 +207,113 @@ fn non_empty_str(value: Option<&Value>) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// Compute short, deterministic disambiguation hints for projects sharing `base_label`.
+/// Each entry in `items` is `(primary_or_workspace_path, stable_id)`.
+///
+/// Prefers the rightmost single path segment that differs from `base_label` and uniquely
+/// identifies the entry (so same-parent `/tmp/x/shared-one` & `/tmp/x/shared-two` named
+/// `SharedName` yield `shared-one` / `shared-two`, while `/work/team-a/app` &
+/// `/work/team-b/app` named `app` yield `team-a` / `team-b`). Falls back to the shortest
+/// unique trailing path suffix, and finally deterministic `#1`, `#2`, ... for identical or
+/// missing paths.
+pub fn disambiguate_same_name_hints(
+    base_label: &str,
+    items: &[(Option<&str>, &str)],
+) -> Vec<String> {
+    let n = items.len();
+    if n <= 1 {
+        return vec![String::new(); n];
+    }
+    let segs: Vec<Vec<&str>> = items
+        .iter()
+        .map(|(path, _)| {
+            path.unwrap_or("")
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .rev()
+                .collect()
+        })
+        .collect();
+    let base_lower = base_label.trim().to_ascii_lowercase();
+    let max_depth = segs.iter().map(Vec::len).max().unwrap_or(0);
+    let mut hints: Vec<Option<String>> = vec![None; n];
+
+    // Pass 1: single rightmost segment that differs from `base_label` and is unique at depth `d`.
+    for d in 0..max_depth {
+        let mut counts = BTreeMap::<String, usize>::new();
+        for s in &segs {
+            if let Some(seg) = s.get(d) {
+                *counts.entry(seg.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        for i in 0..n {
+            if hints[i].is_some() {
+                continue;
+            }
+            if let Some(seg) = segs[i].get(d) {
+                let low = seg.to_ascii_lowercase();
+                if low != base_lower && counts.get(&low).copied().unwrap_or(0) == 1 {
+                    hints[i] = Some((*seg).to_owned());
+                }
+            }
+        }
+    }
+
+    // Pass 2: shortest unique trailing path suffix for any remaining items.
+    for k in 1..=max_depth {
+        if hints.iter().all(Option::is_some) {
+            break;
+        }
+        let suffixes: Vec<Option<String>> = segs
+            .iter()
+            .map(|s| {
+                (!s.is_empty()).then(|| {
+                    let take = k.min(s.len());
+                    s[..take]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+            })
+            .collect();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for suf in suffixes.iter().flatten() {
+            *counts.entry(suf.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+        for i in 0..n {
+            if hints[i].is_some() {
+                continue;
+            }
+            if let Some(suf) = &suffixes[i]
+                && counts.get(&suf.to_ascii_lowercase()).copied().unwrap_or(0) == 1
+            {
+                hints[i] = Some(suf.clone());
+            }
+        }
+    }
+
+    // Pass 3: deterministic 1-based `#k` fallback ordered by (path, stable_id).
+    if hints.iter().any(Option::is_none) {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            items[a]
+                .0
+                .unwrap_or("")
+                .cmp(items[b].0.unwrap_or(""))
+                .then_with(|| items[a].1.cmp(items[b].1))
+        });
+        for (pos, idx) in order.into_iter().enumerate() {
+            if hints[idx].is_none() {
+                hints[idx] = Some(format!("#{}", pos + 1));
+            }
+        }
+    }
+
+    hints.into_iter().map(|h| h.unwrap_or_default()).collect()
 }
 
 fn path_basename(path: &str) -> Option<String> {
@@ -477,25 +650,40 @@ pub fn project_sidebar_with_search(
             let (mut folder_key, mut folder_label, cwd) =
                 resolve_session_folder(source.store, session_id, projection, summary);
             folder_key.endpoint_id = endpoint_id.to_owned();
-            if let Some(entries) = registered_workspaces.get(endpoint_id)
-                && let Some(reg) = entries.iter().find(|entry| {
-                    non_empty_str(summary.get("workspaceId"))
-                        .is_some_and(|id| entry.workspace_id == id)
-                        || (cwd.is_some() && entry.path == cwd)
+            let matched_reg = registered_workspaces.get(endpoint_id).and_then(|entries| {
+                entries.iter().find(|entry| {
+                    non_empty_str(summary.get("workspaceId")).is_some_and(|id| {
+                        entry.workspace_id == id || entry.project_id.as_deref() == Some(id)
+                    }) || cwd.as_deref().is_some_and(|c| entry.owns_folder(c))
                 })
-                && !reg.label.trim().is_empty()
-            {
-                folder_label = Some(reg.label.clone());
+            });
+            // Archived projects withdraw their sessions from active groups AND active Pinned
+            // across every group_by mode without altering the session's own pinned/archived flags.
+            if matched_reg.is_some_and(|reg| reg.archived) {
+                continue;
+            }
+            if let Some(reg) = matched_reg {
+                if !reg.label.trim().is_empty() {
+                    folder_label = Some(reg.label.clone());
+                }
+                if let Some(pid) = reg.project_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    folder_key = SidebarFolderKey {
+                        endpoint_id: endpoint_id.to_owned(),
+                        identity: SidebarFolderIdentity::Id(pid.to_owned()),
+                    };
+                }
             }
             let activity = thread_activity(source.store, session_id);
             let updated_at_ms =
                 normalize_timestamp_ms(summary["updatedAt"].as_f64().unwrap_or(0.0));
-            let pinned = pinned_addresses.contains(&address)
-                || source
-                    .store
-                    .pinned_session_ids
-                    .iter()
-                    .any(|id| id == session_id);
+            let application_pinned = pinned_addresses.contains(&address);
+            let harness_pinned = source
+                .store
+                .pinned_session_ids
+                .iter()
+                .any(|id| id == session_id);
+            let pinned = application_pinned || harness_pinned;
+            let can_unpin = !harness_pinned;
             let application_archived = source.application_archived.contains(session_id);
             let harness_archived = source
                 .store
@@ -504,6 +692,14 @@ pub fn project_sidebar_with_search(
                 .any(|id| id == session_id)
                 || summary.get("status").and_then(Value::as_str) == Some("archived");
             let archived = application_archived || harness_archived;
+            let can_unarchive = if harness_archived {
+                source
+                    .store
+                    .endpoint_capabilities
+                    .supports("session.unarchive")
+            } else {
+                application_archived
+            };
             let parent_session_id =
                 non_empty_str(summary.get("parentSessionId")).map(str::to_owned);
             let body_snippet = if has_query {
@@ -531,9 +727,13 @@ pub fn project_sidebar_with_search(
                 activity,
                 updated_at_ms,
                 pinned,
+                application_pinned,
+                harness_pinned,
+                can_unpin,
                 archived,
                 application_archived,
                 harness_archived,
+                can_unarchive,
                 search_snippet: body_snippet.as_ref().filter(|s| !s.is_empty()).cloned(),
             };
 
@@ -565,6 +765,8 @@ pub fn project_sidebar_with_search(
             label: "Pinned".to_owned(),
             workspace_path: None,
             workspace_id: None,
+            project_id: None,
+            folders: Vec::new(),
             items: active_pinned,
         })
     };
@@ -579,12 +781,14 @@ pub fn project_sidebar_with_search(
     let visible_active_count = active_unpinned.len();
     let has_more_items = total_active_count > visible_active_count;
 
+    let has_pinned = pinned.is_some();
     let mut groups = build_active_groups(
         active_unpinned,
         sources,
         registered_workspaces,
         &query_lower,
         preferences,
+        has_pinned,
         &source_order,
         &endpoint_labels,
         sources.len() > 1,
@@ -612,6 +816,8 @@ pub fn project_sidebar_with_search(
             label: "Archived".to_owned(),
             workspace_path: None,
             workspace_id: None,
+            project_id: None,
+            folders: Vec::new(),
             items: archived_items,
         })
     } else {
@@ -639,6 +845,7 @@ fn build_active_groups(
     registered_workspaces: &BTreeMap<String, Vec<SidebarWorkspaceEntry>>,
     query_lower: &str,
     preferences: &SidebarPreferences,
+    has_pinned: bool,
     source_order: &BTreeMap<String, usize>,
     endpoint_labels: &BTreeMap<String, String>,
     multi_endpoint: bool,
@@ -647,7 +854,9 @@ fn build_active_groups(
     if items.is_empty()
         && !(preferences.group_by == SidebarGroupBy::Folder
             && (sources.iter().any(|s| !s.store.workspaces.is_empty())
-                || !registered_workspaces.is_empty()))
+                || registered_workspaces
+                    .values()
+                    .any(|entries| entries.iter().any(|e| !e.archived))))
     {
         return Vec::new();
     }
@@ -656,12 +865,24 @@ fn build_active_groups(
         SidebarGroupBy::None => {
             sort_items(&mut items, preferences.sort);
             let key = SidebarGroupKey::All;
+            // Without pinned items, ungrouped mode renders as a flat headerless list;
+            // never let a stale persisted collapse preference hide all threads.
             vec![SidebarGroup {
-                collapsed: preferences.is_group_collapsed(&key),
+                collapsed: if has_pinned {
+                    preferences.is_group_collapsed(&key)
+                } else {
+                    false
+                },
                 key,
-                label: "Threads".to_owned(),
+                label: if has_pinned {
+                    "Other threads".to_owned()
+                } else {
+                    "Threads".to_owned()
+                },
                 workspace_path: None,
                 workspace_id: None,
+                project_id: None,
+                folders: Vec::new(),
                 items,
             }]
         }
@@ -670,15 +891,31 @@ fn build_active_groups(
                 label: Option<String>,
                 workspace_path: Option<String>,
                 workspace_id: Option<String>,
+                project_id: Option<String>,
+                folders: Vec<String>,
                 workspace_matched_query: bool,
                 items: Vec<SidebarSessionItem>,
             }
             let mut buckets = BTreeMap::<SidebarFolderKey, FolderBucket>::new();
             let mut path_to_key = BTreeMap::<(String, String), SidebarFolderKey>::new();
+            let mut archived_paths = BTreeSet::<(String, String)>::new();
+            for (ep, entries) in registered_workspaces {
+                for entry in entries.iter().filter(|e| e.archived) {
+                    if let Some(p) = &entry.path {
+                        archived_paths.insert((ep.clone(), normalize_folder_cmp(p).to_owned()));
+                    }
+                    for p in &entry.folders {
+                        archived_paths.insert((ep.clone(), normalize_folder_cmp(p).to_owned()));
+                    }
+                    for p in &entry.historical_folders {
+                        archived_paths.insert((ep.clone(), normalize_folder_cmp(p).to_owned()));
+                    }
+                }
+            }
 
-            // Seed buckets from authoritative store workspaces and host-opened workspaces
-            // so empty projects still render cleanly and matching body-search items inherit
-            // canonical workspace titles/IDs even when the folder name itself does not match.
+            // Seed buckets from authoritative store workspaces and host-managed active projects
+            // so empty projects still render cleanly and multi-folder sessions aggregate under
+            // one persistent project identity. Archived projects are never seeded or revived.
             for source in sources {
                 let endpoint_id = if source.endpoint_id.is_empty() {
                     source.store.endpoint_id.as_str()
@@ -690,6 +927,22 @@ fn build_active_groups(
                         continue;
                     };
                     let ws_path = non_empty_str(ws.get("path")).map(str::to_owned);
+                    if ws_path.as_deref().is_some_and(|p| {
+                        archived_paths
+                            .contains(&(endpoint_id.to_owned(), normalize_folder_cmp(p).to_owned()))
+                    }) {
+                        continue;
+                    }
+                    let managed_owner =
+                        registered_workspaces.get(endpoint_id).and_then(|entries| {
+                            entries.iter().find(|entry| {
+                                !entry.archived
+                                    && ws_path.as_deref().is_some_and(|p| entry.owns_folder(p))
+                            })
+                        });
+                    if managed_owner.is_some() {
+                        continue;
+                    }
                     let label = non_empty_str(ws.get("title"))
                         .or_else(|| non_empty_str(ws.get("name")))
                         .map(str::to_owned)
@@ -705,59 +958,92 @@ fn build_active_groups(
                         identity: SidebarFolderIdentity::Id(ws_id.to_owned()),
                     };
                     if let Some(p) = &ws_path {
-                        path_to_key.insert((endpoint_id.to_owned(), p.clone()), fk.clone());
+                        path_to_key.insert(
+                            (endpoint_id.to_owned(), normalize_folder_cmp(p).to_owned()),
+                            fk.clone(),
+                        );
                     }
                     let bucket = buckets.entry(fk).or_insert_with(|| FolderBucket {
                         label: Some(label),
                         workspace_path: ws_path,
                         workspace_id: Some(ws_id.to_owned()),
+                        project_id: None,
+                        folders: Vec::new(),
                         workspace_matched_query: matched,
                         items: Vec::new(),
                     });
                     bucket.workspace_matched_query |= matched;
                 }
-                if let Some(entries) = registered_workspaces.get(endpoint_id) {
-                    for entry in entries {
-                        let matched = query_lower.is_empty()
-                            || entry.label.to_lowercase().contains(query_lower)
-                            || entry
-                                .path
-                                .as_deref()
-                                .is_some_and(|p| p.to_lowercase().contains(query_lower));
-                        let existing_key = entry.path.as_deref().and_then(|p| {
+            }
+            for (endpoint_id, entries) in registered_workspaces {
+                for entry in entries.iter().filter(|e| !e.archived) {
+                    let primary_path = entry.primary_path().map(str::to_owned);
+                    let active_folders: Vec<String> = entry
+                        .active_folders()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    let matched = query_lower.is_empty()
+                        || entry.label.to_lowercase().contains(query_lower)
+                        || active_folders
+                            .iter()
+                            .any(|p| p.to_lowercase().contains(query_lower));
+                    let fk = if let Some(pid) =
+                        entry.project_id.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        SidebarFolderKey {
+                            endpoint_id: endpoint_id.to_owned(),
+                            identity: SidebarFolderIdentity::Id(pid.to_owned()),
+                        }
+                    } else {
+                        let existing_key = primary_path.as_deref().and_then(|p| {
                             path_to_key
-                                .get(&(endpoint_id.to_owned(), p.to_owned()))
+                                .get(&(endpoint_id.to_owned(), normalize_folder_cmp(p).to_owned()))
                                 .cloned()
                         });
-                        let fk = existing_key.unwrap_or_else(|| SidebarFolderKey {
+                        existing_key.unwrap_or_else(|| SidebarFolderKey {
                             endpoint_id: endpoint_id.to_owned(),
-                            identity: entry
-                                .path
+                            identity: primary_path
                                 .as_ref()
                                 .map(|p| SidebarFolderIdentity::Path(p.clone()))
                                 .unwrap_or_else(|| {
                                     SidebarFolderIdentity::Id(entry.workspace_id.clone())
                                 }),
-                        });
-                        if let Some(p) = &entry.path {
-                            path_to_key
-                                .entry((endpoint_id.to_owned(), p.clone()))
-                                .or_insert_with(|| fk.clone());
-                        }
-                        let bucket = buckets.entry(fk).or_insert_with(|| FolderBucket {
-                            label: Some(entry.label.clone()),
-                            workspace_path: entry.path.clone(),
-                            workspace_id: Some(entry.workspace_id.clone()),
-                            workspace_matched_query: matched,
-                            items: Vec::new(),
-                        });
-                        bucket.workspace_matched_query |= matched;
-                        if bucket.workspace_path.is_none() {
-                            bucket.workspace_path = entry.path.clone();
-                        }
-                        if bucket.workspace_id.is_none() {
-                            bucket.workspace_id = Some(entry.workspace_id.clone());
-                        }
+                        })
+                    };
+                    for p in &active_folders {
+                        path_to_key.insert(
+                            (endpoint_id.to_owned(), normalize_folder_cmp(p).to_owned()),
+                            fk.clone(),
+                        );
+                    }
+                    for p in &entry.historical_folders {
+                        path_to_key
+                            .entry((endpoint_id.to_owned(), normalize_folder_cmp(p).to_owned()))
+                            .or_insert_with(|| fk.clone());
+                    }
+                    let bucket = buckets.entry(fk).or_insert_with(|| FolderBucket {
+                        label: Some(entry.label.clone()),
+                        workspace_path: primary_path.clone(),
+                        workspace_id: Some(entry.workspace_id.clone()),
+                        project_id: entry.project_id.clone(),
+                        folders: active_folders.clone(),
+                        workspace_matched_query: matched,
+                        items: Vec::new(),
+                    });
+                    bucket.workspace_matched_query |= matched;
+                    bucket.label = Some(entry.label.clone());
+                    if primary_path.is_some() {
+                        bucket.workspace_path = primary_path;
+                    }
+                    if bucket.workspace_id.is_none() {
+                        bucket.workspace_id = Some(entry.workspace_id.clone());
+                    }
+                    if entry.project_id.is_some() {
+                        bucket.project_id = entry.project_id.clone();
+                    }
+                    if !active_folders.is_empty() {
+                        bucket.folders = active_folders;
                     }
                 }
             }
@@ -767,7 +1053,10 @@ fn build_active_groups(
                     .as_deref()
                     .and_then(|p| {
                         path_to_key
-                            .get(&(item.address.endpoint_id.clone(), p.to_owned()))
+                            .get(&(
+                                item.address.endpoint_id.clone(),
+                                normalize_folder_cmp(p).to_owned(),
+                            ))
                             .cloned()
                     })
                     .unwrap_or_else(|| item.folder_key.clone());
@@ -779,6 +1068,8 @@ fn build_active_groups(
                     label: item.folder_label.clone(),
                     workspace_path: item.cwd.clone(),
                     workspace_id: item_ws_id,
+                    project_id: None,
+                    folders: Vec::new(),
                     workspace_matched_query: true,
                     items: Vec::new(),
                 });
@@ -800,15 +1091,61 @@ fn build_active_groups(
                 return Vec::new();
             }
 
-            // Count distinct folder keys sharing the same display label across endpoints.
+            // Count distinct folder keys sharing the same display label across endpoints or paths,
+            // and pre-compute short disambiguation hints for same-endpoint collisions.
             let mut label_counts = BTreeMap::<String, usize>::new();
+            let mut same_ep_members =
+                BTreeMap::<(String, String), Vec<(SidebarFolderKey, Option<String>, String)>>::new(
+                );
             for (folder_key, bucket) in &buckets {
                 if !matches!(folder_key.identity, SidebarFolderIdentity::None) {
                     let display = bucket
                         .label
                         .clone()
                         .unwrap_or_else(|| "Unassigned".to_owned());
-                    *label_counts.entry(display).or_insert(0) += 1;
+                    *label_counts.entry(display.clone()).or_insert(0) += 1;
+                    let stable_id = bucket
+                        .project_id
+                        .clone()
+                        .or_else(|| bucket.workspace_id.clone())
+                        .or_else(|| bucket.workspace_path.clone())
+                        .unwrap_or_else(|| format!("{:?}", folder_key.identity));
+                    same_ep_members
+                        .entry((folder_key.endpoint_id.clone(), display))
+                        .or_default()
+                        .push((folder_key.clone(), bucket.workspace_path.clone(), stable_id));
+                }
+            }
+            let mut same_ep_hints = BTreeMap::<SidebarFolderKey, (usize, String)>::new();
+            for ((_ep, base_label), members) in &same_ep_members {
+                if members.len() <= 1 {
+                    continue;
+                }
+                let inputs: Vec<(Option<&str>, &str)> = members
+                    .iter()
+                    .map(|(_, path, sid)| (path.as_deref(), sid.as_str()))
+                    .collect();
+                let mut order: Vec<usize> = (0..members.len()).collect();
+                order.sort_by(|&a, &b| {
+                    members[a]
+                        .1
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(members[b].1.as_deref().unwrap_or(""))
+                        .then_with(|| members[a].2.cmp(&members[b].2))
+                });
+                let mut ranks = vec![0usize; members.len()];
+                for (pos, idx) in order.into_iter().enumerate() {
+                    ranks[idx] = pos + 1;
+                }
+                for (((key, _, _), rank), hint) in members
+                    .iter()
+                    .zip(ranks)
+                    .zip(disambiguate_same_name_hints(base_label, &inputs))
+                {
+                    if !hint.is_empty() {
+                        same_ep_hints.insert(key.clone(), (rank, hint));
+                    }
                 }
             }
 
@@ -817,6 +1154,8 @@ fn build_active_groups(
                 label: String,
                 workspace_path: Option<String>,
                 workspace_id: Option<String>,
+                project_id: Option<String>,
+                folders: Vec<String>,
                 max_updated: i64,
                 items: Vec<SidebarSessionItem>,
             }
@@ -834,23 +1173,33 @@ fn build_active_groups(
                         SidebarFolderIdentity::None => "Unassigned".to_owned(),
                         _ => bucket.label.unwrap_or_else(|| "Unassigned".to_owned()),
                     };
-                    let display_label = if multi_endpoint
-                        && !matches!(folder_key.identity, SidebarFolderIdentity::None)
-                        && label_counts.get(&base_label).copied().unwrap_or(0) > 1
-                    {
-                        let ep = endpoint_labels
-                            .get(&folder_key.endpoint_id)
-                            .map(String::as_str)
-                            .unwrap_or(&folder_key.endpoint_id);
-                        format!("{base_label} · {ep}")
-                    } else {
-                        base_label
-                    };
+                    let cross_ep_dup =
+                        multi_endpoint && label_counts.get(&base_label).copied().unwrap_or(0) > 1;
+                    let display_label =
+                        if matches!(folder_key.identity, SidebarFolderIdentity::None) {
+                            base_label
+                        } else if let Some((rank, hint)) = same_ep_hints.get(&folder_key) {
+                            if hint.starts_with('#') {
+                                format!("{hint} · {base_label}")
+                            } else {
+                                format!("#{rank} {hint} · {base_label}")
+                            }
+                        } else if cross_ep_dup {
+                            let ep = endpoint_labels
+                                .get(&folder_key.endpoint_id)
+                                .map(String::as_str)
+                                .unwrap_or(&folder_key.endpoint_id);
+                            format!("{base_label} · {ep}")
+                        } else {
+                            base_label
+                        };
                     ProjectedFolderGroup {
                         key: folder_key,
                         label: display_label,
                         workspace_path: bucket.workspace_path,
                         workspace_id: bucket.workspace_id,
+                        project_id: bucket.project_id,
+                        folders: bucket.folders,
                         max_updated,
                         items: bucket.items,
                     }
@@ -891,6 +1240,8 @@ fn build_active_groups(
                         label: g.label,
                         workspace_path: g.workspace_path,
                         workspace_id: g.workspace_id,
+                        project_id: g.project_id,
+                        folders: g.folders,
                         items: g.items,
                     }
                 })
@@ -923,6 +1274,8 @@ fn build_active_groups(
                         label: time_bucket_label(bucket).to_owned(),
                         workspace_path: None,
                         workspace_id: None,
+                        project_id: None,
+                        folders: Vec::new(),
                         items: group_items,
                     });
                 }
@@ -957,6 +1310,8 @@ fn build_active_groups(
                         label: activity_bucket_label(bucket).to_owned(),
                         workspace_path: None,
                         workspace_id: None,
+                        project_id: None,
+                        folders: Vec::new(),
                         items: group_items,
                     });
                 }
@@ -997,6 +1352,8 @@ fn build_active_groups(
                         label,
                         workspace_path: None,
                         workspace_id: None,
+                        project_id: None,
+                        folders: Vec::new(),
                         items,
                     }
                 })
@@ -1326,12 +1683,14 @@ mod tests {
                     label: "Empty Alpha".to_owned(),
                     path: Some("/tmp/empty-alpha".to_owned()),
                     is_remote: false,
+                    ..Default::default()
                 },
                 SidebarWorkspaceEntry {
                     workspace_id: "ws-other".to_owned(),
                     label: "Empty Beta".to_owned(),
                     path: Some("/tmp/empty-beta".to_owned()),
                     is_remote: false,
+                    ..Default::default()
                 },
             ],
         );
@@ -1483,5 +1842,306 @@ mod tests {
             .find(|g| g.key == beta_key)
             .expect("collapsed group preserved when query is empty");
         assert!(beta_group.collapsed);
+    }
+
+    #[test]
+    fn ungrouped_without_pinned_cannot_be_hidden_by_stale_collapse_pref() {
+        let mut store = make_store("kernel");
+        insert_session(
+            &mut store,
+            "s1",
+            json!({
+                "sessionId": "s1",
+                "title": "One",
+                "cwd": "/work/a",
+                "updatedAt": 100,
+                "running": false,
+                "blank": false,
+            }),
+        );
+        insert_session(
+            &mut store,
+            "s2",
+            json!({
+                "sessionId": "s2",
+                "title": "Two",
+                "cwd": "/work/a",
+                "updatedAt": 200,
+                "running": false,
+                "blank": false,
+            }),
+        );
+        let sources = [SidebarEndpointSource {
+            endpoint_id: "kernel",
+            endpoint_label: "Local",
+            harness_kind: "tekes-kernel",
+            store: &store,
+            application_archived: &BTreeSet::new(),
+        }];
+        let mut prefs = SidebarPreferences {
+            group_by: SidebarGroupBy::None,
+            ..Default::default()
+        };
+        prefs.set_group_collapsed(SidebarGroupKey::All, true);
+
+        // No pinned items -> stale `All` collapse must be ignored so threads stay visible.
+        let flat = project_sidebar_with_workspaces(
+            &sources,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &prefs,
+            "",
+            300,
+        );
+        assert!(flat.pinned.is_none());
+        assert_eq!(flat.groups.len(), 1);
+        assert_eq!(flat.groups[0].key, SidebarGroupKey::All);
+        assert!(!flat.groups[0].collapsed);
+        assert_eq!(flat.groups[0].items.len(), 2);
+
+        // With a pinned item -> `Other threads` header is visible, so collapse pref applies.
+        let mut pinned = BTreeSet::new();
+        pinned.insert(SessionAddress {
+            endpoint_id: "kernel".into(),
+            session_id: "s1".into(),
+        });
+        let with_pin =
+            project_sidebar_with_workspaces(&sources, &BTreeMap::new(), &pinned, &prefs, "", 300);
+        assert!(with_pin.pinned.is_some());
+        assert_eq!(with_pin.groups.len(), 1);
+        assert_eq!(with_pin.groups[0].key, SidebarGroupKey::All);
+        assert_eq!(with_pin.groups[0].label, "Other threads");
+        assert!(with_pin.groups[0].collapsed);
+
+        // Pinned-only -> zero empty `Other threads` group.
+        pinned.insert(SessionAddress {
+            endpoint_id: "kernel".into(),
+            session_id: "s2".into(),
+        });
+        let pinned_only =
+            project_sidebar_with_workspaces(&sources, &BTreeMap::new(), &pinned, &prefs, "", 300);
+        assert!(pinned_only.pinned.is_some());
+        assert_eq!(pinned_only.pinned.as_ref().unwrap().items.len(), 2);
+        assert!(pinned_only.groups.is_empty());
+    }
+
+    #[test]
+    fn managed_projects_aggregate_folders_disambiguate_names_and_archive_without_reviving() {
+        let mut store = make_store("kernel");
+        insert_session(
+            &mut store,
+            "s-api",
+            json!({"title":"API task","cwd":"/work/platform-api","updatedAt":2000.0}),
+        );
+        insert_session(
+            &mut store,
+            "s-web",
+            json!({"title":"Web task","cwd":"/work/platform-web","updatedAt":3000.0}),
+        );
+        insert_session(
+            &mut store,
+            "s-hist",
+            json!({"title":"Legacy docs","cwd":"/work/platform-old","updatedAt":1000.0}),
+        );
+        insert_session(
+            &mut store,
+            "s-other",
+            json!({"title":"Other task","cwd":"/team-b/app","updatedAt":1500.0}),
+        );
+        let sources = [SidebarEndpointSource {
+            endpoint_id: "kernel",
+            endpoint_label: "Kernel",
+            harness_kind: "native",
+            store: &store,
+            application_archived: &BTreeSet::new(),
+        }];
+        let mut pinned = BTreeSet::new();
+        pinned.insert(SessionAddress {
+            endpoint_id: "kernel".into(),
+            session_id: "s-api".into(),
+        });
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "kernel".to_owned(),
+            vec![
+                SidebarWorkspaceEntry {
+                    workspace_id: "proj-platform".into(),
+                    label: "Platform".into(),
+                    path: Some("/work/platform-api".into()),
+                    is_remote: false,
+                    project_id: Some("proj-platform".into()),
+                    folders: vec!["/work/platform-api".into(), "/work/platform-web".into()],
+                    historical_folders: vec!["/work/platform-old".into()],
+                    archived: false,
+                },
+                SidebarWorkspaceEntry {
+                    workspace_id: "proj-docs".into(),
+                    label: "Platform".into(),
+                    path: Some("/team-b/app".into()),
+                    is_remote: false,
+                    project_id: Some("proj-docs".into()),
+                    folders: vec!["/team-b/app".into()],
+                    historical_folders: Vec::new(),
+                    archived: false,
+                },
+                SidebarWorkspaceEntry {
+                    workspace_id: "proj-empty".into(),
+                    label: "Empty Hub".into(),
+                    path: Some("/work/empty-hub".into()),
+                    is_remote: false,
+                    project_id: Some("proj-empty".into()),
+                    folders: vec!["/work/empty-hub".into()],
+                    historical_folders: Vec::new(),
+                    archived: false,
+                },
+            ],
+        );
+
+        let proj = project_sidebar_with_workspaces(
+            &sources,
+            &registered,
+            &pinned,
+            &SidebarPreferences::default(),
+            "",
+            5000,
+        );
+        assert_eq!(proj.pinned.as_ref().unwrap().items.len(), 1);
+        assert_eq!(proj.groups.len(), 3);
+        let plat = proj
+            .groups
+            .iter()
+            .find(|g| g.project_id.as_deref() == Some("proj-platform"))
+            .expect("platform group");
+        assert_eq!(
+            plat.items.len(),
+            2,
+            "web + historical_folders aggregate into Platform"
+        );
+        assert_eq!(plat.workspace_path.as_deref(), Some("/work/platform-api"));
+        let other = proj
+            .groups
+            .iter()
+            .find(|g| g.project_id.as_deref() == Some("proj-docs"))
+            .expect("same-name project");
+        assert_ne!(
+            plat.label, other.label,
+            "same-name projects on same endpoint must disambiguate"
+        );
+        assert!(
+            proj.groups
+                .iter()
+                .any(|g| g.project_id.as_deref() == Some("proj-empty") && g.items.is_empty())
+        );
+
+        // Archiving Platform hides it AND its pinned session across ALL group_by modes without mutating pin.
+        registered.get_mut("kernel").unwrap()[0].archived = true;
+        for group_by in [
+            SidebarGroupBy::Folder,
+            SidebarGroupBy::Activity,
+            SidebarGroupBy::Time,
+            SidebarGroupBy::None,
+        ] {
+            let mut prefs = SidebarPreferences::default();
+            prefs.set_group_by(group_by);
+            let archived_proj =
+                project_sidebar_with_workspaces(&sources, &registered, &pinned, &prefs, "", 5000);
+            assert!(
+                archived_proj.pinned.is_none(),
+                "archived project's pinned session must leave active Pinned in {group_by:?}"
+            );
+            assert!(
+                archived_proj
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.items)
+                    .all(|i| !matches!(
+                        i.address.session_id.as_str(),
+                        "s-api" | "s-web" | "s-hist"
+                    )),
+                "archived project must not revive from sessions in {group_by:?}"
+            );
+        }
+
+        // Restoring Platform brings back both its project group AND original pinned session.
+        registered.get_mut("kernel").unwrap()[0].archived = false;
+        let restored = project_sidebar_with_workspaces(
+            &sources,
+            &registered,
+            &pinned,
+            &SidebarPreferences::default(),
+            "",
+            5000,
+        );
+        assert_eq!(
+            restored.pinned.as_ref().unwrap().items[0]
+                .address
+                .session_id,
+            "s-api"
+        );
+    }
+
+    #[test]
+    fn same_parent_same_name_projects_and_fallbacks_disambiguate_compactly() {
+        let store = MemoryProjectionStore::new("kernel");
+        let sources = [SidebarEndpointSource {
+            endpoint_id: "kernel",
+            endpoint_label: "Local",
+            harness_kind: "native",
+            store: &store,
+            application_archived: &BTreeSet::new(),
+        }];
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "kernel".to_owned(),
+            vec![
+                SidebarWorkspaceEntry {
+                    workspace_id: "proj-s1".into(),
+                    project_id: Some("proj-s1".into()),
+                    label: "SharedName".into(),
+                    path: Some("/tmp/tekes-p12-verify-zh-long-uuid/shared-one".into()),
+                    folders: vec!["/tmp/tekes-p12-verify-zh-long-uuid/shared-one".into()],
+                    ..Default::default()
+                },
+                SidebarWorkspaceEntry {
+                    workspace_id: "proj-s2".into(),
+                    project_id: Some("proj-s2".into()),
+                    label: "SharedName".into(),
+                    path: Some("/tmp/tekes-p12-verify-zh-long-uuid/shared-two".into()),
+                    folders: vec!["/tmp/tekes-p12-verify-zh-long-uuid/shared-two".into()],
+                    ..Default::default()
+                },
+            ],
+        );
+        let proj = project_sidebar_with_workspaces(
+            &sources,
+            &registered,
+            &BTreeSet::new(),
+            &SidebarPreferences::default(),
+            "",
+            5000,
+        );
+        let labels: Vec<&str> = proj.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["#1 shared-one · SharedName", "#2 shared-two · SharedName"]
+        );
+
+        // Different-parent same-basename projects pick parent segment.
+        assert_eq!(
+            disambiguate_same_name_hints(
+                "app",
+                &[
+                    (Some("/work/team-a/app"), "p1"),
+                    (Some("/work/team-b/app"), "p2"),
+                ]
+            ),
+            vec!["team-a", "team-b"]
+        );
+
+        // Identical or missing paths fall back to stable deterministic #1 / #2.
+        assert_eq!(
+            disambiguate_same_name_hints("Dup", &[(None, "p-b"), (None, "p-a")]),
+            vec!["#2", "#1"]
+        );
     }
 }

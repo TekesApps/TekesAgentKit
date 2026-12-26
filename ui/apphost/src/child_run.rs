@@ -109,6 +109,7 @@ impl AgentContainerAdapter for ChildRunAdapter {
             self.skip_first_sync = false;
             return;
         }
+        self.surface.set_locale(workbench.locale());
         let binding = self.ensure_binding(workbench);
         self.panel.sync(
             host,
@@ -171,11 +172,12 @@ impl ChildRunContainer {
         skip_first_sync: bool,
     ) -> Result<LocalContainer> {
         let id = instance_id.into();
-        let title = workbench.locale().text("Subagent", "子智能体");
+        let locale = workbench.locale();
+        let title = locale.text("Subagent", "子智能体");
         let container = ManagedAgentContainer::build_local(
             id.clone(),
             CHILD_RUN_SHELL_ID,
-            ChildRunSurface::build_content(),
+            ChildRunSurface::build_content_with_locale(locale),
             workbench,
             ChildRunAdapter::new(id, skip_first_sync),
             false,
@@ -194,9 +196,10 @@ impl ChildRunContainer {
     /// Callers MUST NOT pre-declare `id` inside `OthersOptions.groups`.
     pub fn factory(id: impl Into<String>, workbench: SharedAgentWorkbench) -> ContainerFactory {
         let factory_id = id.into();
+        let factory_title = workbench.locale().text("Subagent", "子智能体");
         ContainerFactory::local(
             factory_id,
-            "Subagent",
+            factory_title,
             ContainerMultiplicity::Multiple,
             move |instance_id| Self::build_inner(instance_id, workbench.clone(), true),
         )

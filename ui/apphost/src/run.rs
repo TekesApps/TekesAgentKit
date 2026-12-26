@@ -6,10 +6,11 @@ use crate::{AgentContainerAdapter, ManagedAgentContainer, SharedAgentWorkbench};
 use anyhow::Result;
 use tekes_agent_components_ui::shortcuts::{SHORTCUT_LAYER, ShortcutLayer};
 use tekes_agent_components_ui::{
-    COMPOSER_CARD_ID, COMPOSER_EDITOR_ID, ComposerIntent, ComposerSurface, DraftProjectBarModel,
-    DraftProjectOption, DraftSessionPresetBarModel, DraftSessionPresetOption, RUN_BOTTOM_DOCK_ID,
-    RUN_COMPOSER_FADE_ID, RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID, RUN_LATEST_ROW_ID,
-    ResponsiveWidthMode, TRANSCRIPT_LATEST_SLOT_ID, TranscriptIntent, TranscriptSurface,
+    COMPOSER_CARD_ID, COMPOSER_EDITOR_ID, ComposerIntent, ComposerSurface, DraftFolderOption,
+    DraftProjectBarModel, DraftProjectOption, DraftSessionPresetBarModel, DraftSessionPresetOption,
+    RUN_BOTTOM_DOCK_ID, RUN_COMPOSER_FADE_ID, RUN_CONTAINER_SHELL_ID, RUN_CONTAINER_STACK_ID,
+    RUN_LATEST_ROW_ID, ResponsiveWidthMode, TRANSCRIPT_LATEST_SLOT_ID, TranscriptIntent,
+    TranscriptSurface,
 };
 use tekes_agent_presentation::{ActionableApprovalLabels, ActionablePrompt, ComposerDestination};
 use tekes_agent_ui_bindings::{
@@ -17,8 +18,9 @@ use tekes_agent_ui_bindings::{
     SessionPresetCatalogStatus,
 };
 use tekes_ui_app_host::{
-    LocalContainer, LocalToolbarAction, LocalToolbarGroup, LocalToolbarGroupOverflow,
-    LocalToolbarItem, LocalToolbarMenu, LocalToolbarTone, NavigationActivation,
+    LocalContainer, LocalToolbarAction, LocalToolbarButton, LocalToolbarGroup,
+    LocalToolbarGroupOverflow, LocalToolbarItem, LocalToolbarMenu, LocalToolbarTone,
+    NavigationActivation,
 };
 use tekes_ui_controls::composition::{
     Content, ContentActionRecord, ContentHost, FloatingOverlayContent, GradientFadeContent,
@@ -34,6 +36,7 @@ pub const RUN_TOOLBAR_APPROVAL_CMD: u64 = 9102;
 pub const RUN_TOOLBAR_MODEL_CMD: u64 = 9103;
 pub const RUN_TOOLBAR_EFFORT_CMD: u64 = 9104;
 pub const RUN_TOOLBAR_SESSION_PRESET_CMD: u64 = 9105;
+pub const RUN_TOOLBAR_MODEL_STATUS_CMD: u64 = 9106;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ToolbarCacheKey {
@@ -144,13 +147,53 @@ fn approval_labels(locale: crate::AgentLocale) -> ActionableApprovalLabels {
     }
 }
 
-fn approval_icon_and_tone(value: &str) -> (&'static str, LocalToolbarTone) {
+fn localized_approval_label(locale: crate::AgentLocale, value: &str, raw_label: &str) -> String {
+    let trimmed = raw_label.trim();
     match value {
-        "read-only" | "deny-tools" => ("tekes-access-read", LocalToolbarTone::Secondary),
-        "danger-full-access" | "allow-tools" | "yolo" => {
-            ("tekes-access-full", LocalToolbarTone::Warning)
+        "workspace-write"
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Workspace Write") =>
+        {
+            locale.text("Workspace Write", "工作区写入").to_owned()
         }
-        _ => ("tekes-access-workspace", LocalToolbarTone::Secondary),
+        "read-only" if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Read Only") => {
+            locale.text("Read Only", "只读").to_owned()
+        }
+        "danger-full-access"
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Full Access") =>
+        {
+            locale.text("Full Access", "完全访问").to_owned()
+        }
+        "allow-tools" if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Allow Tools") => {
+            locale.text("Allow Tools", "允许工具").to_owned()
+        }
+        "ask-tools" if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Ask Every Time") => {
+            locale.text("Ask Every Time", "每次询问").to_owned()
+        }
+        "deny-tools" if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Deny Tools") => {
+            locale.text("Deny Tools", "拒绝工具").to_owned()
+        }
+        _ => raw_label.to_owned(),
+    }
+}
+
+fn localized_effort_label(locale: crate::AgentLocale, raw_label: &str) -> String {
+    match raw_label.trim().to_ascii_lowercase().as_str() {
+        "none" => locale.text("None", "无").to_owned(),
+        "minimal" => locale.text("Minimal", "极低").to_owned(),
+        "low" => locale.text("Low", "低").to_owned(),
+        "medium" => locale.text("Medium", "中").to_owned(),
+        "high" => locale.text("High", "高").to_owned(),
+        "xhigh" | "extra high" | "extra_high" | "extra-high" => {
+            locale.text("Extra High", "超高").to_owned()
+        }
+        _ => raw_label.to_owned(),
+    }
+}
+
+fn approval_tone(value: &str) -> LocalToolbarTone {
+    match value {
+        "danger-full-access" | "allow-tools" | "yolo" => LocalToolbarTone::Warning,
+        _ => LocalToolbarTone::Secondary,
     }
 }
 
@@ -377,6 +420,20 @@ impl AgentContainerAdapter for AgentRunAdapter {
                 run.actionables_for_with_labels(&snapshot, &approval_labels(workbench.locale()));
             self.transcript
                 .sync(host, &snapshot, &actionables, width_mode);
+            let need_post_layout_wake = self.transcript.take_needs_post_layout_paged_reconcile();
+            let composer_h = host
+                .get(RUN_COMPOSER_FADE_ID)
+                .map(|n| n.frame().size.height)
+                .unwrap_or(0.0);
+            self.transcript.reconcile_paged_output(host, composer_h);
+            let need_anim_wake = self.transcript.take_needs_post_layout_paged_reconcile();
+            let jump_changed = self.transcript.sync_jump_pill(host);
+            workbench.publish_paged_output_diagnostics(
+                self.transcript.paged_output_diagnostics_with_host(host),
+            );
+            if need_post_layout_wake || need_anim_wake || jump_changed {
+                workbench.notify_wakes();
+            }
             self.transcript
                 .sync_feedback_ratings(host, run.turn_feedback_ratings(&snapshot));
             self.transcript.clear_expired_copy_confirmation(host);
@@ -447,10 +504,42 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         },
                     );
                 }
+                let active_project = (!active_path.is_empty())
+                    .then(|| workbench.project_for_cwd(&selected_ep, &active_path))
+                    .flatten()
+                    .filter(|p| !p.archived);
+                let (project_id, folder_options) = if let Some(proj) = &active_project {
+                    let norm_active = active_path.trim().trim_end_matches('/');
+                    let norm_primary = proj.primary_folder.trim().trim_end_matches('/');
+                    let opts: Vec<DraftFolderOption> = proj
+                        .folders
+                        .iter()
+                        .map(|f| {
+                            let norm = f.trim().trim_end_matches('/');
+                            let label = std::path::Path::new(f)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(f.as_str())
+                                .to_owned();
+                            DraftFolderOption {
+                                cwd: f.clone(),
+                                label,
+                                is_primary: norm == norm_primary,
+                                selected: norm == norm_active,
+                            }
+                        })
+                        .collect();
+                    (Some(proj.project_id.clone()), opts)
+                } else {
+                    (None, Vec::new())
+                };
                 Some(DraftProjectBarModel {
                     active_label,
                     active_path,
                     options,
+                    project_id,
+                    folder_options,
                     supports_host_folder_picker: run.supports_host_directory_picker(),
                     // Session Preset lives in the top window toolbar (`RUN_TOOLBAR_SESSION_PRESET_CMD`),
                     // matching TekesSwift, so the draft bar above the Composer shows only the Project chip.
@@ -528,7 +617,18 @@ impl AgentContainerAdapter for AgentRunAdapter {
                 workbench.set_navigation_notice(Some(error.user_facing_message()));
             }
         }
-        self.transcript.sync_jump_pill(host);
+        let composer_h = host
+            .get(RUN_COMPOSER_FADE_ID)
+            .map(|n| n.frame().size.height)
+            .unwrap_or(0.0);
+        self.transcript.reconcile_paged_output(host, composer_h);
+        if self.transcript.take_needs_post_layout_paged_reconcile() {
+            workbench.notify_wakes();
+        }
+        let _ = self.transcript.sync_jump_pill(host);
+        workbench.publish_paged_output_diagnostics(
+            self.transcript.paged_output_diagnostics_with_host(host),
+        );
         self.transcript.clear_expired_copy_confirmation(host);
         for intent in self.transcript.drain_link_actions(host) {
             if let TranscriptIntent::OpenLink(link) = intent {
@@ -645,7 +745,7 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         }
                     }
                     TranscriptIntent::Reconnect => run.reconnect(),
-                    TranscriptIntent::OpenSettings => workbench.trigger_open_settings(),
+                    TranscriptIntent::OpenSettings => workbench.trigger_configure_agent(),
                     TranscriptIntent::CopyText(text) => {
                         workbench.copy_to_clipboard(&text);
                         run.schedule_revision_wake(std::time::Duration::from_millis(1600));
@@ -724,6 +824,9 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         run.set_draft_text(&destination, text);
                     }
                     ComposerIntent::Send { destination } => {
+                        if !self.composer_only {
+                            self.transcript.on_user_submit(host);
+                        }
                         workbench.request_composer_send(&run, &destination);
                     }
                     ComposerIntent::Cancel {
@@ -762,6 +865,13 @@ impl AgentContainerAdapter for AgentRunAdapter {
                         workspace_id,
                     } => {
                         workbench.retarget_draft_project(&endpoint_id, &workspace_id);
+                    }
+                    ComposerIntent::SelectDraftFolder {
+                        endpoint_id,
+                        project_id,
+                        cwd,
+                    } => {
+                        workbench.retarget_draft_folder(&endpoint_id, &project_id, &cwd);
                     }
                     ComposerIntent::OpenLocalProjectForDraft => {
                         let _ = workbench.open_local_project(true);
@@ -858,6 +968,25 @@ impl AgentContainerAdapter for AgentRunAdapter {
         Ok(())
     }
 
+    fn post_render_sync(&mut self, host: &mut ContentHost, workbench: &SharedAgentWorkbench) {
+        if self.composer_only {
+            return;
+        }
+        let composer_h = host
+            .get(RUN_COMPOSER_FADE_ID)
+            .map(|n| n.frame().size.height)
+            .unwrap_or(0.0);
+        self.transcript
+            .sync_floating_composer_occlusion(host, composer_h);
+        let changed = self.transcript.sync_jump_pill(host);
+        workbench.publish_paged_output_diagnostics(
+            self.transcript.paged_output_diagnostics_with_host(host),
+        );
+        if changed {
+            workbench.notify_wakes();
+        }
+    }
+
     fn handle_toolbar_action(
         &mut self,
         _host: &mut ContentHost,
@@ -939,7 +1068,10 @@ impl AgentRunContainer {
         .expect("canvas surface is declared");
         let bottom_dock = Content::new(
             RUN_BOTTOM_DOCK_ID,
-            StackContent::vertical(Spacing::Tight.value(), vec![centered_latest, composer_faded]),
+            StackContent::vertical(
+                Spacing::Tight.value(),
+                vec![centered_latest, composer_faded],
+            ),
         );
         let root = Content::new(
             RUN_CONTAINER_STACK_ID,
@@ -987,117 +1119,199 @@ impl AgentRunContainer {
                 )
             })
             .unwrap_or_else(|| harness_name.clone());
+        let harness_entries = if harness_locked {
+            Vec::new()
+        } else {
+            catalog_menu_entries(&AVAILABLE_HARNESSES, &harness_name, false)
+        };
         let harness_menu = LocalToolbarItem::Menu(
-            LocalToolbarMenu::new(
-                RUN_TOOLBAR_HARNESS_CMD,
-                harness_title,
-                catalog_menu_entries(&AVAILABLE_HARNESSES, &harness_name, harness_locked),
-            )
-            .icon("tekes-app-server")
-            .tooltip(if harness_locked {
-                format!(
-                    "{}{harness_name}{}",
-                    locale.text("Harness: ", "运行环境："),
-                    locale.text(" (locked for this thread)", "（当前对话已锁定）")
-                )
-            } else {
-                format!("{}{harness_name}", locale.text("Harness: ", "运行环境："))
-            })
-            .dropdown_indicator(!harness_locked)
-            .tone(LocalToolbarTone::Secondary),
+            LocalToolbarMenu::new(RUN_TOOLBAR_HARNESS_CMD, harness_title, harness_entries)
+                .tooltip(if harness_locked {
+                    format!(
+                        "{}{harness_name}{}",
+                        locale.text("Harness: ", "运行环境："),
+                        locale.text(" (locked for this thread)", "（当前对话已锁定）")
+                    )
+                } else {
+                    format!("{}{harness_name}", locale.text("Harness: ", "运行环境："))
+                })
+                .enabled(!harness_locked)
+                .dropdown_indicator(false)
+                .tone(LocalToolbarTone::Secondary),
         );
         if routed.is_some() {
-            return vec![harness_menu];
+            return vec![LocalToolbarItem::Group(
+                LocalToolbarGroup::new(RUN_TOOLBAR_SETUP_GROUP_ID, vec![harness_menu])
+                    .plain()
+                    .overflow(LocalToolbarGroupOverflow::Split),
+            )];
         }
-        let has_model = run.has_model_selection();
-        let (model_name, effort_name, available_models, available_efforts) = if has_model {
-            (
-                run.selected_model(),
-                run.selected_effort(),
-                run.available_models(),
-                run.available_efforts(),
-            )
-        } else {
-            (
-                locale.text("Model", "模型").to_owned(),
-                locale.text("Effort", "推理强度").to_owned(),
-                Vec::new(),
-                Vec::new(),
-            )
-        };
-        let model_refs: Vec<&str> = available_models.iter().map(String::as_str).collect();
-        let effort_refs: Vec<&str> = available_efforts.iter().map(String::as_str).collect();
-
-        let preset_name = run.selected_preset();
-        let approval_label = if preset_name.trim().is_empty() {
-            locale.text("Approval", "审批")
-        } else {
-            preset_name.as_str()
-        };
+        let run_running = snapshot
+            .run
+            .as_ref()
+            .is_some_and(|r| r.phase == tekes_agent_presentation::RunPhase::Running);
         let selected_approval = run.selected_approval_value();
-        let (approval_icon, approval_tone) =
-            approval_icon_and_tone(selected_approval.as_deref().unwrap_or_default());
-        let approval_entries = run
-            .approval_options()
-            .into_iter()
-            .map(|option| MenuEntry::Item {
-                checked: Some(selected_approval.as_ref() == Some(&option.value)),
-                value: option.value,
-                label: option.label,
-                disabled: false,
-            })
-            .collect();
+        let approval_options = run.approval_options();
+        let preset_name = run.selected_preset();
+        let approval_label = if let Some(sel) = selected_approval.as_deref() {
+            let raw = approval_options
+                .iter()
+                .find(|opt| opt.value == sel)
+                .map(|opt| opt.label.as_str())
+                .unwrap_or(preset_name.as_str());
+            localized_approval_label(locale, sel, raw)
+        } else if preset_name.trim().is_empty() {
+            locale.text("Approval", "审批").to_owned()
+        } else {
+            preset_name.clone()
+        };
+        let approval_tone = approval_tone(selected_approval.as_deref().unwrap_or_default());
+        let approval_locked = run_running || approval_options.is_empty();
+        let approval_entries = if approval_locked {
+            Vec::new()
+        } else {
+            approval_options
+                .into_iter()
+                .map(|option| MenuEntry::Item {
+                    checked: Some(selected_approval.as_ref() == Some(&option.value)),
+                    label: localized_approval_label(locale, &option.value, &option.label),
+                    value: option.value,
+                    disabled: false,
+                })
+                .collect()
+        };
+        let approval_tooltip = if run_running {
+            format!(
+                "{}{approval_label}{}",
+                locale.text("Approval: ", "审批："),
+                locale.text(" (locked while running)", "（运行中已锁定）")
+            )
+        } else {
+            format!("{}{approval_label}", locale.text("Approval: ", "审批："))
+        };
         let approval_menu = LocalToolbarItem::Menu(
-            LocalToolbarMenu::new(RUN_TOOLBAR_APPROVAL_CMD, approval_label, approval_entries)
-                .icon(approval_icon)
-                .tooltip(format!(
-                    "{}{approval_label}",
-                    locale.text("Approval: ", "审批：")
-                ))
-                .dropdown_indicator(true)
+            LocalToolbarMenu::new(RUN_TOOLBAR_APPROVAL_CMD, &approval_label, approval_entries)
+                .tooltip(approval_tooltip)
+                .enabled(!approval_locked)
+                .dropdown_indicator(false)
                 .tone(approval_tone),
         );
 
-        let mut model_group_items = vec![LocalToolbarItem::Menu(
-            LocalToolbarMenu::new(
-                RUN_TOOLBAR_MODEL_CMD,
-                &model_name,
-                catalog_menu_entries(&model_refs, &model_name, false),
-            )
-            .enabled(has_model)
-            .tooltip(format!("{}{model_name}", locale.text("Model: ", "模型：")))
-            .dropdown_indicator(has_model)
-            .tone(LocalToolbarTone::Secondary),
-        )];
-        // The legacy four-slot toolbar reserves a disabled placeholder while
-        // loading. A catalog's sole "Default" sentinel has no selectable level.
-        if (!has_model && !workbench.shows_session_preset_control())
-            || (!effort_refs.is_empty() && effort_refs != ["Default"])
-        {
-            model_group_items.push(LocalToolbarItem::Menu(
-                LocalToolbarMenu::new(
-                    RUN_TOOLBAR_EFFORT_CMD,
-                    &effort_name,
-                    catalog_menu_entries(&effort_refs, &effort_name, false),
+        let mut setup_items = vec![harness_menu, approval_menu];
+        let model_options = run.model_options();
+        if !model_options.is_empty() {
+            let selected_model_opt = model_options
+                .iter()
+                .find(|opt| opt.selected)
+                .or_else(|| model_options.first());
+            let model_display = selected_model_opt
+                .map(|opt| opt.display_label.as_str())
+                .unwrap_or_else(|| locale.text("Select model", "选择模型"));
+            let model_entries: Vec<MenuEntry> = if run_running {
+                Vec::new()
+            } else {
+                model_options
+                    .iter()
+                    .map(|opt| MenuEntry::Item {
+                        value: opt.value.clone(),
+                        label: opt.display_label.clone(),
+                        checked: Some(opt.selected),
+                        disabled: false,
+                    })
+                    .collect()
+            };
+            let model_tooltip = if run_running {
+                format!(
+                    "{}{model_display}{}",
+                    locale.text("Model: ", "模型："),
+                    locale.text(" (locked while running)", "（运行中已锁定）")
                 )
-                .enabled(has_model)
-                .tooltip(format!(
-                    "{}{effort_name}",
-                    locale.text("Reasoning Effort: ", "推理强度：")
-                ))
-                .dropdown_indicator(has_model)
-                .tone(LocalToolbarTone::Secondary),
+            } else {
+                format!("{}{model_display}", locale.text("Model: ", "模型："))
+            };
+            setup_items.push(LocalToolbarItem::Menu(
+                LocalToolbarMenu::new(RUN_TOOLBAR_MODEL_CMD, model_display, model_entries)
+                    .tooltip(model_tooltip)
+                    .enabled(!run_running)
+                    .dropdown_indicator(false)
+                    .tone(LocalToolbarTone::Secondary),
+            ));
+
+            let catalog_efforts = run.catalog_efforts();
+            if !catalog_efforts.is_empty() {
+                let raw_effort = run.selected_effort();
+                let active_effort_key = catalog_efforts
+                    .iter()
+                    .find(|eff| eff.eq_ignore_ascii_case(&raw_effort))
+                    .map(String::as_str)
+                    .unwrap_or_else(|| catalog_efforts[0].as_str());
+                let effort_display = localized_effort_label(locale, active_effort_key);
+                let effort_entries: Vec<MenuEntry> = if run_running {
+                    Vec::new()
+                } else {
+                    catalog_efforts
+                        .iter()
+                        .map(|eff| MenuEntry::Item {
+                            value: eff.clone(),
+                            label: localized_effort_label(locale, eff),
+                            checked: Some(eff == active_effort_key),
+                            disabled: false,
+                        })
+                        .collect()
+                };
+                let effort_tooltip = if run_running {
+                    format!(
+                        "{}{effort_display}{}",
+                        locale.text("Reasoning Effort: ", "推理强度："),
+                        locale.text(" (locked while running)", "（运行中已锁定）")
+                    )
+                } else {
+                    format!(
+                        "{}{effort_display}",
+                        locale.text("Reasoning Effort: ", "推理强度：")
+                    )
+                };
+                setup_items.push(LocalToolbarItem::Menu(
+                    LocalToolbarMenu::new(RUN_TOOLBAR_EFFORT_CMD, &effort_display, effort_entries)
+                        .tooltip(effort_tooltip)
+                        .enabled(!run_running)
+                        .dropdown_indicator(false)
+                        .tone(LocalToolbarTone::Secondary),
+                ));
+            }
+        } else {
+            use tekes_agent_presentation::ConnectionPhase;
+            let (status_label, status_tooltip) = match snapshot.connection.phase {
+                ConnectionPhase::Connecting | ConnectionPhase::Reconnecting => (
+                    locale.text("Loading models…", "模型加载中…"),
+                    locale.text(
+                        "Waiting for the endpoint to return its model catalog.",
+                        "正在等待端点返回可用模型目录。",
+                    ),
+                ),
+                ConnectionPhase::Failed | ConnectionPhase::Degraded | ConnectionPhase::Stopped => (
+                    locale.text("Disconnected", "连接已断开"),
+                    locale.text(
+                        "Reconnect or open Settings to restore available models.",
+                        "请重新连接或在设置中检查连接以恢复模型列表。",
+                    ),
+                ),
+                ConnectionPhase::Connected => (
+                    locale.text("No models", "暂无可用模型"),
+                    locale.text(
+                        "This endpoint has no selectable models. Configure models in Settings or refresh.",
+                        "当前端点暂无可选模型，请在设置中配置模型或刷新。",
+                    ),
+                ),
+            };
+            setup_items.push(LocalToolbarItem::Button(
+                LocalToolbarButton::new(RUN_TOOLBAR_MODEL_STATUS_CMD, status_label)
+                    .enabled(false)
+                    .tooltip(status_tooltip)
+                    .tone(LocalToolbarTone::Secondary),
             ));
         }
-        let model_group = LocalToolbarItem::Group(
-            LocalToolbarGroup::new(RUN_TOOLBAR_SETUP_GROUP_ID, model_group_items)
-                .divided(true)
-                .label(locale.text("Model and effort", "模型与推理强度"))
-                .tooltip(locale.text("Model and reasoning effort", "模型与推理强度"))
-                .overflow(LocalToolbarGroupOverflow::Together),
-        );
 
-        let mut items = vec![harness_menu, approval_menu, model_group];
         if workbench.shows_session_preset_control() {
             if run.is_new_thread_draft() {
                 let pbar = build_draft_session_preset_bar(run.as_ref(), workbench.locale());
@@ -1134,42 +1348,50 @@ impl AgentRunContainer {
                         disabled: false,
                     });
                 }
+                let preset_enabled = entries.iter().any(|e| {
+                    matches!(
+                        e,
+                        MenuEntry::Item {
+                            disabled: false,
+                            ..
+                        }
+                    )
+                });
                 let menu = LocalToolbarMenu::new(
                     RUN_TOOLBAR_SESSION_PRESET_CMD,
                     &pbar.active_label,
-                    entries,
+                    if preset_enabled { entries } else { Vec::new() },
                 )
                 .tooltip(format!(
                     "{}{}",
                     locale.text("Session preset: ", "对话预设："),
                     pbar.active_label
                 ))
-                .dropdown_indicator(true)
-                .tone(LocalToolbarTone::Secondary);
-                items.push(LocalToolbarItem::Menu(menu));
-            } else if let Some(preset) = run.locked_session_preset(None) {
-                let title = preset.title;
-                let menu = LocalToolbarMenu::new(
-                    RUN_TOOLBAR_SESSION_PRESET_CMD,
-                    &title,
-                    vec![MenuEntry::Item {
-                        value: title.clone(),
-                        label: format!("{title}{}", locale.text(" (locked)", "（已锁定）")),
-                        checked: Some(true),
-                        disabled: true,
-                    }],
-                )
-                .tooltip(format!(
-                    "{}{title}{}",
-                    locale.text("Session preset: ", "对话预设："),
-                    locale.text(" (locked for this thread)", "（当前对话已锁定）")
-                ))
+                .enabled(preset_enabled)
                 .dropdown_indicator(false)
                 .tone(LocalToolbarTone::Secondary);
-                items.push(LocalToolbarItem::Menu(menu));
+                setup_items.push(LocalToolbarItem::Menu(menu));
+            } else if let Some(preset) = run.locked_session_preset(None) {
+                let title = preset.title;
+                let menu =
+                    LocalToolbarMenu::new(RUN_TOOLBAR_SESSION_PRESET_CMD, &title, Vec::new())
+                        .tooltip(format!(
+                            "{}{title}{}",
+                            locale.text("Session preset: ", "对话预设："),
+                            locale.text(" (locked for this thread)", "（当前对话已锁定）")
+                        ))
+                        .enabled(false)
+                        .dropdown_indicator(false)
+                        .tone(LocalToolbarTone::Secondary);
+                setup_items.push(LocalToolbarItem::Menu(menu));
             }
         }
-        items
+        vec![LocalToolbarItem::Group(
+            LocalToolbarGroup::new(RUN_TOOLBAR_SETUP_GROUP_ID, setup_items)
+                .plain()
+                .overflow(LocalToolbarGroupOverflow::Split)
+                .overflow_cluster([RUN_TOOLBAR_MODEL_CMD, RUN_TOOLBAR_EFFORT_CMD]),
+        )]
     }
 
     pub fn handle_toolbar_action(
@@ -1199,22 +1421,27 @@ impl AgentRunContainer {
             {
                 true
             }
+            RUN_TOOLBAR_APPROVAL_CMD | RUN_TOOLBAR_MODEL_CMD | RUN_TOOLBAR_EFFORT_CMD
+                if run
+                    .run_snapshot()
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.phase == tekes_agent_presentation::RunPhase::Running) =>
+            {
+                true
+            }
             RUN_TOOLBAR_APPROVAL_CMD => {
                 workbench.request_approval_mode(value);
                 true
             }
             RUN_TOOLBAR_MODEL_CMD => {
-                let models = run.available_models();
-                if let Some(idx) = models.iter().position(|item| item == value) {
-                    run.set_model(idx);
+                if run.select_model_option_key(value) {
                     workbench.bump_revision();
                 }
                 true
             }
             RUN_TOOLBAR_EFFORT_CMD => {
-                let efforts = run.available_efforts();
-                if let Some(idx) = efforts.iter().position(|item| item == value) {
-                    run.set_effort(idx);
+                if run.select_effort_value(value) {
                     workbench.bump_revision();
                 }
                 true
@@ -1285,7 +1512,7 @@ impl ComposerContainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
     use tekes_agent_components_ui::{TRANSCRIPT_RECONNECT_BTN_ID, TRANSCRIPT_SETTINGS_BTN_ID};
@@ -1494,7 +1721,10 @@ mod tests {
         .expect("canvas surface is declared");
         let bottom_dock = Content::new(
             RUN_BOTTOM_DOCK_ID,
-            StackContent::vertical(Spacing::Tight.value(), vec![centered_latest, composer_faded]),
+            StackContent::vertical(
+                Spacing::Tight.value(),
+                vec![centered_latest, composer_faded],
+            ),
         );
         let root = Content::new(
             RUN_CONTAINER_STACK_ID,
@@ -1579,7 +1809,11 @@ mod tests {
         let first = adapter
             .toolbar_items(&wb)
             .expect("initial toolbar items should be built");
-        assert_eq!(first.len(), 3);
+        assert_eq!(first.len(), 1);
+        let LocalToolbarItem::Group(first_group) = &first[0] else {
+            panic!("expected single compact setup group");
+        };
+        assert_eq!(first_group.items.len(), 3);
         assert_eq!(adapter.toolbar_build_count, 1);
 
         // Unchanged passive frames return None so AppHost retains existing items without cloning.
@@ -1598,7 +1832,11 @@ mod tests {
         let with_preset = adapter
             .toolbar_items(&wb)
             .expect("preset toggle invalidates toolbar cache");
-        assert_eq!(with_preset.len(), 4);
+        assert_eq!(with_preset.len(), 1);
+        let LocalToolbarItem::Group(preset_group) = &with_preset[0] else {
+            panic!("expected single compact setup group");
+        };
+        assert_eq!(preset_group.items.len(), 4);
         assert_eq!(adapter.toolbar_build_count, 3);
         assert!(adapter.toolbar_items(&wb).is_none());
 
@@ -1614,11 +1852,15 @@ mod tests {
             .toolbar_items(&wb)
             .expect("routed harness invalidates toolbar cache");
         assert_eq!(routed.len(), 1);
+        let LocalToolbarItem::Group(routed_group) = &routed[0] else {
+            panic!("expected single compact setup group");
+        };
+        assert_eq!(routed_group.items.len(), 1);
         assert_eq!(adapter.toolbar_build_count, 5);
     }
 
     #[test]
-    fn run_header_splits_orthogonal_controls_with_dropdown_indicators_and_elevated_tone() {
+    fn run_header_groups_text_only_controls_with_split_overflow_and_elevated_tone() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let wb = SharedAgentWorkbench::new();
         let runtime = {
@@ -1651,60 +1893,75 @@ mod tests {
         wb.begin_new_thread_in_project("fixture", "/project-a", false);
         run.set_model(0);
         run.set_effort(1);
-        assert!(run.has_model_selection());
+        assert!(!run.has_model_selection());
 
         let items = AgentRunContainer::build_toolbar_items(&wb);
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 1);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            panic!("expected single compact setup group");
+        };
+        assert_eq!(group.id, RUN_TOOLBAR_SETUP_GROUP_ID);
+        assert!(group.plain);
+        assert_eq!(group.overflow, LocalToolbarGroupOverflow::Split);
+        assert_eq!(
+            group.overflow_clusters,
+            vec![vec![RUN_TOOLBAR_MODEL_CMD, RUN_TOOLBAR_EFFORT_CMD]]
+        );
+        assert_eq!(group.items.len(), 4);
 
-        // 1) Harness: standalone menu with visible name alongside icon + dropdown indicator in draft.
-        let LocalToolbarItem::Menu(harness) = &items[0] else {
-            panic!("expected standalone Harness menu");
+        // 1) Harness: text-only enabled menu in draft (no icon, no dropdown indicator).
+        let LocalToolbarItem::Menu(harness) = &group.items[0] else {
+            panic!("expected Harness menu");
         };
         assert_eq!(harness.id, RUN_TOOLBAR_HARNESS_CMD);
         assert_eq!(harness.title, run.selected_harness());
-        assert_eq!(harness.icon.as_deref(), Some("tekes-app-server"));
-        assert!(harness.dropdown_indicator);
+        assert!(harness.enabled);
+        assert!(harness.icon.is_none());
+        assert!(!harness.dropdown_indicator);
 
-        // 2) Approval: orthogonal menu with visible label + icon + warning tone when elevated.
-        let LocalToolbarItem::Menu(approval) = &items[1] else {
-            panic!("expected standalone Approval menu");
+        // 2) Approval: text-only menu with warning tone when elevated.
+        let LocalToolbarItem::Menu(approval) = &group.items[1] else {
+            panic!("expected Approval menu");
         };
         assert_eq!(approval.id, RUN_TOOLBAR_APPROVAL_CMD);
         assert!(!approval.title.trim().is_empty());
-        assert!(approval.icon.is_some());
-        assert!(approval.dropdown_indicator);
+        assert!(approval.enabled);
+        assert!(approval.icon.is_none());
+        assert!(!approval.dropdown_indicator);
         assert_eq!(approval.tone, LocalToolbarTone::Secondary);
 
-        // 3) Model + Effort: paired capsule group with dropdown indicators.
-        let LocalToolbarItem::Group(model_group) = &items[2] else {
-            panic!("expected Model + Effort group");
+        // 3) Empty-catalog fixture renders a disabled non-menu status button.
+        let LocalToolbarItem::Button(status_btn) = &group.items[2] else {
+            panic!("expected non-menu model status button when catalog is empty");
         };
-        assert_eq!(model_group.id, RUN_TOOLBAR_SETUP_GROUP_ID);
-        assert!(model_group.divided);
-        assert_eq!(model_group.items.len(), 2);
-        for member in &model_group.items {
-            let LocalToolbarItem::Menu(menu) = member else {
-                panic!("expected Model/Effort menu");
-            };
-            assert!(menu.dropdown_indicator);
-        }
+        assert_eq!(status_btn.id, RUN_TOOLBAR_MODEL_STATUS_CMD);
+        assert!(!status_btn.enabled);
+        assert_eq!(status_btn.title, "No models");
+        assert!(status_btn.tooltip.is_some());
 
-        // 4) Preset: separated standalone menu with dropdown indicator in draft.
-        let LocalToolbarItem::Menu(preset) = &items[3] else {
-            panic!("expected standalone Preset menu");
+        // 4) Preset: text-only menu (disabled when catalog unavailable/unrefreshable, no chevron/icon).
+        let LocalToolbarItem::Menu(preset) = &group.items[3] else {
+            panic!("expected Preset menu");
         };
         assert_eq!(preset.id, RUN_TOOLBAR_SESSION_PRESET_CMD);
-        assert!(preset.dropdown_indicator);
+        assert!(preset.icon.is_none());
+        assert!(!preset.dropdown_indicator);
+        assert!(!preset.enabled);
+        assert!(preset.entries.is_empty());
 
         // Elevate approval to danger-full-access and verify Warning semantic tone.
         wb.set_full_access_confirmation(|| true);
         wb.request_approval_mode("danger-full-access");
         let elevated = AgentRunContainer::build_toolbar_items(&wb);
-        let LocalToolbarItem::Menu(elevated_approval) = &elevated[1] else {
-            panic!("expected standalone Approval menu");
+        let LocalToolbarItem::Group(elevated_group) = &elevated[0] else {
+            panic!("expected setup group");
+        };
+        let LocalToolbarItem::Menu(elevated_approval) = &elevated_group.items[1] else {
+            panic!("expected Approval menu");
         };
         assert_eq!(elevated_approval.title, "Full Access");
-        assert_eq!(elevated_approval.icon.as_deref(), Some("tekes-access-full"));
+        assert!(elevated_approval.icon.is_none());
+        assert!(!elevated_approval.dropdown_indicator);
         assert_eq!(elevated_approval.tone, LocalToolbarTone::Warning);
     }
 
@@ -1745,10 +2002,12 @@ mod tests {
 
         let items = AgentRunContainer::build_toolbar_items(&wb);
         assert!(
-            items
-                .iter()
-                .any(|item| matches!(item, LocalToolbarItem::Menu(m) if m.id == RUN_TOOLBAR_SESSION_PRESET_CMD)),
-            "expected Session Preset menu in top toolbar"
+            items.iter().any(|item| matches!(
+                item,
+                LocalToolbarItem::Group(g)
+                    if g.items.iter().any(|m| matches!(m, LocalToolbarItem::Menu(m) if m.id == RUN_TOOLBAR_SESSION_PRESET_CMD))
+            )),
+            "expected Session Preset menu in top toolbar setup group"
         );
 
         let mut container = AgentRunContainer::build("run", wb).unwrap();
@@ -1772,7 +2031,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct TestTextRenderer;
+    pub(crate) struct TestTextRenderer;
     impl tekes_ui_controls::TextSurfaceTextRenderer for TestTextRenderer {
         fn push_visible(
             &mut self,
@@ -2063,7 +2322,10 @@ mod tests {
         .expect("canvas surface is declared");
         let bottom_dock = Content::new(
             RUN_BOTTOM_DOCK_ID,
-            StackContent::vertical(Spacing::Tight.value(), vec![centered_latest, composer_faded]),
+            StackContent::vertical(
+                Spacing::Tight.value(),
+                vec![centered_latest, composer_faded],
+            ),
         );
         let root = Content::new(
             RUN_CONTAINER_STACK_ID,

@@ -121,7 +121,22 @@ pub enum SubmissionPlan {
         attachments: Vec<Value>,
     },
 }
+/// Shared content-validity predicate aligned with [`ComposerDraft::compile`]:
+/// returns `true` iff non-whitespace text, any artifact (attachment, command,
+/// skill, reference), or any annotation is present.
+#[must_use]
+pub fn draft_has_submittable_content(
+    text: &str,
+    artifacts: &[ComposerArtifact],
+    annotations: &[ComposerAnnotation],
+) -> bool {
+    !text.trim().is_empty() || !artifacts.is_empty() || !annotations.is_empty()
+}
 impl ComposerDraft {
+    #[must_use]
+    pub fn has_submittable_content(&self) -> bool {
+        draft_has_submittable_content(&self.text, &self.artifacts, &self.annotations)
+    }
     pub fn compile(&self, allows_commands: bool) -> Result<SubmissionPlan> {
         self.compile_inputs(allows_commands, false)
     }
@@ -1280,5 +1295,78 @@ mod prepared_attachment_facts_tests {
         assert_eq!(prepared[0].facts().unwrap().byte_count, 5);
         assert_eq!(prepared[1].artifact_id(), "second");
         assert!(prepared[1].facts().is_none());
+    }
+
+    #[test]
+    fn draft_has_submittable_content_matches_compile_rules() {
+        assert!(!draft_has_submittable_content("", &[], &[]));
+        assert!(!draft_has_submittable_content("   \t\n  ", &[], &[]));
+        assert!(draft_has_submittable_content("a", &[], &[]));
+        assert!(
+            ComposerDraft {
+                text: "  hi ".into(),
+                ..Default::default()
+            }
+            .has_submittable_content()
+        );
+        assert!(
+            ComposerDraft {
+                artifacts: vec![attachment(
+                    "a1",
+                    json!({"type": "file", "path": "x.txt"}),
+                    None,
+                )],
+                ..Default::default()
+            }
+            .has_submittable_content()
+        );
+        assert!(
+            ComposerDraft {
+                artifacts: vec![ComposerArtifact::Reference {
+                    id: "r1".into(),
+                    mention: None,
+                    path: Some("README.md".into()),
+                    excerpt: None,
+                }],
+                ..Default::default()
+            }
+            .has_submittable_content()
+        );
+        assert!(
+            ComposerDraft {
+                artifacts: vec![ComposerArtifact::Skill {
+                    id: "s1".into(),
+                    name: "review".into(),
+                    skill_id: "skill-1".into(),
+                }],
+                ..Default::default()
+            }
+            .has_submittable_content()
+        );
+        assert!(
+            ComposerDraft {
+                artifacts: vec![ComposerArtifact::Command {
+                    id: "c1".into(),
+                    name: "compact".into(),
+                    supports_attachments: false,
+                }],
+                ..Default::default()
+            }
+            .has_submittable_content()
+        );
+        assert!(
+            ComposerDraft {
+                annotations: vec![ComposerAnnotation {
+                    id: "ann-1".into(),
+                    source: "turn · 1".into(),
+                    excerpt: "old text".into(),
+                    comment: "fix typo".into(),
+                    source_locator: None,
+                    artifact_reference: None,
+                }],
+                ..Default::default()
+            }
+            .has_submittable_content()
+        );
     }
 }

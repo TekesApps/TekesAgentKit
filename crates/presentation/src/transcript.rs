@@ -701,6 +701,12 @@ fn journal(scope: &RunScope, session: &SessionProjection) -> Result<TranscriptSn
                     row.text = data["message"].as_str().unwrap_or("").into();
                     row.content_blocks =
                         content_blocks(scope, &data["message"], ContentDialect::Journal);
+                    if let Some(code) = data["code"].as_str().filter(|s| !s.is_empty()) {
+                        row.metadata["errorCode"] = json!(code);
+                    }
+                    if let Some(status) = data["httpStatus"].as_u64() {
+                        row.metadata["httpStatus"] = json!(status);
+                    }
                 } else if event.kind == "system/message" {
                     if let Some(card) = prompt_card {
                         row = card;

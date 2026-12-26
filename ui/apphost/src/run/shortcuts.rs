@@ -348,15 +348,14 @@ impl Palette {
         }
         if matches!(key, Some(PaletteKey::Up | PaletteKey::Down)) {
             if let Some(index) = self.selected {
-                let len = self.rows.len();
-                let delta = if key == Some(PaletteKey::Up) {
-                    len - 1
+                let nav = if key == Some(PaletteKey::Up) {
+                    tekes_ui_controls::composition::SearchNavigationKey::Previous
                 } else {
-                    1
+                    tekes_ui_controls::composition::SearchNavigationKey::Next
                 };
-                self.selected = (1..=len)
-                    .map(|step| (index + delta * step) % len)
-                    .find(|i| self.rows[*i].unavailable.is_none());
+                let enabled: Vec<bool> =
+                    self.rows.iter().map(|r| r.unavailable.is_none()).collect();
+                self.selected = nav.step_index(Some(index), &enabled, true);
                 self.paint(host, wb);
             }
             return;

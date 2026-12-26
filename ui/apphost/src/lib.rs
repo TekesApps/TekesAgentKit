@@ -24,7 +24,8 @@ pub use process_components::{AgentProcessComponentDescriptor, CORE_PROCESS_COMPO
 pub use run::{
     AgentRunContainer, ComposerContainer, FOCUS_SWITCH_COMMAND, RUN_TOOLBAR_APPROVAL_CMD,
     RUN_TOOLBAR_EFFORT_CMD, RUN_TOOLBAR_HARNESS_CMD, RUN_TOOLBAR_MODEL_CMD,
-    RUN_TOOLBAR_SESSION_PRESET_CMD, RUN_TOOLBAR_SETUP_GROUP_ID, TranscriptContainer,
+    RUN_TOOLBAR_MODEL_STATUS_CMD, RUN_TOOLBAR_SESSION_PRESET_CMD, RUN_TOOLBAR_SETUP_GROUP_ID,
+    TranscriptContainer,
 };
 pub use settings::{
     AGENT_SETTINGS_SCHEMA_TOML, HarnessSettingsContainer, build_agent_settings_owner,
@@ -35,4 +36,6 @@ pub use sidechat::SideChatContainer;
 pub use summary::SummaryContainer;
 pub use tasks_queue::TasksQueueContainer;
 pub use tekes_agent_components_ui::AgentLocale;
-pub use workbench::{ActiveProjectContext, AppHostWakeHub, DraftSubmission, SharedAgentWorkbench};
+pub use workbench::{
+    ActiveProjectContext, AppHostWakeHub, DraftSubmission, ManagedProjectInfo, SharedAgentWorkbench,
+};

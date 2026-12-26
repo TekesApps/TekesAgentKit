@@ -160,12 +160,12 @@ impl ChevronRotationState {
         } else {
             now
         };
-        if self.transition.is_none() {
-            if let Ok(t) = StateTransition::new(self.angle, safe_now, reduced_motion) {
-                self.transition = Some(t);
-                self.reduced_motion = reduced_motion;
-                self.last_now = safe_now;
-            }
+        if self.transition.is_none()
+            && let Ok(t) = StateTransition::new(self.angle, safe_now, reduced_motion)
+        {
+            self.transition = Some(t);
+            self.reduced_motion = reduced_motion;
+            self.last_now = safe_now;
         }
         let Some(transition) = self.transition.as_mut() else {
             self.target_expanded = expanded;
@@ -896,7 +896,7 @@ pub struct TranscriptSurface {
     rich_doc_revision: u64,
     last_notice_sig: String,
     last_has_earlier: bool,
-    last_following: bool,
+    last_jump_pill_visible: bool,
     session_error: Option<String>,
     navigation_notice: Option<String>,
     history_cached: bool,
@@ -905,6 +905,11 @@ pub struct TranscriptSurface {
     last_revealed_turn_key: Option<String>,
     choice_bindings: BTreeMap<ComponentId, ActionableChoiceBinding>,
     rendered_actionables: Vec<ActionablePrompt>,
+    paged_output: crate::transcript_paged_output::PagedOutputController,
+    last_turn_is_live: bool,
+    has_pending_submission: bool,
+    last_composer_occlusion: f32,
+    needs_post_layout_paged_reconcile: bool,
 }
 
 impl Default for TranscriptSurface {
@@ -989,7 +994,7 @@ impl TranscriptSurface {
             rich_doc_revision: 1,
             last_notice_sig: String::new(),
             last_has_earlier: false,
-            last_following: true,
+            last_jump_pill_visible: false,
             session_error: None,
             navigation_notice: None,
             history_cached: true,
@@ -998,6 +1003,11 @@ impl TranscriptSurface {
             last_revealed_turn_key: None,
             choice_bindings: BTreeMap::new(),
             rendered_actionables: Vec::new(),
+            paged_output: crate::transcript_paged_output::PagedOutputController::new(),
+            last_turn_is_live: false,
+            has_pending_submission: false,
+            last_composer_occlusion: 0.0,
+            needs_post_layout_paged_reconcile: false,
         }
     }
 
@@ -2781,9 +2791,29 @@ impl TranscriptSurface {
         }
 
         if let Some(err) = &self.session_error {
+            const MODEL_UNAVAILABLE_PREFIX: &str = "Model unavailable; previous selection kept. Choose another model or check Settings.\nDetails: ";
+            let panel_content = if let Some(detail) = err.strip_prefix(MODEL_UNAVAILABLE_PREFIX) {
+                let headline = self.locale.text(
+                    "Model unavailable; previous selection kept. Choose another model or check Settings.",
+                    "模型不可用，已保留原选择。请切换其他模型或在设置中检查配置。",
+                );
+                let detail_line = format!("{}: {detail}", self.locale.text("Details", "详情"));
+                Content::new(
+                    ComponentId(389),
+                    StackContent::vertical(
+                        Spacing::Micro.value(),
+                        vec![
+                            Content::new(TRANSCRIPT_STATUS_ID, label_text(headline)),
+                            Content::new(TRANSCRIPT_ERROR_DETAIL_ID, caption_text(detail_line)),
+                        ],
+                    ),
+                )
+            } else {
+                Content::new(TRANSCRIPT_STATUS_ID, secondary_text(err.clone()))
+            };
             children.push(card_panel(
                 TRANSCRIPT_ERROR_PANEL_ID,
-                Content::new(TRANSCRIPT_STATUS_ID, secondary_text(err.clone())),
+                panel_content,
                 Insets::new(8.0, 12.0, 8.0, 12.0),
             ));
         }
@@ -2839,13 +2869,42 @@ impl TranscriptSurface {
         }
     }
 
-    pub fn sync_jump_pill(&mut self, host: &mut ContentHost) {
-        let following = Self::is_following_latest(host).unwrap_or(true);
-        if following == self.last_following {
-            return;
+    pub fn unrevealed_tail(&self, host: &ContentHost) -> f32 {
+        host.get(TRANSCRIPT_SCROLL_ID)
+            .and_then(|c| c.component::<ScrollContent>())
+            .and_then(ScrollContent::reading_viewport_metrics)
+            .map_or(0.0, |m| {
+                m.unrevealed_content_tail(self.last_composer_occlusion)
+            })
+    }
+
+    pub fn has_unrevealed_tail(&self, host: &ContentHost) -> bool {
+        self.unrevealed_tail(host) > 0.0
+    }
+
+    fn should_show_jump_pill(&self, host: &ContentHost) -> bool {
+        let Some(scroll) = host
+            .get(TRANSCRIPT_SCROLL_ID)
+            .and_then(|c| c.component::<ScrollContent>())
+        else {
+            return false;
+        };
+        if scroll.is_following_latest() {
+            return false;
         }
-        self.last_following = following;
-        if following {
+        scroll
+            .reading_viewport_metrics()
+            .is_some_and(|m| m.has_unrevealed_tail(self.last_composer_occlusion))
+    }
+
+    pub fn sync_jump_pill(&mut self, host: &mut ContentHost) -> bool {
+        let show = self.should_show_jump_pill(host);
+        let mounted = host.get(TRANSCRIPT_LATEST_BTN_ID).is_some();
+        if show == self.last_jump_pill_visible && mounted == show {
+            return false;
+        }
+        self.last_jump_pill_visible = show;
+        if !show {
             replace_stack_children(host, TRANSCRIPT_LATEST_SLOT_ID, Vec::new());
         } else {
             let label = self.locale.text("Jump to latest", "跳至最新消息");
@@ -2866,6 +2925,7 @@ impl TranscriptSurface {
             );
             replace_stack_children(host, TRANSCRIPT_LATEST_SLOT_ID, vec![surface]);
         }
+        true
     }
 
     pub fn set_attachment_preview(&mut self, preview: Option<(AttachmentKey, AttachmentPreview)>) {
@@ -3078,9 +3138,178 @@ impl TranscriptSurface {
         }
 
         let reading_key = format!("transcript:{dest_key}:q:{}", self.search_query);
+        let switched_doc = self.selected_key != reading_key || self.doc_version.is_none();
+        let run_running = snapshot
+            .run
+            .as_ref()
+            .is_some_and(|run| run.phase == RunPhase::Running && run.error.is_none());
+        // Preserve the already-mounted provisional foreground user turn across the
+        // transient Kernel `run.queue` handoff gap (same reading document, active
+        // submission ownership, exact reconciliation-ID match, non-failed, and no
+        // prior turn currently open/live). Never fabricates content and clears
+        // immediately on confirmation, failure/cancel, queue removal, or switch.
+        if !switched_doc
+            && self.session_error.is_none()
+            && snapshot.connection.phase == ConnectionPhase::Connected
+            && snapshot.run.as_ref().is_none_or(|r| {
+                r.error.is_none()
+                    && !matches!(
+                        r.phase,
+                        RunPhase::Archived
+                            | RunPhase::Unavailable
+                            | RunPhase::Interrupted
+                            | RunPhase::WaitingForInput
+                    )
+            })
+            && let Some(prev_last_key) = self.mounted_turn_order.last()
+            && let Some(MountedTurnSig {
+                turn: prev_last_turn,
+                ..
+            }) = self.mounted_turn_sigs.get(prev_last_key)
+            && (prev_last_turn.is_input_pending
+                || prev_last_turn.turn_key.starts_with("echo-turn:"))
+            && !prev_last_turn.reconciliation_ids.is_empty()
+            && !turns.iter().any(|t| t.turn_key == prev_last_turn.turn_key)
+            && !turns.iter().any(|t| {
+                t.reconciliation_ids
+                    .iter()
+                    .any(|id| prev_last_turn.reconciliation_ids.iter().any(|p| p == id))
+            })
+        {
+            let prev_prefix = &self.mounted_turn_order[..self.mounted_turn_order.len() - 1];
+            let prefix_matches = turns.len() >= prev_prefix.len()
+                && turns[..prev_prefix.len()]
+                    .iter()
+                    .zip(prev_prefix.iter())
+                    .all(|(t, k)| t.turn_key == *k);
+            let exact_regression = prefix_matches && turns.len() == prev_prefix.len();
+            let trailing_empty_thinking_turn = prefix_matches
+                && turns.len() == prev_prefix.len() + 1
+                && turns.last().is_some_and(|last| {
+                    last.show_thinking
+                        && last.user_text.is_empty()
+                        && last.attachments.is_empty()
+                        && last.reasoning_parts.is_empty()
+                        && last.tools.is_empty()
+                        && last.assistant_markdown.is_empty()
+                        && last.error_text.is_none()
+                        && last.info_text.is_none()
+                        && last.reconciliation_ids.is_empty()
+                });
+            let prefix_turns = if trailing_empty_thinking_turn {
+                &turns[..prev_prefix.len()]
+            } else {
+                &turns[..]
+            };
+            let trailing_empty_key = trailing_empty_thinking_turn
+                .then(|| turns.last().map(|t| t.turn_key.as_str()))
+                .flatten();
+            let owned_by_active_submit = self
+                .paged_output
+                .active_turn_key()
+                .is_some_and(|k| k == prev_last_turn.turn_key)
+                || (self.paged_output.diagnostics().armed_for_submit
+                    && (trailing_empty_thinking_turn
+                        || snapshot.run.as_ref().is_none_or(|r| {
+                            matches!(r.phase, RunPhase::Idle | RunPhase::Loading)
+                        })));
+            let prior_turn_live = prefix_turns.iter().any(|t| {
+                t.show_thinking
+                    || t.tools.iter().any(|tool| tool.running)
+                    || t.is_input_pending
+                    || (!t.is_settled_output && t.error_text.is_none())
+                    || (run_running && t.error_text.is_none() && t.output_ended_at_ms.is_none())
+            });
+            let open_prior_turn = !prefix_turns.is_empty()
+                && snapshot.transcript.turns.iter().any(|t| {
+                    Some(t.id.as_str()) != trailing_empty_key
+                        && t.ended_at.is_none()
+                        && !matches!(
+                            t.status.as_str(),
+                            "completed" | "error" | "interrupted" | "cancelled" | "aborted"
+                        )
+                });
+            let matched_sub_failed_or_unknown = snapshot.submissions.iter().any(|s| {
+                prev_last_turn
+                    .reconciliation_ids
+                    .iter()
+                    .any(|id| id == &s.id)
+                    && matches!(
+                        s.phase,
+                        tekes_agent_presentation::SubmissionPhase::Failed
+                            | tekes_agent_presentation::SubmissionPhase::Unknown
+                    )
+            });
+            let matched_in_queue = snapshot.run.as_ref().is_some_and(|r| {
+                r.queue.iter().any(|q| {
+                    let rpc_id = q
+                        .get("rpcId")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            q.get("message")
+                                .and_then(|m| m.get("rpcId"))
+                                .and_then(|v| v.as_str())
+                        })
+                        .or_else(|| {
+                            let message = q.get("message")?;
+                            if message.get("role").and_then(|v| v.as_str()) == Some("user")
+                                && message
+                                    .get("source")
+                                    .and_then(|s| s.get("kind"))
+                                    .and_then(|v| v.as_str())
+                                    == Some("user")
+                            {
+                                message
+                                    .get("source")
+                                    .and_then(|s| s.get("rpcId"))
+                                    .and_then(|v| v.as_str())
+                            } else {
+                                None
+                            }
+                        })
+                        .filter(|id| !id.is_empty());
+                    rpc_id
+                        .is_some_and(|id| prev_last_turn.reconciliation_ids.iter().any(|p| p == id))
+                })
+            });
+            let matched_unreconciled_sub = snapshot.submissions.iter().any(|s| {
+                !s.reconciled
+                    && prev_last_turn
+                        .reconciliation_ids
+                        .iter()
+                        .any(|id| id == &s.id)
+                    && matches!(
+                        s.phase,
+                        tekes_agent_presentation::SubmissionPhase::Prepared
+                            | tekes_agent_presentation::SubmissionPhase::Dispatched
+                            | tekes_agent_presentation::SubmissionPhase::Admitted
+                    )
+            });
+            if (exact_regression || trailing_empty_thinking_turn)
+                && owned_by_active_submit
+                && !prior_turn_live
+                && !open_prior_turn
+                && !matched_sub_failed_or_unknown
+                && (matched_in_queue || matched_unreconciled_sub)
+            {
+                let mut bridged = prev_last_turn.clone();
+                if trailing_empty_thinking_turn {
+                    bridged.show_thinking = true;
+                    turns.pop();
+                }
+                turns.push(bridged);
+            }
+        }
+        self.last_turn_is_live = turns.last().is_some_and(|t| {
+            !t.is_settled_output
+                || t.show_thinking
+                || t.tools.iter().any(|tool| tool.running)
+                || (run_running && t.error_text.is_none() && t.output_ended_at_ms.is_none())
+        });
+        self.has_pending_submission = snapshot.submissions.iter().any(|s| s.blocks_submission())
+            || snapshot.run.as_ref().is_some_and(|r| !r.queue.is_empty());
         let auth_scope = authorized_a2ui_scope(self.a2ui_scope.as_ref(), snapshot);
         let a2ui_interactive = auth_scope.is_some() && is_a2ui_interactive(snapshot);
-        let switched_doc = self.selected_key != reading_key || self.doc_version.is_none();
 
         let mut parsed_bodies: BTreeMap<String, ParsedTurnBody> = BTreeMap::new();
         let mut desired_a2ui_seq: Vec<(String, String)> = Vec::new();
@@ -3162,6 +3391,14 @@ impl TranscriptSurface {
         }
 
         if switched_doc {
+            let was_empty_or_draft = self.mounted_turn_order.is_empty()
+                || self.last_dest_key.is_empty()
+                || self.last_dest_key.contains("new-thread")
+                || self.last_dest_key.starts_with("draft:");
+            self.paged_output.on_document_switched(was_empty_or_draft);
+            if self.paged_output.diagnostics().armed_for_submit {
+                self.needs_post_layout_paged_reconcile = true;
+            }
             let stale_keys: Vec<String> = self
                 .mounted_turn_sigs
                 .keys()
@@ -3343,7 +3580,13 @@ impl TranscriptSurface {
             if had_inplace {
                 self.mounted_turn_sigs = next_mounted_sigs;
             }
+            if self.paged_output.is_active() && !self.last_turn_is_live {
+                self.needs_post_layout_paged_reconcile = true;
+            }
             return;
+        }
+        if self.paged_output.is_active() || self.paged_output.diagnostics().armed_for_submit {
+            self.needs_post_layout_paged_reconcile = true;
         }
 
         for (key, next_title) in inplace_title_updates {
@@ -3671,6 +3914,17 @@ impl TranscriptSurface {
                         }
                     }
                     id if id == TRANSCRIPT_LATEST_BTN_ID => {
+                        let live_key = self
+                            .last_turn_is_live
+                            .then(|| self.mounted_turn_order.last().cloned())
+                            .flatten();
+                        self.paged_output.on_jump_to_latest(live_key);
+                        if let Some(scroll) = host
+                            .get_mut(TRANSCRIPT_SCROLL_ID)
+                            .and_then(|c| c.component_mut::<ScrollContent>())
+                        {
+                            let _ = scroll.set_trailing_slack(0.0);
+                        }
                         Self::follow_latest(host);
                         self.sync_jump_pill(host);
                     }
@@ -3733,6 +3987,235 @@ impl TranscriptSurface {
             }
         }
         out
+    }
+
+    /// Arm streaming paged output for an explicit user send and resume following.
+    pub fn on_user_submit(&mut self, host: &mut ContentHost) {
+        self.paged_output
+            .on_user_submit(self.mounted_turn_order.last().cloned());
+        Self::follow_latest(host);
+        self.sync_jump_pill(host);
+    }
+
+    /// Synchronize actual floating composer overlay height into `ScrollContent`'s
+    /// dynamic bottom inset (avoiding double deduction or hardcoded 112pt).
+    pub fn sync_floating_composer_occlusion(
+        &mut self,
+        host: &mut ContentHost,
+        composer_height: f32,
+    ) {
+        let floating = host.get(TRANSCRIPT_SCROLL_OVERLAY_ID).is_none();
+        let occlusion = if floating && composer_height.is_finite() {
+            composer_height.max(0.0)
+        } else {
+            0.0
+        };
+        self.last_composer_occlusion = occlusion;
+        if floating && occlusion > 0.0 {
+            let desired_bottom = occlusion + crate::transcript_paged_output::COMPOSER_CLEARANCE_GAP;
+            let needs_update = host
+                .get(TRANSCRIPT_SCROLL_ID)
+                .and_then(|c| c.component::<ScrollContent>())
+                .is_some_and(|s| {
+                    s.reading_viewport_metrics()
+                        .is_some_and(|m| (m.bottom_inset - desired_bottom).abs() > 0.5)
+                });
+            if needs_update
+                && let Some(scroll) = host
+                    .get_mut(TRANSCRIPT_SCROLL_ID)
+                    .and_then(|c| c.component_mut::<ScrollContent>())
+            {
+                let _ = scroll.set_dynamic_bottom_inset(desired_bottom);
+            }
+        }
+    }
+
+    fn last_turn_reply_anchor_doc_y(
+        &self,
+        host: &ContentHost,
+        viewport_top: f32,
+        scroll_y: f32,
+    ) -> Option<f32> {
+        let turn_key = self.mounted_turn_order.last()?;
+        let &slot = self.turn_key_to_slot.get(turn_key)?;
+        let base = TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE;
+        // Prefer assistant reply first line top, else Thinking/activity top.
+        for candidate in [
+            ComponentId(base + 16),
+            ComponentId(base + 9),
+            ComponentId(base + 4),
+        ] {
+            if let Some(node) = host.get(candidate) {
+                let f = node.frame();
+                if f.size.height > 0.0 {
+                    return Some((f.min_y() - viewport_top + scroll_y).max(0.0));
+                }
+            }
+        }
+        // Fallback before first token arrives: just below attachments or user prompt bubble
+        // (NEVER the user prompt bubble top!).
+        for after_candidate in [ComponentId(base + 19), ComponentId(base + 26)] {
+            if let Some(node) = host.get(after_candidate) {
+                let f = node.frame();
+                if f.size.height > 0.0 {
+                    return Some((f.max_y() + 10.0 - viewport_top + scroll_y).max(0.0));
+                }
+            }
+        }
+        None
+    }
+
+    /// Reconcile streaming paged output against laid-out viewport geometry.
+    pub fn take_needs_post_layout_paged_reconcile(&mut self) -> bool {
+        std::mem::take(&mut self.needs_post_layout_paged_reconcile)
+    }
+
+    pub fn reconcile_paged_output(&mut self, host: &mut ContentHost, composer_height: f32) {
+        if host.pointer_capture().is_some() {
+            return;
+        }
+        self.needs_post_layout_paged_reconcile = false;
+        self.sync_floating_composer_occlusion(host, composer_height);
+        let Some(metrics) = host
+            .get(TRANSCRIPT_SCROLL_ID)
+            .and_then(|c| c.component::<ScrollContent>())
+            .and_then(ScrollContent::reading_viewport_metrics)
+        else {
+            return;
+        };
+        let reply_anchor_doc_y =
+            self.last_turn_reply_anchor_doc_y(host, metrics.viewport_top, metrics.scroll_y);
+        let last_turn_key = self.mounted_turn_order.last().cloned();
+        let (last_turn_reconciliation_ids, last_turn_is_provisional) = last_turn_key
+            .as_deref()
+            .and_then(|k| self.mounted_turn_sigs.get(k))
+            .map(|MountedTurnSig { turn, .. }| {
+                (
+                    turn.reconciliation_ids.clone(),
+                    turn.is_input_pending || turn.turn_key.starts_with("echo-turn:"),
+                )
+            })
+            .unwrap_or_default();
+        let input = crate::transcript_paged_output::PagedOutputFrameInput {
+            scroll_y: metrics.scroll_y,
+            viewport_height: metrics.viewport_height,
+            top_inset: metrics.top_inset,
+            composer_occlusion: self.last_composer_occlusion,
+            content_end: metrics.content_height,
+            base_document_height: metrics.base_document_height,
+            following: metrics.following,
+            last_turn_key: last_turn_key.clone(),
+            last_turn_reconciliation_ids: last_turn_reconciliation_ids.clone(),
+            last_turn_is_provisional,
+            has_pending_submission: self.has_pending_submission,
+            last_turn_is_live: self.last_turn_is_live,
+            reply_anchor_doc_y,
+        };
+        let action = {
+            let scroll_ref = host
+                .get(TRANSCRIPT_SCROLL_ID)
+                .and_then(|c| c.component::<ScrollContent>());
+            self.paged_output
+                .reconcile(&input, |target_doc_y, min_doc_y| {
+                    scroll_ref.and_then(|s| s.aligned_line_top_for_doc_y(target_doc_y, min_doc_y))
+                })
+        };
+        match action {
+            crate::transcript_paged_output::PagedOutputAction::None => {}
+            crate::transcript_paged_output::PagedOutputAction::Hold {
+                page_origin,
+                trailing_slack,
+            } => {
+                let needs_slack = (metrics.trailing_slack - trailing_slack).abs() > 0.5;
+                let needs_origin = metrics
+                    .page_origin
+                    .is_none_or(|prev| (prev - page_origin).abs() > 0.5);
+                let animating_to_origin = host
+                    .get(TRANSCRIPT_SCROLL_ID)
+                    .and_then(|c| c.component::<ScrollContent>())
+                    .is_some_and(|s| s.is_page_animating_to(page_origin));
+                let needs_scroll = (!animating_to_origin
+                    && (metrics.scroll_y - page_origin).abs() > 0.5)
+                    || metrics.limit_y + 0.005 < page_origin;
+                if (needs_slack || needs_origin || needs_scroll)
+                    && let Some(scroll) = host
+                        .get_mut(TRANSCRIPT_SCROLL_ID)
+                        .and_then(|c| c.component_mut::<ScrollContent>())
+                {
+                    let _ = scroll.set_trailing_slack(trailing_slack);
+                    if scroll.set_reading_page_origin_with_motion(
+                        Some(page_origin),
+                        tekes_ui_controls::ReadingPageMotion::SimplifiedWhenReduced,
+                    ) {
+                        self.needs_post_layout_paged_reconcile = true;
+                    }
+                    if let Some(updated) = scroll.reading_viewport_metrics() {
+                        self.paged_output.sync_observed_scroll_y(updated.scroll_y);
+                    }
+                }
+            }
+            crate::transcript_paged_output::PagedOutputAction::SettleToBottom => {
+                let needs_cleanup = metrics.trailing_slack > 0.5 || metrics.page_origin.is_some();
+                if needs_cleanup
+                    && let Some(scroll) = host
+                        .get_mut(TRANSCRIPT_SCROLL_ID)
+                        .and_then(|c| c.component_mut::<ScrollContent>())
+                {
+                    let _ = scroll.set_reading_page_origin_animated(None);
+                    let _ = scroll.set_trailing_slack(0.0);
+                    let _ = scroll.follow_latest();
+                    if let Some(updated) = scroll.reading_viewport_metrics() {
+                        self.paged_output.sync_observed_scroll_y(updated.scroll_y);
+                    }
+                }
+            }
+            crate::transcript_paged_output::PagedOutputAction::Release => {
+                let needs_cleanup = metrics.trailing_slack > 0.5 || metrics.page_origin.is_some();
+                if needs_cleanup
+                    && let Some(scroll) = host
+                        .get_mut(TRANSCRIPT_SCROLL_ID)
+                        .and_then(|c| c.component_mut::<ScrollContent>())
+                {
+                    let _ = scroll.set_reading_page_origin_animated(None);
+                    let _ = scroll.set_trailing_slack(0.0);
+                    if let Some(updated) = scroll.reading_viewport_metrics() {
+                        self.paged_output.sync_observed_scroll_y(updated.scroll_y);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn paged_output_diagnostics(
+        &self,
+    ) -> crate::transcript_paged_output::PagedOutputDiagnostics {
+        self.paged_output.diagnostics()
+    }
+
+    pub fn paged_output_diagnostics_with_host(
+        &self,
+        host: &ContentHost,
+    ) -> crate::transcript_paged_output::PagedOutputDiagnostics {
+        let mut diag = self.paged_output.diagnostics();
+        if let Some(m) = host
+            .get(TRANSCRIPT_SCROLL_ID)
+            .and_then(|c| c.component::<ScrollContent>())
+            .and_then(ScrollContent::reading_viewport_metrics)
+        {
+            diag.scroll_y = m.scroll_y;
+            diag.following = m.following;
+            diag.content_end = m.content_height;
+            diag.base_document_height = m.base_document_height;
+            diag.unrevealed_tail = m.unrevealed_content_tail(self.last_composer_occlusion);
+            diag.has_unrevealed_tail = diag.unrevealed_tail > 0.0;
+        }
+        let btn = host.get(TRANSCRIPT_LATEST_BTN_ID);
+        diag.jump_pill_mounted = btn.is_some();
+        diag.jump_pill_frame = btn.map(|n| {
+            let f = n.frame();
+            [f.origin.x, f.origin.y, f.size.width, f.size.height]
+        });
+        diag
     }
 
     pub fn follow_latest(host: &mut ContentHost) {
@@ -4331,6 +4814,20 @@ fn ends_initial_wait(item: &TranscriptItem) -> bool {
     }
 }
 
+fn display_error_item_text(item: &TranscriptItem, locale: crate::AgentLocale) -> String {
+    let classification = item.metadata.get("classification").and_then(|v| v.as_str());
+    let code = item.metadata.get("errorCode").and_then(|v| v.as_str());
+    if classification == Some("provider_terminal") && code == Some("provider_auth_failed") {
+        return locale
+            .text(
+                "Provider authentication failed (401). Check this provider's API key or credentials and retry.",
+                "服务商认证失败（401）。请检查该服务商的 API Key 或凭据后重试。",
+            )
+            .to_owned();
+    }
+    item.text.trim().to_owned()
+}
+
 fn collect_turn_models(
     snapshot: &RunSnapshot,
     search_query: &str,
@@ -4370,9 +4867,15 @@ fn collect_turn_models(
                         item.id.clone()
                     };
                     idx += 1;
+                    let reconciliation_ids = item
+                        .reconciliation_id
+                        .as_deref()
+                        .filter(|id| !id.is_empty())
+                        .map(|id| vec![id.to_owned()])
+                        .unwrap_or_default();
                     current = Some(TurnRenderModel {
                         turn_key: key,
-                        reconciliation_ids: item.reconciliation_id.iter().cloned().collect(),
+                        reconciliation_ids,
                         user_text: text.into_owned(),
                         input_timestamp_ms: item.time.and_then(timestamp_to_ms),
                         is_input_pending: item.is_provisional,
@@ -4419,7 +4922,7 @@ fn collect_turn_models(
                             can_fork: false,
                         }
                     });
-                    entry.error_text = Some(item.text.clone());
+                    entry.error_text = Some(display_error_item_text(item, locale));
                 }
                 _ => {
                     let entry = current.get_or_insert_with(|| {
@@ -4681,8 +5184,9 @@ fn collect_turn_models(
                 has_provisional = true;
             }
             if output.item.kind == TranscriptItemKind::Error {
-                if !output.item.text.trim().is_empty() {
-                    error_chunks.push(output.item.text.trim().to_owned());
+                let text = display_error_item_text(output.item, locale);
+                if !text.is_empty() {
+                    error_chunks.push(text);
                 }
                 continue;
             }
@@ -4779,15 +5283,19 @@ fn collect_turn_models(
             continue;
         }
 
-        let reconciliation_ids: Vec<String> = section
-            .inputs
-            .iter()
-            .filter_map(|i| i.item.reconciliation_id.clone())
-            .collect();
         let is_settled_output = !has_provisional
             && !show_thinking
             && (!assistant_markdown.is_empty() || section.turn.and_then(|t| t.ended_at).is_some());
         provisional_flags.push(has_provisional);
+        let mut reconciliation_ids: Vec<String> = section
+            .inputs
+            .iter()
+            .filter_map(|i| i.item.reconciliation_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
+        reconciliation_ids.sort();
+        reconciliation_ids.dedup();
         models.push(TurnRenderModel {
             turn_key,
             reconciliation_ids,
@@ -5095,8 +5603,31 @@ mod tests {
 
         snapshot.connection.phase = ConnectionPhase::Connected;
         snapshot.connection.message = None;
+        for i in 1..20 {
+            let tid = format!("extra-t{i}");
+            snapshot
+                .transcript
+                .turns
+                .push(make_turn(&tid, "completed", None, None));
+            snapshot.transcript.items.push(make_item(
+                &format!("extra-a{i}"),
+                &tid,
+                TranscriptItemKind::Assistant,
+                &format!("Reply line {i}\n\nMore detail {i}"),
+            ));
+        }
         surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
-        TranscriptSurface::stop_following(&mut host);
+        render_host(&mut host, 720.0, 320.0);
+        let center = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame().center();
+        let _ = host.event(&ContentEvent::Scroll {
+            position: center,
+            delta: tekes_ui_scene::Point::new(0.0, -240.0),
+            precise: true,
+            begin: false,
+            end: false,
+            momentum: false,
+            time: 0.0,
+        });
         surface.sync_jump_pill(&mut host);
 
         let earlier = host
@@ -5330,20 +5861,32 @@ mod tests {
             ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
         let mut snapshot = base_snapshot();
         snapshot.connection.phase = ConnectionPhase::Connected;
-        snapshot
-            .transcript
-            .turns
-            .push(make_turn("t1", "completed", None, None));
-        snapshot.transcript.items.push(make_item(
-            "a1",
-            "t1",
-            TranscriptItemKind::Assistant,
-            "Hello",
-        ));
+        for i in 0..20 {
+            let tid = format!("t{i}");
+            snapshot
+                .transcript
+                .turns
+                .push(make_turn(&tid, "completed", None, None));
+            snapshot.transcript.items.push(make_item(
+                &format!("a{i}"),
+                &tid,
+                TranscriptItemKind::Assistant,
+                &format!("Hello {i}\n\nline two {i}\n\nline three {i}"),
+            ));
+        }
 
         surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
         render_host(&mut host, 800.0, 600.0);
-        TranscriptSurface::stop_following(&mut host);
+        let center = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame().center();
+        let _ = host.event(&ContentEvent::Scroll {
+            position: center,
+            delta: tekes_ui_scene::Point::new(0.0, -240.0),
+            precise: true,
+            begin: false,
+            end: false,
+            momentum: false,
+            time: 0.0,
+        });
         surface.sync_jump_pill(&mut host);
         render_host(&mut host, 800.0, 600.0);
 
@@ -5629,7 +6172,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT),
         )
         .expect("render transcript");
 
@@ -5778,7 +6321,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT),
         )
         .expect("render following");
         let scroll_frame_hidden = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame();
@@ -5801,7 +6344,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT),
         )
         .expect("render floating jump button");
 
@@ -5896,7 +6439,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT),
         )
         .expect("render transcript");
 
@@ -5999,7 +6542,7 @@ mod tests {
             &mut text,
             bounds,
             bounds,
-            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT).into(),
+            tekes_ui_tokens::Palette::from(tekes_ui_tokens::Theme::LIGHT),
         )
         .expect("render second turn");
         let copy2_center = host.get(TRANSCRIPT_COPY_BTN_ID).unwrap().frame().center();
@@ -6145,7 +6688,7 @@ mod tests {
             .step(true, Duration::from_millis(10), false);
         assert!(active0, "opening transition should request frames");
         assert!(chev_state.borrow().target_expanded());
-        assert!(a0 >= 0.0 && a0 <= CHEVRON_EXPANDED_ANGLE);
+        assert!((0.0..=CHEVRON_EXPANDED_ANGLE).contains(&a0));
 
         // Advance mid-flight (t = 60ms): strictly between 0 and 90 deg.
         let (mid, active_mid) =
@@ -7237,5 +7780,1246 @@ mod tests {
                 .max_y()
                 <= reopened_composer_top + 0.5
         );
+    }
+
+    #[test]
+    fn p15_transcript_surface_echo_to_confirmed_turn_keeps_rendered_scroll_at_ten_percent() {
+        let mut surface = TranscriptSurface::new();
+        let mut host =
+            ContentHost::with_actions(TranscriptSurface::build_content()).expect("transcript host");
+        let bounds = Rect::new(0.0, 0.0, 960.0, 620.0);
+        let mut text = crate::test_support::StubTextRenderer::default();
+
+        let ts = 1_760_100_900_000.0;
+        let long_reply = (1..=45)
+            .map(|i| format!("{i}. Itinerary line {i} from Tokyo to Hakata with transfer buffer."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut snapshot = base_snapshot();
+        snapshot.connection.phase = ConnectionPhase::Connected;
+        snapshot.transcript.turns.push(make_turn(
+            "s-p15:turn:1",
+            "completed",
+            Some(ts),
+            Some(ts + 5_000.0),
+        ));
+        snapshot.transcript.items.push(make_item(
+            "u1",
+            "s-p15:turn:1",
+            TranscriptItemKind::User,
+            "HISTORY15 Japan itinerary",
+        ));
+        snapshot.transcript.items.push(make_item(
+            "a1",
+            "s-p15:turn:1",
+            TranscriptItemKind::Assistant,
+            &long_reply,
+        ));
+
+        let render_step = |surface: &mut TranscriptSurface,
+                           host: &mut ContentHost,
+                           text: &mut crate::test_support::StubTextRenderer,
+                           snapshot: &RunSnapshot| {
+            surface.sync(host, snapshot, &[], ResponsiveWidthMode::Expanded);
+            host.render(
+                &mut Scene::new(),
+                text,
+                bounds,
+                bounds,
+                tekes_ui_tokens::Theme::LIGHT.into(),
+            )
+            .expect("render step");
+            surface.reconcile_paged_output(host, 96.0);
+            host.render(
+                &mut Scene::new(),
+                text,
+                bounds,
+                bounds,
+                tekes_ui_tokens::Theme::LIGHT.into(),
+            )
+            .expect("post-reconcile render");
+            host.get(TRANSCRIPT_SCROLL_ID)
+                .unwrap()
+                .component::<ScrollContent>()
+                .unwrap()
+                .reading_viewport_metrics()
+                .unwrap()
+        };
+
+        // 1. Seed long history turn and verify scroll is at bottom.
+        let m_seed = render_step(&mut surface, &mut host, &mut text, &snapshot);
+        assert!(m_seed.content_height > m_seed.viewport_height);
+
+        // 2. Explicit user submit + optimistic echo-turn:sub-1.
+        surface.on_user_submit(&mut host);
+        let mut echo_snap = snapshot.clone();
+        echo_snap
+            .transcript
+            .turns
+            .push(make_turn("echo-turn:sub-1", "running", None, None));
+        let mut echo_user = make_item(
+            "echo-item:sub-1",
+            "echo-turn:sub-1",
+            TranscriptItemKind::User,
+            "FOLLOWUP15 What about Kumamoto?",
+        );
+        echo_user.is_provisional = true;
+        echo_user.is_final = false;
+        echo_user.reconciliation_id = Some("sub-1".to_owned());
+        echo_snap.transcript.items.push(echo_user);
+        let m_echo = render_step(&mut surface, &mut host, &mut text, &echo_snap);
+        let p0 = m_echo.page_origin.expect("echo turn must hold page_origin");
+        assert!(
+            (m_echo.scroll_y - p0).abs() <= 1.0,
+            "echo scroll_y {} != page_origin {p0}",
+            m_echo.scroll_y
+        );
+        assert!(m_echo.trailing_slack > 100.0);
+
+        // 3. Transient run.queue/submission gap: echo disappears while submission is still pending.
+        let mut gap_snap = snapshot.clone();
+        gap_snap
+            .submissions
+            .push(tekes_agent_presentation::SubmissionState {
+                id: "sub-1".to_owned(),
+                destination: snapshot.selection.as_ref().unwrap().destination.clone(),
+                resolved_scope: None,
+                phase: tekes_agent_presentation::SubmissionPhase::Dispatched,
+                operation: "prompt".to_owned(),
+                message: None,
+                reconciled: false,
+            });
+        let m_gap = render_step(&mut surface, &mut host, &mut text, &gap_snap);
+        assert!(
+            m_gap.page_origin.is_some_and(|p| (p - p0).abs() <= 1.0),
+            "queue gap dropped page_origin: {m_gap:?}"
+        );
+        assert!(
+            (m_gap.scroll_y - p0).abs() <= 1.0,
+            "queue gap clamped scroll_y {} away from {p0} (limit={})",
+            m_gap.scroll_y,
+            m_gap.limit_y
+        );
+
+        // 4. Kernel confirms s-p15:turn:2 with matching reconciliation_id = sub-1.
+        let mut confirmed_snap = snapshot.clone();
+        confirmed_snap.transcript.turns.push(make_turn(
+            "s-p15:turn:2",
+            "running",
+            Some(ts + 6_000.0),
+            None,
+        ));
+        let mut confirmed_user = make_item(
+            "u2",
+            "s-p15:turn:2",
+            TranscriptItemKind::User,
+            "FOLLOWUP15 What about Kumamoto?",
+        );
+        confirmed_user.reconciliation_id = Some("sub-1".to_owned());
+        confirmed_snap.transcript.items.push(confirmed_user);
+        let m_confirmed = render_step(&mut surface, &mut host, &mut text, &confirmed_snap);
+        assert!(
+            m_confirmed
+                .page_origin
+                .is_some_and(|p| (p - p0).abs() <= 1.0),
+            "confirmed turn overwrote page_origin: {m_confirmed:?}"
+        );
+        assert!(
+            (m_confirmed.scroll_y - p0).abs() <= 1.0,
+            "confirmed turn snapped scroll_y {} away from {p0}",
+            m_confirmed.scroll_y
+        );
+
+        // 5. Intra-page chunk keeps scroll_y rock-steady, then 2-page overflow advances ~90%.
+        let mut stream_snap = confirmed_snap.clone();
+        let mut a2 = make_item(
+            "a2",
+            "s-p15:turn:2",
+            TranscriptItemKind::Assistant,
+            "## FIRST OUTPUT\n\nLine 1 of answer.",
+        );
+        a2.is_provisional = true;
+        a2.is_final = false;
+        stream_snap.transcript.items.push(a2);
+        let m_intra = render_step(&mut surface, &mut host, &mut text, &stream_snap);
+        assert!((m_intra.scroll_y - p0).abs() <= 1.0);
+
+        let long_stream = (1..=65)
+            .map(|i| format!("{i}. Streaming line {i} verifying automatic page advance."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        stream_snap.transcript.items.last_mut().unwrap().text = long_stream;
+        let m_paged = render_step(&mut surface, &mut host, &mut text, &stream_snap);
+        assert!(
+            m_paged.page_origin.is_some_and(|p| p > p0 + 100.0),
+            "long stream must advance page_origin past {p0}: {m_paged:?}"
+        );
+        assert!(surface.paged_output_diagnostics().advance_count >= 2);
+
+        // 6. Completion cleans up trailing slack and page_origin.
+        let mut done_snap = stream_snap.clone();
+        done_snap.transcript.turns.last_mut().unwrap().status = "completed".to_owned();
+        done_snap.transcript.turns.last_mut().unwrap().ended_at = Some(ts + 12_000.0);
+        let last_item = done_snap.transcript.items.last_mut().unwrap();
+        last_item.is_provisional = false;
+        last_item.is_final = true;
+        let m_done = render_step(&mut surface, &mut host, &mut text, &done_snap);
+        assert_eq!(m_done.page_origin, None);
+        assert_eq!(m_done.trailing_slack, 0.0);
+    }
+
+    #[test]
+    fn p17_transcript_surface_animates_push_and_page_advance_including_reduced_motion() {
+        struct ClockTextRenderer {
+            inner: crate::test_support::StubTextRenderer,
+            now: std::time::Duration,
+            reduced_motion: bool,
+            requested_frames: usize,
+        }
+        impl ButtonTextRenderer for ClockTextRenderer {
+            fn measure(&mut self, text: &str, role: proposal::TextRole, max_width: f32) -> Size {
+                self.inner.measure(text, role, max_width)
+            }
+            fn draw(
+                &mut self,
+                scene: &mut Scene,
+                text: &str,
+                role: proposal::TextRole,
+                bounds: Rect,
+                align: ButtonTextAlign,
+                color: tekes_ui_tokens::Rgba,
+            ) {
+                self.inner.draw(scene, text, role, bounds, align, color);
+            }
+            fn text_surface_host(&mut self) -> Option<&mut dyn tekes_ui_controls::TextSurfaceHost> {
+                self.inner.text_surface_host()
+            }
+            fn icon_renderer(
+                &mut self,
+            ) -> Option<&mut dyn tekes_ui_controls::layout_view::IconRenderer> {
+                self.inner.icon_renderer()
+            }
+            fn motion_context(&self) -> Option<tekes_ui_controls::ControlMotionContext> {
+                Some(tekes_ui_controls::ControlMotionContext {
+                    now: self.now,
+                    reduced_motion: self.reduced_motion,
+                })
+            }
+            fn request_animation_frame(&mut self) {
+                self.requested_frames += 1;
+            }
+        }
+
+        for reduced_motion in [false, true] {
+            let mut surface = TranscriptSurface::new();
+            let mut host = ContentHost::with_actions(TranscriptSurface::build_content())
+                .expect("transcript host");
+            let bounds = Rect::new(0.0, 0.0, 960.0, 620.0);
+            let mut text = ClockTextRenderer {
+                inner: crate::test_support::StubTextRenderer::default(),
+                now: std::time::Duration::ZERO,
+                reduced_motion,
+                requested_frames: 0,
+            };
+            let ts = 1_760_100_900_000.0;
+            let long_reply = (1..=45)
+                .map(|i| format!("{i}. Itinerary line {i} from Tokyo to Hakata."))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut snapshot = base_snapshot();
+            snapshot.connection.phase = ConnectionPhase::Connected;
+            snapshot.transcript.turns.push(make_turn(
+                "s-p17:turn:1",
+                "completed",
+                Some(ts),
+                Some(ts + 5_000.0),
+            ));
+            snapshot.transcript.items.push(make_item(
+                "u1",
+                "s-p17:turn:1",
+                TranscriptItemKind::User,
+                "HISTORY17",
+            ));
+            snapshot.transcript.items.push(make_item(
+                "a1",
+                "s-p17:turn:1",
+                TranscriptItemKind::Assistant,
+                &long_reply,
+            ));
+
+            let render_frame = |host: &mut ContentHost, text: &mut ClockTextRenderer| {
+                host.render(
+                    &mut Scene::new(),
+                    text,
+                    bounds,
+                    bounds,
+                    tekes_ui_tokens::Theme::LIGHT.into(),
+                )
+                .expect("render frame");
+                let s = host
+                    .get(TRANSCRIPT_SCROLL_ID)
+                    .unwrap()
+                    .component::<ScrollContent>()
+                    .unwrap();
+                (s.reading_viewport_metrics().unwrap(), s.is_page_animating())
+            };
+
+            surface.sync(&mut host, &snapshot, &[], ResponsiveWidthMode::Expanded);
+            let (m_seed, anim_seed) = render_frame(&mut host, &mut text);
+            assert!(!anim_seed);
+            let start_y = m_seed.scroll_y;
+
+            // Submit follow-up: must trigger ease-out animation even when reduced_motion=true.
+            surface.on_user_submit(&mut host);
+            let mut echo_snap = snapshot.clone();
+            echo_snap
+                .transcript
+                .turns
+                .push(make_turn("echo-turn:p17-1", "running", None, None));
+            let mut echo_user = make_item(
+                "echo-u",
+                "echo-turn:p17-1",
+                TranscriptItemKind::User,
+                "FOLLOWUP17",
+            );
+            echo_user.is_provisional = true;
+            echo_user.is_final = false;
+            echo_user.reconciliation_id = Some("p17-1".to_owned());
+            echo_snap.transcript.items.push(echo_user);
+
+            surface.sync(&mut host, &echo_snap, &[], ResponsiveWidthMode::Expanded);
+            render_frame(&mut host, &mut text);
+            surface.reconcile_paged_output(&mut host, 96.0);
+            let target_y = host
+                .get(TRANSCRIPT_SCROLL_ID)
+                .unwrap()
+                .component::<ScrollContent>()
+                .unwrap()
+                .reading_page_origin()
+                .expect("echo turn must set page_origin");
+            assert!(
+                target_y > start_y + 10.0,
+                "expected upward push: start={start_y} target={target_y}"
+            );
+            assert!(
+                host.get(TRANSCRIPT_SCROLL_ID)
+                    .unwrap()
+                    .component::<ScrollContent>()
+                    .unwrap()
+                    .is_page_animating(),
+                "reduced={reduced_motion}: initial push must animate"
+            );
+
+            // Step through intermediate frames; verify monotonic convergence without overshoot.
+            let mut ys = Vec::new();
+            let base = text.now;
+            let schedule: &[u64] = if reduced_motion {
+                &[16, 60, 120, 220]
+            } else {
+                &[16, 60, 130, 220, 340]
+            };
+            for &ms in schedule {
+                text.now = base + std::time::Duration::from_millis(ms);
+                let (m, anim) = render_frame(&mut host, &mut text);
+                surface.reconcile_paged_output(&mut host, 96.0);
+                ys.push((ms, m.scroll_y, anim));
+            }
+            assert!(
+                ys[0].1 > start_y && ys[0].1 < target_y,
+                "reduced={reduced_motion}: first frame must be intermediate: {ys:?} (start={start_y}, target={target_y})"
+            );
+            for pair in ys.windows(2) {
+                assert!(
+                    pair[1].1 >= pair[0].1 - 0.05 && pair[1].1 <= target_y + 0.5,
+                    "reduced={reduced_motion}: non-monotonic or overshoot: {ys:?}"
+                );
+            }
+            assert!(
+                (ys.last().unwrap().1 - target_y).abs() < 0.5 && !ys.last().unwrap().2,
+                "reduced={reduced_motion}: must settle cleanly at {target_y}: {ys:?}"
+            );
+            assert!(text.requested_frames > 0);
+
+            // Completion clears any residual animation and trailing slack.
+            let mut done_snap = echo_snap.clone();
+            done_snap.transcript.turns.last_mut().unwrap().status = "completed".to_owned();
+            done_snap.transcript.turns.last_mut().unwrap().ended_at = Some(ts + 9_000.0);
+            surface.sync(&mut host, &done_snap, &[], ResponsiveWidthMode::Expanded);
+            render_frame(&mut host, &mut text);
+            surface.reconcile_paged_output(&mut host, 96.0);
+            let s_done = host
+                .get(TRANSCRIPT_SCROLL_ID)
+                .unwrap()
+                .component::<ScrollContent>()
+                .unwrap();
+            assert!(!s_done.is_page_animating());
+            assert_eq!(s_done.reading_page_origin(), None);
+            assert_eq!(s_done.trailing_slack(), 0.0);
+        }
+    }
+
+    #[test]
+    fn p17b_foreground_echo_stays_mounted_across_run_queue_gap_without_blank_flash_or_duplicate() {
+        struct ClockTextRenderer {
+            inner: crate::test_support::StubTextRenderer,
+            now: std::time::Duration,
+            reduced_motion: bool,
+        }
+        impl ButtonTextRenderer for ClockTextRenderer {
+            fn measure(&mut self, text: &str, role: proposal::TextRole, max_width: f32) -> Size {
+                self.inner.measure(text, role, max_width)
+            }
+            fn draw(
+                &mut self,
+                scene: &mut Scene,
+                text: &str,
+                role: proposal::TextRole,
+                bounds: Rect,
+                align: ButtonTextAlign,
+                color: tekes_ui_tokens::Rgba,
+            ) {
+                self.inner.draw(scene, text, role, bounds, align, color);
+            }
+            fn text_surface_host(&mut self) -> Option<&mut dyn tekes_ui_controls::TextSurfaceHost> {
+                self.inner.text_surface_host()
+            }
+            fn icon_renderer(
+                &mut self,
+            ) -> Option<&mut dyn tekes_ui_controls::layout_view::IconRenderer> {
+                self.inner.icon_renderer()
+            }
+            fn motion_context(&self) -> Option<tekes_ui_controls::ControlMotionContext> {
+                Some(tekes_ui_controls::ControlMotionContext {
+                    now: self.now,
+                    reduced_motion: self.reduced_motion,
+                })
+            }
+        }
+
+        let make_run_snap = |session_id: &str, phase: RunPhase, queue: Vec<serde_json::Value>| {
+            let scope = RunScope::main("local", session_id);
+            let mut snap = base_snapshot();
+            snap.connection.phase = ConnectionPhase::Connected;
+            snap.selection = Some(tekes_agent_presentation::SelectionToken {
+                destination: tekes_agent_presentation::ComposerDestination::run(scope.clone()),
+                generation: 1,
+            });
+            let can_cancel = matches!(phase, RunPhase::Running);
+            snap.run = Some(tekes_agent_presentation::RunPresentation {
+                scope,
+                connection_epoch: 1,
+                phase,
+                connection: snap.connection.clone(),
+                can_submit: true,
+                can_cancel,
+                can_update_queue: true,
+                actionables: Vec::new(),
+                queue,
+                jobs: Vec::new(),
+                error: None,
+                read_only_reason: None,
+            });
+            snap
+        };
+        let queue_item = |rpc_id: &str, text: &str| {
+            serde_json::json!({
+                "id": "input:42",
+                "placement": "queued",
+                "message": {
+                    "id": "input-42",
+                    "role": "user",
+                    "content": [{ "type": "text", "text": text }],
+                    "source": { "kind": "user", "rpcId": rpc_id }
+                }
+            })
+        };
+        let render_frame = |host: &mut ContentHost, text: &mut ClockTextRenderer, bounds: Rect| {
+            host.render(
+                &mut Scene::new(),
+                text,
+                bounds,
+                bounds,
+                tekes_ui_tokens::Theme::LIGHT.into(),
+            )
+            .expect("render frame");
+            let s = host
+                .get(TRANSCRIPT_SCROLL_ID)
+                .unwrap()
+                .component::<ScrollContent>()
+                .unwrap();
+            (s.reading_viewport_metrics().unwrap(), s.is_page_animating())
+        };
+        let turn_height = |surface: &TranscriptSurface, host: &ContentHost, turn_key: &str| {
+            let slot = *surface.turn_key_to_slot.get(turn_key)?;
+            let id = ComponentId(TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE);
+            Some(host.get(id)?.frame().size.height)
+        };
+
+        for reduced_motion in [false, true] {
+            let bounds = Rect::new(0.0, 0.0, 960.0, 620.0);
+            let ts = 1_760_100_900_000.0;
+            let long_reply = (1..=45)
+                .map(|i| format!("{i}. Itinerary line {i} from Tokyo to Hakata."))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+
+            // 1. Follow-up (`more`) scenario.
+            let mut surface = TranscriptSurface::new();
+            let mut host = ContentHost::with_actions(TranscriptSurface::build_content())
+                .expect("transcript host");
+            let mut text = ClockTextRenderer {
+                inner: crate::test_support::StubTextRenderer::default(),
+                now: std::time::Duration::ZERO,
+                reduced_motion,
+            };
+            let mut base_more = make_run_snap("s-p17b-more", RunPhase::Idle, Vec::new());
+            base_more.transcript.turns.push(make_turn(
+                "s-p17b:turn:1",
+                "completed",
+                Some(ts),
+                Some(ts + 5_000.0),
+            ));
+            base_more.transcript.items.push(make_item(
+                "u1",
+                "s-p17b:turn:1",
+                TranscriptItemKind::User,
+                "HISTORY17B",
+            ));
+            base_more.transcript.items.push(make_item(
+                "a1",
+                "s-p17b:turn:1",
+                TranscriptItemKind::Assistant,
+                &long_reply,
+            ));
+            surface.sync(&mut host, &base_more, &[], ResponsiveWidthMode::Expanded);
+            let (m_seed, _) = render_frame(&mut host, &mut text, bounds);
+            let start_y = m_seed.scroll_y;
+
+            // Submit + optimistic echo-turn:sub-1 starts P17 ease-out animation.
+            surface.on_user_submit(&mut host);
+            let mut echo_snap = base_more.clone();
+            echo_snap
+                .transcript
+                .turns
+                .push(make_turn("echo-turn:sub-1", "running", None, None));
+            let mut echo_user = make_item(
+                "echo-u1",
+                "echo-turn:sub-1",
+                TranscriptItemKind::User,
+                "FOLLOWUP17B",
+            );
+            echo_user.is_provisional = true;
+            echo_user.is_final = false;
+            echo_user.reconciliation_id = Some("sub-1".to_owned());
+            echo_snap.transcript.items.push(echo_user);
+
+            surface.sync(&mut host, &echo_snap, &[], ResponsiveWidthMode::Expanded);
+            render_frame(&mut host, &mut text, bounds);
+            surface.reconcile_paged_output(&mut host, 96.0);
+            let target_y = host
+                .get(TRANSCRIPT_SCROLL_ID)
+                .unwrap()
+                .component::<ScrollContent>()
+                .unwrap()
+                .reading_page_origin()
+                .expect("echo turn must anchor page_origin");
+            assert!(target_y > start_y + 10.0);
+
+            // Step to t=60ms (mid-animation), then feed Kernel run.queue gap snapshot.
+            let t0 = text.now;
+            text.now = t0 + std::time::Duration::from_millis(60);
+            let (m60, anim60) = render_frame(&mut host, &mut text, bounds);
+            surface.reconcile_paged_output(&mut host, 96.0);
+            assert!(anim60, "reduced={reduced_motion}: animation active at 60ms");
+
+            let mut gap_snap = base_more.clone();
+            gap_snap.run.as_mut().unwrap().queue = vec![queue_item("sub-1", "FOLLOWUP17B")];
+            gap_snap
+                .submissions
+                .push(tekes_agent_presentation::SubmissionState {
+                    id: "sub-1".to_owned(),
+                    destination: base_more.selection.as_ref().unwrap().destination.clone(),
+                    resolved_scope: None,
+                    phase: tekes_agent_presentation::SubmissionPhase::Admitted,
+                    operation: "prompt".to_owned(),
+                    message: None,
+                    reconciled: true,
+                });
+            surface.sync(&mut host, &gap_snap, &[], ResponsiveWidthMode::Expanded);
+            assert_eq!(
+                surface.mounted_turn_order,
+                vec!["s-p17b:turn:1", "echo-turn:sub-1"],
+                "reduced={reduced_motion}: echo turn must remain mounted across run.queue gap"
+            );
+            let (m_gap, anim_gap) = render_frame(&mut host, &mut text, bounds);
+            surface.reconcile_paged_output(&mut host, 96.0);
+            assert!(
+                turn_height(&surface, &host, "echo-turn:sub-1").is_some_and(|h| h > 0.0),
+                "reduced={reduced_motion}: echo bubble must stay visible with positive height"
+            );
+            assert!(
+                anim_gap,
+                "reduced={reduced_motion}: P17 animation must stay active across queue gap"
+            );
+            assert!(m_gap.scroll_y >= m60.scroll_y - 0.05 && m_gap.scroll_y <= target_y + 0.5);
+
+            text.now = t0 + std::time::Duration::from_millis(120);
+            let (m120, _) = render_frame(&mut host, &mut text, bounds);
+            surface.reconcile_paged_output(&mut host, 96.0);
+            assert!(
+                m120.scroll_y >= m_gap.scroll_y - 0.05 && m120.scroll_y <= target_y + 0.5,
+                "reduced={reduced_motion}: monotonic continuation failed ({} -> {} -> {})",
+                m60.scroll_y,
+                m_gap.scroll_y,
+                m120.scroll_y
+            );
+
+            // Kernel confirms s-p17b:turn:2 with matching reconciliation_id; zero duplicate.
+            let mut confirmed = base_more.clone();
+            confirmed.run.as_mut().unwrap().phase = RunPhase::Running;
+            confirmed.transcript.turns.push(make_turn(
+                "s-p17b:turn:2",
+                "running",
+                Some(ts + 6_000.0),
+                None,
+            ));
+            let mut confirmed_user = make_item(
+                "u2",
+                "s-p17b:turn:2",
+                TranscriptItemKind::User,
+                "FOLLOWUP17B",
+            );
+            confirmed_user.reconciliation_id = Some("sub-1".to_owned());
+            confirmed.transcript.items.push(confirmed_user);
+            surface.sync(&mut host, &confirmed, &[], ResponsiveWidthMode::Expanded);
+            assert_eq!(
+                surface.mounted_turn_order,
+                vec!["s-p17b:turn:1", "s-p17b:turn:2"],
+                "reduced={reduced_motion}: confirmed turn must swap cleanly with no duplicate"
+            );
+            text.now = t0 + std::time::Duration::from_millis(360);
+            let (m_done, anim_done) = render_frame(&mut host, &mut text, bounds);
+            surface.reconcile_paged_output(&mut host, 96.0);
+            assert!(
+                (m_done.scroll_y - target_y).abs() < 0.5 && !anim_done,
+                "reduced={reduced_motion}: animation must settle at {target_y}, got {} (anim={anim_done})",
+                m_done.scroll_y
+            );
+
+            // 2. Empty session (`seed`) scenario.
+            let mut seed_surface = TranscriptSurface::new();
+            seed_surface.set_show_reasoning(false);
+            let mut seed_host =
+                ContentHost::with_actions(TranscriptSurface::build_content()).expect("seed host");
+            let mut seed_text = ClockTextRenderer {
+                inner: crate::test_support::StubTextRenderer::default(),
+                now: std::time::Duration::ZERO,
+                reduced_motion,
+            };
+            let empty_seed = make_run_snap("s-p17b-seed", RunPhase::Idle, Vec::new());
+            seed_surface.sync(
+                &mut seed_host,
+                &empty_seed,
+                &[],
+                ResponsiveWidthMode::Expanded,
+            );
+            render_frame(&mut seed_host, &mut seed_text, bounds);
+
+            seed_surface.on_user_submit(&mut seed_host);
+            let mut seed_echo = empty_seed.clone();
+            seed_echo
+                .transcript
+                .turns
+                .push(make_turn("echo-turn:seed-1", "running", None, None));
+            let mut seed_user = make_item(
+                "echo-seed",
+                "echo-turn:seed-1",
+                TranscriptItemKind::User,
+                "SEED17B",
+            );
+            seed_user.is_provisional = true;
+            seed_user.is_final = false;
+            seed_user.reconciliation_id = Some("seed-1".to_owned());
+            seed_echo.transcript.items.push(seed_user);
+            seed_surface.sync(
+                &mut seed_host,
+                &seed_echo,
+                &[],
+                ResponsiveWidthMode::Expanded,
+            );
+            render_frame(&mut seed_host, &mut seed_text, bounds);
+            seed_surface.reconcile_paged_output(&mut seed_host, 96.0);
+
+            let mut seed_gap = empty_seed.clone();
+            seed_gap.run.as_mut().unwrap().queue = vec![queue_item("seed-1", "SEED17B")];
+            seed_gap
+                .submissions
+                .push(tekes_agent_presentation::SubmissionState {
+                    id: "seed-1".to_owned(),
+                    destination: empty_seed.selection.as_ref().unwrap().destination.clone(),
+                    resolved_scope: None,
+                    phase: tekes_agent_presentation::SubmissionPhase::Admitted,
+                    operation: "prompt".to_owned(),
+                    message: None,
+                    reconciled: true,
+                });
+            seed_surface.sync(
+                &mut seed_host,
+                &seed_gap,
+                &[],
+                ResponsiveWidthMode::Expanded,
+            );
+            assert_eq!(
+                seed_surface.mounted_turn_order,
+                vec!["echo-turn:seed-1"],
+                "reduced={reduced_motion}: seed echo must remain mounted across run.queue gap"
+            );
+            render_frame(&mut seed_host, &mut seed_text, bounds);
+            assert!(
+                turn_height(&seed_surface, &seed_host, "echo-turn:seed-1").is_some_and(|h| h > 0.0),
+                "reduced={reduced_motion}: seed echo bubble must have positive height"
+            );
+
+            // P17c: single-frame empty running turn (Thinking only, no user/output yet) before
+            // user/message arrives must keep the user bubble mounted alongside Thinking.
+            let mut seed_thinking_only = seed_gap.clone();
+            seed_thinking_only.run.as_mut().unwrap().phase = RunPhase::Running;
+            seed_thinking_only.transcript.turns.push(make_turn(
+                "s-seed:turn:1",
+                "running",
+                Some(ts),
+                None,
+            ));
+            seed_surface.sync(
+                &mut seed_host,
+                &seed_thinking_only,
+                &[],
+                ResponsiveWidthMode::Expanded,
+            );
+            assert_eq!(
+                seed_surface.mounted_turn_order,
+                vec!["echo-turn:seed-1"],
+                "reduced={reduced_motion}: seed bubble must stay mounted on Thinking-only turn/start"
+            );
+            assert!(
+                seed_surface
+                    .mounted_turn_sigs
+                    .get("echo-turn:seed-1")
+                    .is_some_and(
+                        |MountedTurnSig { turn: t, .. }| t.show_thinking && !t.user_text.is_empty()
+                    ),
+                "reduced={reduced_motion}: bridged turn must carry both user text and Thinking"
+            );
+            render_frame(&mut seed_host, &mut seed_text, bounds);
+            assert!(
+                turn_height(&seed_surface, &seed_host, "echo-turn:seed-1").is_some_and(|h| h > 0.0),
+                "reduced={reduced_motion}: bridged seed turn must have positive height"
+            );
+
+            let mut seed_confirmed = empty_seed.clone();
+            seed_confirmed.run.as_mut().unwrap().phase = RunPhase::Running;
+            seed_confirmed.transcript.turns.push(make_turn(
+                "s-seed:turn:1",
+                "running",
+                Some(ts),
+                None,
+            ));
+            let mut sc_user = make_item(
+                "u-seed",
+                "s-seed:turn:1",
+                TranscriptItemKind::User,
+                "SEED17B",
+            );
+            sc_user.reconciliation_id = Some("seed-1".to_owned());
+            seed_confirmed.transcript.items.push(sc_user);
+            seed_surface.sync(
+                &mut seed_host,
+                &seed_confirmed,
+                &[],
+                ResponsiveWidthMode::Expanded,
+            );
+            assert_eq!(
+                seed_surface.mounted_turn_order,
+                vec!["s-seed:turn:1"],
+                "reduced={reduced_motion}: seed confirmed turn must swap cleanly with no duplicate"
+            );
+        }
+    }
+
+    #[test]
+    fn p17b_foreground_echo_gap_guard_clears_on_cancel_failure_switch_and_real_queue() {
+        let make_run_snap = |session_id: &str, phase: RunPhase, queue: Vec<serde_json::Value>| {
+            let scope = RunScope::main("local", session_id);
+            let mut snap = base_snapshot();
+            snap.connection.phase = ConnectionPhase::Connected;
+            snap.selection = Some(tekes_agent_presentation::SelectionToken {
+                destination: tekes_agent_presentation::ComposerDestination::run(scope.clone()),
+                generation: 1,
+            });
+            let can_cancel = matches!(phase, RunPhase::Running);
+            snap.run = Some(tekes_agent_presentation::RunPresentation {
+                scope,
+                connection_epoch: 1,
+                phase,
+                connection: snap.connection.clone(),
+                can_submit: true,
+                can_cancel,
+                can_update_queue: true,
+                actionables: Vec::new(),
+                queue,
+                jobs: Vec::new(),
+                error: None,
+                read_only_reason: None,
+            });
+            snap
+        };
+        let queue_item = |rpc_id: &str, text: &str| {
+            serde_json::json!({
+                "id": "input:99",
+                "placement": "queued",
+                "message": {
+                    "id": "input-99",
+                    "role": "user",
+                    "content": [{ "type": "text", "text": text }],
+                    "source": { "kind": "user", "rpcId": rpc_id }
+                }
+            })
+        };
+        let add_echo = |snap: &mut RunSnapshot, sub_id: &str, body: &str| {
+            let turn_id = format!("echo-turn:{sub_id}");
+            snap.transcript
+                .turns
+                .push(make_turn(&turn_id, "running", None, None));
+            let mut item = make_item(
+                &format!("echo-item:{sub_id}"),
+                &turn_id,
+                TranscriptItemKind::User,
+                body,
+            );
+            item.is_provisional = true;
+            item.is_final = false;
+            item.reconciliation_id = Some(sub_id.to_owned());
+            snap.transcript.items.push(item);
+        };
+        let setup_echo = |session_id: &str, sub_id: &str| {
+            let mut surface = TranscriptSurface::new();
+            let mut host = ContentHost::with_actions(TranscriptSurface::build_content())
+                .expect("transcript host");
+            let base = make_run_snap(session_id, RunPhase::Idle, Vec::new());
+            surface.sync(&mut host, &base, &[], ResponsiveWidthMode::Expanded);
+            surface.on_user_submit(&mut host);
+            let mut echo = base.clone();
+            add_echo(&mut echo, sub_id, "MSG");
+            surface.sync(&mut host, &echo, &[], ResponsiveWidthMode::Expanded);
+            assert_eq!(
+                surface.mounted_turn_order,
+                vec![format!("echo-turn:{sub_id}")]
+            );
+            (surface, host, base)
+        };
+
+        // 1. Queue removal / cancel unmounts immediately.
+        {
+            let (mut surface, mut host, base) = setup_echo("s-cancel", "sub-c");
+            let mut in_queue = base.clone();
+            in_queue.run.as_mut().unwrap().queue = vec![queue_item("sub-c", "MSG")];
+            surface.sync(&mut host, &in_queue, &[], ResponsiveWidthMode::Expanded);
+            assert_eq!(surface.mounted_turn_order, vec!["echo-turn:sub-c"]);
+
+            let mut cleared = base.clone();
+            cleared
+                .submissions
+                .push(tekes_agent_presentation::SubmissionState {
+                    id: "sub-c".to_owned(),
+                    destination: base.selection.as_ref().unwrap().destination.clone(),
+                    resolved_scope: None,
+                    phase: tekes_agent_presentation::SubmissionPhase::Admitted,
+                    operation: "prompt".to_owned(),
+                    message: None,
+                    reconciled: true,
+                });
+            surface.sync(&mut host, &cleared, &[], ResponsiveWidthMode::Expanded);
+            assert!(surface.mounted_turn_order.is_empty());
+        }
+
+        // 2. Submission failure unmounts immediately even while rpcId is in queue.
+        {
+            let (mut surface, mut host, base) = setup_echo("s-fail", "sub-f");
+            let mut failed = base.clone();
+            failed.run.as_mut().unwrap().queue = vec![queue_item("sub-f", "MSG")];
+            failed
+                .submissions
+                .push(tekes_agent_presentation::SubmissionState {
+                    id: "sub-f".to_owned(),
+                    destination: base.selection.as_ref().unwrap().destination.clone(),
+                    resolved_scope: None,
+                    phase: tekes_agent_presentation::SubmissionPhase::Failed,
+                    operation: "prompt".to_owned(),
+                    message: Some("rejected".to_owned()),
+                    reconciled: true,
+                });
+            surface.sync(&mut host, &failed, &[], ResponsiveWidthMode::Expanded);
+            assert!(surface.mounted_turn_order.is_empty());
+        }
+
+        // 3. Mismatched queue rpcId unmounts immediately.
+        {
+            let (mut surface, mut host, base) = setup_echo("s-mismatch", "sub-a");
+            let mut other = base.clone();
+            other.run.as_mut().unwrap().queue = vec![queue_item("other-id", "OTHER")];
+            surface.sync(&mut host, &other, &[], ResponsiveWidthMode::Expanded);
+            assert!(surface.mounted_turn_order.is_empty());
+        }
+
+        // 4. Session switch never bleeds echo turn into session B.
+        {
+            let (mut surface, mut host, _base) = setup_echo("s-a", "sub-sw");
+            let mut session_b =
+                make_run_snap("s-b", RunPhase::Idle, vec![queue_item("sub-sw", "MSG")]);
+            session_b.selection.as_mut().unwrap().generation = 2;
+            surface.sync(&mut host, &session_b, &[], ResponsiveWidthMode::Expanded);
+            assert!(surface.mounted_turn_order.is_empty());
+        }
+
+        // 5. Genuinely queued 2nd request while turn 1 is open/running retires echo immediately.
+        {
+            let mut surface = TranscriptSurface::new();
+            let mut host = ContentHost::with_actions(TranscriptSurface::build_content())
+                .expect("transcript host");
+            let mut running = make_run_snap("s-real-q", RunPhase::Running, Vec::new());
+            running.transcript.turns.push(make_turn(
+                "s-real-q:turn:1",
+                "running",
+                Some(1_000.0),
+                None,
+            ));
+            running.transcript.items.push(make_item(
+                "u1",
+                "s-real-q:turn:1",
+                TranscriptItemKind::User,
+                "FIRST",
+            ));
+            let mut a1 = make_item(
+                "a1",
+                "s-real-q:turn:1",
+                TranscriptItemKind::Assistant,
+                "Working...",
+            );
+            a1.is_provisional = true;
+            a1.is_final = false;
+            running.transcript.items.push(a1);
+            surface.sync(&mut host, &running, &[], ResponsiveWidthMode::Expanded);
+
+            surface.on_user_submit(&mut host);
+            let mut with_echo = running.clone();
+            add_echo(&mut with_echo, "sub-q2", "QUEUED SECOND");
+            surface.sync(&mut host, &with_echo, &[], ResponsiveWidthMode::Expanded);
+            assert_eq!(
+                surface.mounted_turn_order,
+                vec!["s-real-q:turn:1", "echo-turn:sub-q2"]
+            );
+
+            let mut queued_only = running.clone();
+            queued_only.run.as_mut().unwrap().queue = vec![queue_item("sub-q2", "QUEUED SECOND")];
+            surface.sync(&mut host, &queued_only, &[], ResponsiveWidthMode::Expanded);
+            assert_eq!(surface.mounted_turn_order, vec!["s-real-q:turn:1"]);
+        }
+    }
+
+    #[test]
+    fn p18_jump_pill_tracks_real_unrevealed_tail_across_manual_scroll_resize_and_updates() {
+        let make_floating_host = || {
+            let latest_slot = Content::new(
+                TRANSCRIPT_LATEST_SLOT_ID,
+                StackContent::horizontal(0.0, Vec::new()),
+            );
+            let root = Content::new(
+                RUN_CONTAINER_STACK_ID,
+                FloatingOverlayContent::new(
+                    TranscriptSurface::build_content_for_floating_composer(),
+                    latest_slot,
+                    OverlayAnchor::BottomCenter,
+                    Insets::ZERO,
+                ),
+            );
+            ContentHost::with_actions(root).expect("floating transcript host")
+        };
+        let make_long_snapshot = |session_id: &str, count: usize| {
+            let scope = RunScope::main("local", session_id);
+            let mut snap = base_snapshot();
+            snap.connection.phase = ConnectionPhase::Connected;
+            snap.selection = Some(tekes_agent_presentation::SelectionToken {
+                destination: tekes_agent_presentation::ComposerDestination::run(scope),
+                generation: 1,
+            });
+            let ts = 1_797_648_000_000.0;
+            for i in 0..count {
+                let tid = format!("{session_id}:turn:{i}");
+                snap.transcript.turns.push(make_turn(
+                    &tid,
+                    "completed",
+                    Some(ts),
+                    Some(ts + 1_000.0),
+                ));
+                snap.transcript.items.push(make_item(
+                    &format!("u-{session_id}-{i}"),
+                    &tid,
+                    TranscriptItemKind::User,
+                    &format!("prompt {i}"),
+                ));
+                snap.transcript.items.push(make_item(
+                    &format!("a-{session_id}-{i}"),
+                    &tid,
+                    TranscriptItemKind::Assistant,
+                    &format!("reply line {i}\n\nmore detail {i}\n\neven more text {i}"),
+                ));
+            }
+            snap
+        };
+        let render = |surface: &mut TranscriptSurface,
+                      host: &mut ContentHost,
+                      bounds: Rect,
+                      occlusion: f32| {
+            let mut text = crate::test_support::StubTextRenderer::default();
+            surface.sync_floating_composer_occlusion(host, occlusion);
+            host.render(
+                &mut Scene::new(),
+                &mut text,
+                bounds,
+                bounds,
+                tekes_ui_tokens::Theme::LIGHT.into(),
+            )
+            .expect("render");
+            surface.sync_jump_pill(host);
+            host.render(
+                &mut Scene::new(),
+                &mut text,
+                bounds,
+                bounds,
+                tekes_ui_tokens::Theme::LIGHT.into(),
+            )
+            .expect("post-pill render");
+        };
+        let wheel = |host: &mut ContentHost, center: tekes_ui_scene::Point, dy: f32| {
+            let _ = host.event(&ContentEvent::Scroll {
+                position: center,
+                delta: tekes_ui_scene::Point::new(0.0, dy),
+                precise: true,
+                begin: false,
+                end: false,
+                momentum: false,
+                time: 0.0,
+            });
+        };
+        let scroll_to_offset_from_bottom =
+            |host: &mut ContentHost, center: tekes_ui_scene::Point, from_bottom: f32| {
+                let m = host
+                    .get(TRANSCRIPT_SCROLL_ID)
+                    .unwrap()
+                    .component::<ScrollContent>()
+                    .unwrap()
+                    .reading_viewport_metrics()
+                    .unwrap();
+                let real_limit = (m.base_document_height - m.viewport_height).max(0.0);
+                let target = (real_limit - from_bottom).max(0.0);
+                wheel(host, center, target - m.scroll_y);
+            };
+
+        let bounds = Rect::new(0.0, 0.0, 720.0, 420.0);
+        let composer_occlusion = 76.0; // bottom_inset = 76 + 16 = 92pt
+        let mut surface = TranscriptSurface::new();
+        let mut host = make_floating_host();
+        let mut snap = make_long_snapshot("p18-main", 20);
+
+        // 1. Initially following at bottom: pill hidden.
+        surface.sync(&mut host, &snap, &[], ResponsiveWidthMode::Expanded);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        let center = host.get(TRANSCRIPT_SCROLL_ID).unwrap().frame().center();
+        assert_eq!(TranscriptSurface::is_following_latest(&host), Some(true));
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_none());
+
+        // 2. Scroll up 240pt: detached & pill mounted. Focus the pill.
+        wheel(&mut host, center, -240.0);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert_eq!(TranscriptSurface::is_following_latest(&host), Some(false));
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_some());
+        host.focus(Some(TRANSCRIPT_LATEST_BTN_ID), true);
+        assert_eq!(host.focused(), Some(TRANSCRIPT_LATEST_BTN_ID));
+
+        // 3. Manual scroll all the way back to bottom: still detached, pill unmounted, no stale focus.
+        wheel(&mut host, center, 400.0);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert_eq!(TranscriptSurface::is_following_latest(&host), Some(false));
+        assert!(
+            host.get(TRANSCRIPT_LATEST_BTN_ID).is_none(),
+            "manual scroll to bottom must hide jump pill even when following=false"
+        );
+        assert_eq!(
+            host.focused(),
+            None,
+            "unmounting focused jump pill must leave zero stale focus"
+        );
+
+        // 4. Relative-bottom geometry thresholds (matching real screenshots: 0/8/16 hidden, 32/64 shown).
+        for offset in [0.0_f32, 8.0, 16.0] {
+            scroll_to_offset_from_bottom(&mut host, center, offset);
+            render(&mut surface, &mut host, bounds, composer_occlusion);
+            assert!(
+                host.get(TRANSCRIPT_LATEST_BTN_ID).is_none(),
+                "pill must remain hidden at {offset}pt from bottom (action bar visible)"
+            );
+        }
+        for offset in [32.0_f32, 64.0] {
+            scroll_to_offset_from_bottom(&mut host, center, offset);
+            render(&mut surface, &mut host, bounds, composer_occlusion);
+            assert!(
+                host.get(TRANSCRIPT_LATEST_BTN_ID).is_some(),
+                "pill must appear at {offset}pt from bottom (entering fade / behind composer)"
+            );
+        }
+
+        // 5. Return to bottom manually, then scroll up and click pill to restore following.
+        scroll_to_offset_from_bottom(&mut host, center, 0.0);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_none());
+
+        wheel(&mut host, center, -240.0);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_some());
+        let btn_center = host.get(TRANSCRIPT_LATEST_BTN_ID).unwrap().frame().center();
+        pointer_click(&mut host, btn_center);
+        let records = host.drain_action_records();
+        let _ = surface.handle_actions(&mut host, &snap, &records);
+        assert_eq!(TranscriptSurface::is_following_latest(&host), Some(true));
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_none());
+
+        // 6. New content arriving while detached at bottom reveals the pill.
+        wheel(&mut host, center, -240.0);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        scroll_to_offset_from_bottom(&mut host, center, 0.0);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert_eq!(TranscriptSurface::is_following_latest(&host), Some(false));
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_none());
+        snap.transcript.turns.push(make_turn(
+            "p18-main:turn:20",
+            "completed",
+            Some(1_797_648_050_000.0),
+            Some(1_797_648_052_000.0),
+        ));
+        snap.transcript.items.push(make_item(
+            "a-p18-main-20",
+            "p18-main:turn:20",
+            TranscriptItemKind::Assistant,
+            "New arriving answer\n\nline 2\n\nline 3\n\nline 4\n\nline 5",
+        ));
+        surface.sync(&mut host, &snap, &[], ResponsiveWidthMode::Expanded);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert!(
+            host.get(TRANSCRIPT_LATEST_BTN_ID).is_some(),
+            "new content below detached bottom must reveal jump pill"
+        );
+
+        // 7. Resize taller enough to expose the tail automatically unmounts the pill.
+        scroll_to_offset_from_bottom(&mut host, center, 80.0);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_some());
+        render(
+            &mut surface,
+            &mut host,
+            Rect::new(0.0, 0.0, 720.0, 660.0),
+            composer_occlusion,
+        );
+        assert!(
+            host.get(TRANSCRIPT_LATEST_BTN_ID).is_none(),
+            "resizing taller to reveal the tail must hide jump pill"
+        );
+
+        // 8. Session switch from scrolled-up long session A to short session B hides the pill.
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        wheel(&mut host, center, -240.0);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert!(host.get(TRANSCRIPT_LATEST_BTN_ID).is_some());
+        let mut short_snap = make_long_snapshot("p18-short", 1);
+        short_snap.selection.as_mut().unwrap().generation = 2;
+        surface.sync(&mut host, &short_snap, &[], ResponsiveWidthMode::Expanded);
+        render(&mut surface, &mut host, bounds, composer_occlusion);
+        assert!(
+            host.get(TRANSCRIPT_LATEST_BTN_ID).is_none(),
+            "switching to short session must hide jump pill"
+        );
+
+        // 9. Short 1-turn transcript with explicit stop_following() keeps pill hidden.
+        TranscriptSurface::stop_following(&mut host);
+        surface.sync_jump_pill(&mut host);
+        assert!(
+            host.get(TRANSCRIPT_LATEST_BTN_ID).is_none(),
+            "unscrollable short transcript must never mount jump pill"
+        );
+    }
+
+    #[test]
+    fn provider_auth_failed_error_localizes_by_structured_code_not_prose() {
+        let mut structured = make_item(
+            "e-401",
+            "t1",
+            TranscriptItemKind::Error,
+            "Opaque fallback text without status digits",
+        );
+        structured.metadata = serde_json::json!({
+            "classification": "provider_terminal",
+            "errorCode": "provider_auth_failed",
+            "httpStatus": 401,
+        });
+        assert_eq!(
+            display_error_item_text(&structured, crate::AgentLocale::En),
+            "Provider authentication failed (401). Check this provider's API key or credentials and retry."
+        );
+        assert_eq!(
+            display_error_item_text(&structured, crate::AgentLocale::ZhHans),
+            "服务商认证失败（401）。请检查该服务商的 API Key 或凭据后重试。"
+        );
+
+        // Human prose without structured errorCode must NOT trigger localization.
+        let mut prose_only = make_item(
+            "e-prose",
+            "t1",
+            TranscriptItemKind::Error,
+            "Provider authentication failed (401). Check this provider's API key or credentials and retry.",
+        );
+        prose_only.metadata = serde_json::json!({
+            "classification": "provider_terminal",
+        });
+        assert_eq!(
+            display_error_item_text(&prose_only, crate::AgentLocale::ZhHans),
+            "Provider authentication failed (401). Check this provider's API key or credentials and retry."
+        );
+
+        // Wrong classification must NOT trigger 401 localization even with errorCode.
+        for wrong_class in ["transport", "rate_limit", "internal"] {
+            let mut wrong = make_item("e-wrong", "t1", TranscriptItemKind::Error, "Other failure");
+            wrong.metadata = serde_json::json!({
+                "classification": wrong_class,
+                "errorCode": "provider_auth_failed",
+            });
+            assert_eq!(
+                display_error_item_text(&wrong, crate::AgentLocale::ZhHans),
+                "Other failure"
+            );
+        }
+
+        // Generic provider_terminal / 403 / user_stop preserve their original text.
+        for text in [
+            "The provider ended the response with an error.",
+            "The response was stopped by the user.",
+        ] {
+            let mut other = make_item("e-other", "t1", TranscriptItemKind::Error, text);
+            other.metadata = serde_json::json!({
+                "classification": "provider_terminal",
+            });
+            assert_eq!(
+                display_error_item_text(&other, crate::AgentLocale::ZhHans),
+                text
+            );
+        }
     }
 }

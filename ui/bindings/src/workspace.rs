@@ -4590,13 +4590,13 @@ mod tests {
         );
         ws.refresh_all_blocking().unwrap();
 
-        let _list_gate = ep.arm_gate("list:slow-dir");
-        let _search_gate = ep.arm_gate("search:slow-q");
-        let _caps_gate = ep.arm_gate("caps");
-        let _read_gate = ep.arm_gate("read:slow.rs");
-        let _diff_gate = ep.arm_gate("diff_scope:staged");
-        let _path_diff_gate = ep.arm_gate("diff_path:uncached.rs");
-        let _log_gate = ep.arm_gate("git_log");
+        let list_gate = ep.arm_gate("list:slow-dir");
+        let search_gate = ep.arm_gate("search:slow-q");
+        let caps_gate = ep.arm_gate("caps");
+        let read_gate = ep.arm_gate("read:slow.rs");
+        let diff_gate = ep.arm_gate("diff_scope:staged");
+        let path_diff_gate = ep.arm_gate("diff_path:uncached.rs");
+        let log_gate = ep.arm_gate("git_log");
         let commit_gate = ep.arm_gate("commit");
 
         let ws_t = Arc::clone(&ws);
@@ -4629,8 +4629,21 @@ mod tests {
         .join()
         .unwrap();
 
+        // Release all first-batch gates before synchronous refresh so a racing
+        // async task cannot leave `caps` or another gate blocking `refresh_all_blocking`.
+        for gate in [
+            list_gate,
+            search_gate,
+            caps_gate,
+            read_gate,
+            diff_gate,
+            path_diff_gate,
+            log_gate,
+            commit_gate,
+        ] {
+            let _ = gate.send(());
+        }
         // Also test commit busy indicator while commit RPC is paused.
-        let _ = commit_gate.send(());
         ws.refresh_all_blocking().unwrap();
         let commit_gate_2 = ep.arm_gate("commit");
         let ws_c = Arc::clone(&ws);
@@ -4804,9 +4817,19 @@ mod tests {
         ep.push_artifact("doc.rs", "r1", "STALE_V1_BODY");
         ep.push_artifact("doc.rs", "r2", "CURRENT_V2_BODY");
         let ws_a = Arc::clone(&ws);
+        let ep_a = Arc::clone(&ep);
         std::thread::spawn(move || {
             assert!(Handle::try_current().is_err());
             ws_a.reload_artifact_async("doc.rs");
+            // The endpoint assigns payloads in arrival order. Wait for the first
+            // read to claim both v1 and its gate before issuing the fast reload.
+            wait_until("doc.rs v1 blocked", || {
+                ep_a.gates
+                    .lock()
+                    .expect("gates lock")
+                    .get("read:doc.rs")
+                    .is_some_and(VecDeque::is_empty)
+            });
             ws_a.reload_artifact_async("doc.rs");
         })
         .join()
