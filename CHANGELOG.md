@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.1.1 — 2026-12-26
+
+- [#195](https://github.com/TekesApps/TekesAgentKit/issues/195) prevents a new draft from sending a stale reasoning effort to a model whose session catalog exposes no reasoning controls.
+
 ## 1.1.0 — 2026-12-26
 
 - [#195](https://github.com/TekesApps/TekesAgentKit/issues/195) adds Pi 1.11.0 and 1.12.0, DSH 0.3.0-rc.4, 0.3.0-rc.5 and opt-in 0.4.0-alpha.1. The DSH adapter selects authenticated model, child and history routes per version. The independent extensions preserve per-session A2UI authorization. The DSH installer creates a new directory and defaults to rc.4.

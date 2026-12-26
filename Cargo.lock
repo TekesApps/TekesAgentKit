@@ -1435,14 +1435,14 @@ dependencies = [
 
 [[package]]
 name = "tekes-agent-components"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "tekes-agent-presentation",
 ]
 
 [[package]]
 name = "tekes-agent-contract"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "tekes-agent-endpoint-dsh"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "tekes-agent-endpoint-kernel"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "tekes-agent-endpoint-pi"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "tekes-agent-headless"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "tekes-agent-presentation"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "tekes-agent-session"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "tekes-agent-web"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "base64",

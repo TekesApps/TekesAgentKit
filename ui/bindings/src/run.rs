@@ -761,6 +761,7 @@ impl RunSubmissionPreparation {
         if !caps.supports("session.selectModel") || self.model.is_empty() {
             return Ok(false);
         }
+        let mut effort = self.effort_id.as_deref();
         if caps.supports("session.models") {
             let t_q = diag.then(std::time::Instant::now);
             let val = runtime
@@ -770,10 +771,20 @@ impl RunSubmissionPreparation {
                     &format!("verify-model-{}", uuid::Uuid::new_v4()),
                 )
                 .await?;
-            let (_, cur_provider, cur_model, cur_effort) = parse_models_catalog(&val);
+            let (catalog, cur_provider, cur_model, cur_effort) = parse_models_catalog(&val);
+            // A fresh draft can still carry the previous model's effort while
+            // its catalog loads. Never send it to a non-reasoning model.
+            if let Some(entry) = catalog
+                .iter()
+                .find(|m| m.provider == provider && m.id == self.model)
+                && entry.efforts.is_empty()
+                && entry.default_effort.is_none()
+            {
+                effort = None;
+            }
             if cur_provider.as_deref() == Some(provider)
                 && cur_model.as_deref() == Some(self.model.as_str())
-                && cur_effort == self.effort_id
+                && cur_effort.as_deref() == effort
             {
                 if let Some(t_q) = t_q {
                     eprintln!(
@@ -795,7 +806,7 @@ impl RunSubmissionPreparation {
             "provider": provider,
             "model": self.model,
         });
-        if let Some(effort) = &self.effort_id {
+        if let Some(effort) = effort {
             payload["reasoningEffort"] = json!(effort);
         }
         let rpc = format!("select-model-{}", uuid::Uuid::new_v4());
@@ -7504,7 +7515,7 @@ mod tests {
                                 "reasoning": {
                                     "efforts": ["low", "medium", "high"]
                                 }
-                            }]
+                            }, {"id": "plain-chat"}]
                         }]
                     })),
                     "session.selectModel" => {
@@ -7591,6 +7602,24 @@ mod tests {
             state.lock().unwrap().calls,
             vec!["session.models", "approvals.mode"]
         );
+
+        // A new non-reasoning draft must not inherit the prior model's effort.
+        let plain = RunSubmissionPreparation {
+            model: "plain-chat".to_owned(),
+            provider: prep.provider.clone(),
+            effort_id: prep.effort_id.clone(),
+            approval_mode: None,
+        };
+        assert!(
+            rt.block_on(plain.apply_model_if_needed(&session, "s1", false))
+                .unwrap()
+        );
+        {
+            let mut s = state.lock().unwrap();
+            assert_eq!(s.model, "plain-chat");
+            assert_eq!(s.effort, None);
+            s.model = prep.model.clone();
+        }
 
         // 2. External mutation of approval mode & effort on SAME epoch triggers writes.
         {
