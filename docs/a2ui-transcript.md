@@ -62,13 +62,13 @@
 
 ### Pi
 
-由 AgentKit 提供独立扩展，沿 [已有 RPC 启动路径](../crates/endpoint-pi/src/rpc.rs) 显式以 `-e` 加载，保持 `--no-extensions`、控制扩展及用户授权扩展顺序。Pi 1.5.0 的 `before_agent_start` 在本轮向 `event.systemPromptOptions.sections.tekes_a2ui` 写入受控片段，保留其他 sections。每次以当前会话核对，失效时移除自己的贡献。避免替换整个 systemPrompt，检测强制完整提示词、冲突和版本不兼容。验证排队、继续、压缩后与新进程恢复。无钩子运行不得推定已刷新。仅固定能力且独占进程可选 [--append-system-prompt](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md)，两种路径互斥。
+由 AgentKit 提供独立扩展，沿 [已有 RPC 启动路径](../crates/endpoint-pi/src/rpc.rs) 显式以 `-e` 加载，保持 `--no-extensions`、控制扩展及用户授权扩展顺序。Pi 1.5.0、1.11.0、1.12.0 的 `before_agent_start` 在本轮向 `event.systemPromptOptions.sections.tekes_a2ui` 写入受控片段，保留其他 sections。每次以当前会话核对，失效时移除自己的贡献。避免替换整个 systemPrompt，检测强制完整提示词、冲突和版本不兼容。验证排队、继续、压缩后与新进程恢复。无钩子运行不得推定已刷新。仅固定能力且独占进程可选 [--append-system-prompt](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md)，两种路径互斥。
 
 ### DeepSeek DSH
 
 由 AgentKit 维护独立 Cordis 插件，注册 [ctx.systemPrompt.section](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/core/system-prompt/README.md)，使用唯一名称和 `interpolate: false`。组装时以 agent.id 核对当前授权，无 Agent、诊断、过期、未知上下文时贡献空串。0.2.2-rc.1 的 standard 预设内 [dsh-persona](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/preset/persona/README.md) 会遮蔽全局 personaSuffix。minimal 使用 complete，外部 section 不生效。不得暗改预设、替换其工具集或绕过 complete。
 
-托管实例由宿主显式加载插件。外部实例必须由服务持有者提供可信的协商通道，或预置能力固定、可核验的专用预设，在创建时显式选择 agentPreset。仅列出预设名不证明其内容。现有 session.prompt 无任意系统指令参数。不能证明支持时关闭，不篡改用户消息。Pi 和 DSH 使用上游原包，禁止 Fork、改源码、覆盖安装目录或改全局配置。
+托管实例使用 0.2.2-rc.1、0.3.0-rc.4、0.3.0-rc.5 或 0.4.0-alpha.1，由宿主显式加载插件。新版的版本桥接需声明连接认证服务，匿名探测仍拒绝。外部实例必须由服务持有者提供可信的协商通道，或预置能力固定、可核验的专用预设，在创建时显式选择 agentPreset。仅列出预设名不证明其内容。现有 session.prompt 无任意系统指令参数。不能证明支持时关闭，不篡改用户消息。Pi 和 DSH 使用上游原包，禁止 Fork、改源码、覆盖安装目录或改全局配置。
 
 ## Transcript 的收发与恢复
 

@@ -4,7 +4,7 @@ import http from 'node:http';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { registerRuntimeVersionHTTP } from '../index.mjs';
+import apply, { registerRuntimeVersionHTTP } from '../index.mjs';
 async function runtimeFixture(t, value = '0.2.1-rc.2') {
   const root = await mkdtemp(join(tmpdir(), 'agentkit-dsh-probe-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -30,6 +30,28 @@ async function withServer(t, runtimeEntry) {
   t.after(async () => { dispose(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   return `http://127.0.0.1:${server.address().port}/api/agentkit/harness-version`;
 }
+test('the probe waits for split authentication only on hosts that expose it', () => {
+  for (const split of [false, true]) {
+    const routes = [];
+    let onReady;
+    const ctx = {
+      connection: split ? { authentication: {} } : {},
+      webServer: { register(route) { routes.push(route.path); } },
+      effect(start) { start(); },
+      inject(services, start) {
+        if (services.includes('connection.authentication')) onReady = start;
+        else start(this);
+      },
+    };
+    apply(ctx);
+    if (split) {
+      assert.deepEqual(routes, []);
+      onReady(ctx);
+    }
+    assert.deepEqual(routes, ['/api/agentkit/harness-version']);
+  }
+});
+
 test('reports official CLI runtime version only after authentication', async t => {
   const url = await withServer(t, await runtimeFixture(t));
   assert.equal((await fetch(url)).status, 401);

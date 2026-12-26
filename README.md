@@ -25,7 +25,7 @@ Rust 原生 TekesUI 的非必要扩展延后，既有代码和原生专属门禁
 
 `v0.1.0` 保存三个 SEP 与无 UI presentation 的阶段成果；`v0.1.1` 增加公开仓库的 MIT 授权、包元数据和使用文档；`v0.2.0` 冻结任务、子代理、SideChat 与 Summary 的无 UI 状态层；`v0.3.0` 补齐 Pi 子代理与 Native 有界子历史，见 [说明](docs/child-history.md)。API 仍处于早期阶段，crate 尚未发布到 crates.io（`publish = false`）。宿主应固定 tag/完整 commit，升级前检查变更。
 
-以下表格保留早期协议验证版本，不代表本轮完整验收；本轮目标为 Kernel 0.9.22、Pi 1.5.0、DSH 0.2.2-rc.1。
+以下表格保留早期协议验证版本，不代表本轮完整验收；本轮目标为 Kernel 0.9.27、Pi 1.12.0、DSH 0.3.0-rc.4。
 
 | Endpoint | 历史验证版本 | 权威数据路径 |
 |---|---|---|

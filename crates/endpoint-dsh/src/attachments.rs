@@ -4,7 +4,7 @@ use super::*;
 impl DshSessionEndpoint {
     pub(super) async fn read_attachment(&self, payload: Value, rpc_id: &str) -> Result<Value> {
         let session_id = string(&payload, "sessionId")?.to_owned();
-        let modern = self.host.product.version == "0.2.2-rc.1";
+        let modern = self.uses_reference_history();
         let attachment = if modern && payload.get("attachment").is_none() {
             let id = string(&payload, "attachmentId")?;
             Some(

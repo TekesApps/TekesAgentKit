@@ -31,6 +31,12 @@ async function importDshPackage(pkgName) {
   return import(pathToFileURL(join(DSH_PACKAGES_DIR, pkgName, 'lib', 'index.js')).href);
 }
 
+if (process.env.TEKES_DSH_HARNESS_DIR !== undefined && !HAS_LOCAL_DSH) {
+  throw new Error('TEKES_DSH_HARNESS_DIR does not contain the requested DSH installation');
+}
+const appBoot = HAS_LOCAL_DSH ? await importDshPackage('dsh-app-boot') : undefined;
+const runtimeVersion = appBoot?.getDshRuntimeVersion() ?? '(unavailable)';
+
 async function createGrantFixture(t, { deploymentId = 'dep-test-1' } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tekes-dsh-a2ui-node-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -345,8 +351,8 @@ test('preset guard rejects minimal and mismatched expectedPreset, and fails clos
 });
 
 test(
-  'real DSH 0.2.2-rc.1 assembly keeps standard persona, interpolate:false, session isolation, and respects minimal/complete:true',
-  { skip: !HAS_LOCAL_DSH ? 'local DSH 0.2.2-rc.1 runtime not installed' : false },
+  `real DSH ${runtimeVersion} assembly keeps standard persona, interpolate:false, session isolation, and respects minimal/complete:true`,
+  { skip: !HAS_LOCAL_DSH ? 'local DSH runtime not installed' : false },
   async (t) => {
     const { Context } = await importDshPackage('cordis');
     const { SystemPrompt, renderPrompt } = await importDshPackage('dsh-system-prompt');
@@ -374,6 +380,19 @@ test(
     });
 
     const ctx = new Context();
+    // DSH 0.3 assembles the prompt against a projected session. Supply the
+    // upstream services and real session data, keeping the 0.2 fixture intact.
+    let sessionFor = (id, agentPreset) => ({ id, header: { agentPreset } });
+    if (runtimeVersion !== '0.2.2-rc.1') {
+      const { SessionDataService, ArraySessionData } = await importDshPackage('dsh-session-data');
+      const { SessionProjectionRegistry } = await importDshPackage('dsh-session-projection');
+      await ctx.plugin(SessionDataService).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
+      sessionFor = (id, agentPreset) => Object.assign(
+        new ArraySessionData({ header: { agentPreset }, events: [], inheritedEventCount: 0 }, ctx.sessionData),
+        { id },
+      );
+    }
     await ctx.plugin(SystemPrompt, {
       personaPrefix: 'Global prefix',
       personaSuffix: 'GLOBAL_SUFFIX_SHOULD_BE_SHADOWED',
@@ -402,7 +421,7 @@ test(
     activePresets.set(standardScope.ctx, 'standard');
     const standardAgent = Object.assign(standardKey, {
       ctx: standardScope.ctx,
-      session: { id: 'agent-standard', header: { agentPreset: 'standard' } },
+      session: sessionFor('agent-standard', 'standard'),
     });
     await standardScope.ctx.plugin(persona, {
       prefix: 'You are a coding agent powered by the {{model}} model.',
@@ -424,7 +443,7 @@ test(
     activePresets.set(otherScope.ctx, 'standard');
     const otherAgent = Object.assign(otherKey, {
       ctx: otherScope.ctx,
-      session: { id: 'agent-ungranted', header: { agentPreset: 'standard' } },
+      session: sessionFor('agent-ungranted', 'standard'),
     });
     await otherScope.ctx.plugin(persona, {
       prefix: 'You are a coding agent powered by the {{model}} model.',
@@ -450,7 +469,7 @@ test(
     activePresets.set(minimalScope.ctx, 'minimal');
     const minimalAgent = Object.assign(minimalKey, {
       ctx: minimalScope.ctx,
-      session: { id: 'agent-minimal', header: { agentPreset: 'minimal' } },
+      session: sessionFor('agent-minimal', 'minimal'),
     });
     await minimalScope.ctx.plugin(persona, {
       prefix: 'You are a helpful software engineer assistant.',
@@ -472,7 +491,7 @@ test(
     activePresets.set(customScope.ctx, 'custom-complete');
     const customAgent = Object.assign(customKey, {
       ctx: customScope.ctx,
-      session: { id: 'agent-custom-complete', header: { agentPreset: 'custom-complete' } },
+      session: sessionFor('agent-custom-complete', 'custom-complete'),
     });
     await customScope.ctx.plugin(persona, {
       prefix: 'Custom complete prompt.',
@@ -495,14 +514,28 @@ test(
       }),
     );
     assert.ok(!revokedRendered.includes('A2UI literal check'));
+
+    // Reopening the same session uses only the current grant, never a cached section.
+    await writeGrant(grantsDir, 'agent-standard', {
+      grantId: 'grant-2',
+      capabilityGeneration: 'cap-2',
+      instruction: 'Reopened session instruction',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    standardAgent.session = sessionFor('agent-standard', 'standard');
+    const reopened = renderPrompt(await ctx.systemPrompt.assemble({
+      ...assembleContextFor(standardAgent),
+      modelSelection: { provider: 'deepseek', model: 'deepseek-chat' },
+    }));
+    assert.ok(reopened.includes('Reopened session instruction'));
+    assert.ok(!reopened.includes('A2UI literal check'));
   },
 );
 
 test(
-  'real DSH 0.2.2-rc.1 loadOverlayPatches parses the ManagedLocal patch YAML and validates manifest compatibility',
-  { skip: !HAS_LOCAL_DSH ? 'local DSH 0.2.2-rc.1 runtime not installed' : false },
+  `real DSH ${runtimeVersion} loadOverlayPatches parses the ManagedLocal patch YAML and validates manifest compatibility`,
+  { skip: !HAS_LOCAL_DSH ? 'local DSH runtime not installed' : false },
   async (t) => {
-    const appBoot = await importDshPackage('dsh-app-boot');
     const { root, grantsDir } = await createGrantFixture(t);
     const patchPath = join(root, 'a2ui.patch.yml');
     const patchYaml =
@@ -532,9 +565,7 @@ test(
     });
 
     const manifest = JSON.parse(await readFile(join(PLUGIN_DIR, 'package.json'), 'utf8'));
-    assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-system-prompt'], '0.2.2-rc.1');
-    if (typeof appBoot.evaluatePluginCompatibility === 'function') {
-      assert.equal(appBoot.evaluatePluginCompatibility(manifest, {}), undefined);
-    }
+    assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-system-prompt'], '0.2.2-rc.1 || 0.3.0-rc.4 || 0.3.0-rc.5 || 0.4.0-alpha.1');
+    assert.equal(appBoot.evaluatePluginCompatibility(manifest), undefined);
   },
 );

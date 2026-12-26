@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the three separate endpoints with owned temporary state and synthetic local providers."""
-import contextlib
+import contextlib, sys
 import argparse, base64, zlib, shutil, uuid, http.server, json, os, re, select, signal, struct, subprocess, tempfile, threading, time, urllib.request, urllib.parse
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent.parent
@@ -97,7 +97,9 @@ def execute(config):
     execution_count+=1
     receipt=args.evidence_dir/f'consumer-{execution_count:03}' if args.evidence_dir else None
     if receipt:receipt.with_suffix('.input.json').write_text(json.dumps(config))
-    result=subprocess.run([str(headless)],input=json.dumps(config),text=True,capture_output=True,timeout=120)
+    # A local DSH image turn can wait for both native libraries on macOS.
+    deadline=240 if config['kind']=='dsh' and sys.platform=='darwin' else 120
+    result=subprocess.run([str(headless)],input=json.dumps(config),text=True,capture_output=True,timeout=deadline)
     if receipt:
         receipt.with_suffix('.stdout').write_text(result.stdout)
         receipt.with_suffix('.stderr').write_text(result.stderr)
@@ -337,6 +339,12 @@ try:
                     match=re.search(r'dsh web: (http[^\s]+)',line)
                     if match:launch=match.group(1);break
                 if not launch:raise AssertionError('DSH did not become ready: '+''.join(lines)[-5000:])
+                # Drain the web server for the rest of its lifetime. A full pipe can
+                # otherwise block session RPCs long after the one-time login.
+                def drain(stream):
+                    for _ in stream:
+                        pass
+                threading.Thread(target=drain,args=(process.stdout,),daemon=True).start()
                 # Do not follow redirects when exchanging the per-launch token for an authenticated cookie.
                 class NoRedirect(urllib.request.HTTPRedirectHandler):
                     def redirect_request(self,*_):return None
@@ -423,16 +431,36 @@ try:
                 assert before['has_more_before'] and len(after['entries'])>len(before['entries']),'history page did not extend window'
                 assert after['history_through_sequence']==before['history_through_sequence'],'history cut moved during paging'
                 print('DSH_FROZEN_HISTORY_LIVE_OK version='+version)
-                if version in ('0.2.1-rc.2','0.2.2-rc.1'):
+                if version in ('0.2.1-rc.2','0.2.2-rc.1','0.3.0-rc.4','0.3.0-rc.5','0.4.0-alpha.1'):
                     child=cwd/'child';child.mkdir()
                     directory=[{'op':'create','cwd':str(cwd),'saveAs':'directory'},{'op':'call','sessionId':'directory','method':'session.selectModel','args':{'provider':'endpoint-test','model':'endpoint-test'}},{'op':'open','sessionId':'directory'},
                         {'op':'call','sessionId':'directory','method':'session.prompt','rpcId':'directory-1','args':{'mode':'queue','content':[{'type':'text','text':'ENDPOINT_CHANGE_DIRECTORY='+str(child)}]}},
                         {'op':'waitSettled','sessionId':'directory'},{'op':'call','sessionId':'directory','method':'session.locator'},{'op':'reconnect'},{'op':'snapshot'}]
                     result=execute(dict(config,commands=directory))
                     locator=next(row['result'] for row in result if row.get('op')=='call' and isinstance(row.get('result'),dict) and 'historySource' in row['result'])
-                    assert Path(locator['cwd']).resolve()==cwd.resolve() and Path(locator['workingDirectory']).resolve()==child.resolve(),locator
-                    assert 'working-directory/change' in json.dumps(result[-1]),'new required event lost'
-                    print('DSH_WORKING_DIRECTORY_LIVE_OK original root + current directory + reconnect')
+                    assert Path(locator['cwd']).resolve()==cwd.resolve(),locator
+                    if version in ('0.2.1-rc.2','0.2.2-rc.1'):
+                        assert Path(locator['workingDirectory']).resolve()==child.resolve(),locator
+                        assert 'working-directory/change' in json.dumps(result[-1]),'new required event lost'
+                        print('DSH_WORKING_DIRECTORY_LIVE_OK original root + current directory + reconnect')
+                    else:
+                        # In 0.3+ the host owns the boundary. A model cannot move it.
+                        session=result[-1]['result']['sessions'][locator['address']['session_id']]
+                        events=[entry['event'] for entry in session['entries'].values()]
+                        assert any(e['type']=='tool/call' and e['data'].get('callId')=='directory-call'
+                                   and e['data'].get('name')=='working_directory' for e in events)
+                        assert any(e['type']=='tool/result' and e['data']['message'].get('toolCallId')=='directory-call'
+                                   and e['data'].get('error',{}).get('code')=='UNKNOWN_TOOL' for e in events)
+                        assert not any(e['type']=='workspace-root/change' for e in events)
+                        assert Path(locator['workingDirectory']).resolve()==cwd.resolve(),locator
+                        assert Path(session['projections']['workingDirectory']['value']).resolve()==cwd.resolve()
+                        selected=execute(dict(config,commands=[
+                            {'op':'create','cwd':str(child),'saveAs':'selected'},
+                            {'op':'open','sessionId':'selected'},
+                            {'op':'call','sessionId':'selected','method':'session.locator'}]))
+                        assert all(Path(selected[-1]['result'][key]).resolve()==child.resolve()
+                                   for key in ('cwd','workingDirectory'))
+                        print('DSH_WORKING_DIRECTORY_LIVE_OK refused model change + reconnect + host-selected root')
                 if args.web_http_config:
                     if not args.web_http_script:raise ValueError('web HTTP config requires script')
                     web=json.loads(args.web_http_config.read_text())

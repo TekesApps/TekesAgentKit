@@ -1,4 +1,4 @@
-//! Opt-in Pi 1.5.0 A2UI system-prompt section injection via explicit `-e` extension.
+//! Opt-in Pi 1.5+ A2UI system-prompt section injection via explicit `-e` extension.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -514,16 +514,10 @@ mod tests {
     use super::*;
 
     fn test_config(root: &Path) -> crate::PiConfiguration {
-        crate::PiConfiguration {
-            identity: "pi-test".into(),
-            executable: PathBuf::from("/bin/false"),
-            arguments: Vec::new(),
-            environment: BTreeMap::new(),
-            data_root: root.to_path_buf(),
-            extensions: Vec::new(),
-            session_roots: Vec::new(),
-            supported_versions: ["1.3.0".into(), "1.4.0".into(), "1.5.0".into()].into(),
-        }
+        let mut config =
+            crate::PiConfiguration::new(PathBuf::from("/bin/false"), root.to_path_buf());
+        config.identity = "pi-test".into();
+        config
     }
 
     fn test_row(root: &Path, id: &str) -> crate::Row {
@@ -579,9 +573,17 @@ mod tests {
         old_ver_cfg.supported_versions = BTreeSet::from(["1.3.0".into(), "1.4.0".into()]);
         assert!(ConfiguredA2ui::new(&old_ver_cfg, "valid prompt").is_err());
 
+        for version in ["1.5.0", "1.11.0", "1.12.0"] {
+            let mut config = test_config(&root);
+            assert!(config.supported_versions.contains(version));
+            config.supported_versions = BTreeSet::from([version.to_owned()]);
+            assert!(ConfiguredA2ui::new(&config, "valid prompt").is_ok());
+        }
+
         assert!(!version_supports_sections("1.3.0"));
         assert!(!version_supports_sections("1.4.0"));
         assert!(!version_supports_sections("1.5.0-beta.1"));
+        assert!(!version_supports_sections("1.12.0-rc.1"));
         assert!(!version_supports_sections("1.5"));
         assert!(version_supports_sections("1.5.0"));
         assert!(version_supports_sections("1.5.1"));
@@ -750,6 +752,18 @@ mod tests {
             raw_regranted["generation"].as_str(),
             Some(prev_gen.as_str())
         );
+
+        for version in ["1.11.0", "1.12.0"] {
+            connector.context.a2ui.record_runtime_version(version);
+            assert!(
+                connector
+                    .context
+                    .a2ui
+                    .launch_for_session(&row)
+                    .unwrap()
+                    .is_some()
+            );
+        }
 
         // Incompatible runtime revokes active grants and rejects new ones.
         connector.context.a2ui.record_runtime_version("1.4.0");

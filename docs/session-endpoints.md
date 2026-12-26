@@ -6,15 +6,23 @@ Native HTTP and WebSocket requests connect directly to the explicitly configured
 
 日期：2026-10-17。改动只在 TekesAgentKit；ClientKit、Tekes、Kernel、Pi、DSH 作为只读来源和运行时。
 
-## 当前共享交付边界（2026-11-09）
+## 当前共享交付边界（2026-12-26）
 
-当前候选目标为 Kernel 0.9.22、Pi 1.5.0、DSH 0.2.2-rc.1。ClientKit 计划退役，不属于这条交付链；旧版本和历史行为参照不构成当前依赖或验收门槛。AgentKit 统一公共接口与状态，WebUI 和未来 Native App 消费它们；各 adapter 优先使用各自 Harness 的公开能力。
+当前候选目标为 Kernel 0.9.27、Pi 1.12.0、DSH 0.3.0-rc.4。ClientKit 计划退役，不属于这条交付链；旧版本和历史行为参照不构成当前依赖或验收门槛。AgentKit 统一公共接口与状态，WebUI 和未来 Native App 消费它们；各 adapter 优先使用各自 Harness 的公开能力。
 
 DSH 现有 `workspaceFiles/list/read/readBytes/stat/changes` 是真正的公开 Remote，绑定 `workspaceFileScopeId = sessionId`，由 DSH 从该会话 header 确定工作区与读权限。外部 UI 不传 root，也不把 DSH 的绝对路径转换成本机路径。共享文件面板使用独立 Harness 来源；失败不能自动转到本地同名路径。
 
 Pi stock RPC 没有专用文件/Git方法。公开 Bash RPC 与 SDK 文件工具并不等于现成 typed 文件服务。现有 Pi 受限本地文件读取和独立 WorkspaceService 都明确属于宿主 authority。文件写入和 Git 管理仅使用显式注册的宿主工作区及 grants，不宣称是三端各自实现。DSH 的每轮 changes.summary/diff 是另一个有生命周期限制的特有能力，不等于当前 Git status/branch/commit/push。
 
 新增共享控制面见 [host-controls.md](host-controls.md)。本轮源码、完整兼容检查和真实浏览器证据需保持各自精确身份，下面历史验收不升级为新版本结论。
+
+### Pi 和 DSH 运行时升级（2026-12-26）
+
+仅扩展已核对的版本集合，未知版本仍在连接前拒绝。Pi 1.3.0、1.4.0 保留普通会话，1.5.0、1.11.0、1.12.0 可在显式授权后加载 A2UI。以实际探测结果判定能力，升级运行时不会给其他会话授权。
+
+DSH 0.3.0-rc.4（安装脚本默认）、0.3.0-rc.5 和 0.4.0-alpha.1（显式选择）保留 0.2.2-rc.1 的显式激活与附件引用语义。根据已认证探针的版本选择模型目录和子 Agent 路由。新版使用 `models/catalog` 和 `subagents/interruptByUser`，向新版发送仅含子会话标识的中断请求前仍须验证其父子关系和当前可操作性。旧版本保留原路由。不在操作失败后重试另一条写路由。官方托管环境由宿主选择，Node 需符合上游 `^24.22.3 || >=26.13.1`。安装脚本只创建新目录。
+
+从 0.3 起，模型不能通过 `working_directory` 改变宿主选定的目录。0.4.0-alpha.1 从 `session/events` 分页，核对冻结游标，保留环境增量。旧版继续走 `session/page`。新增事件只记录原始信息，不产生授权。macOS 上 127.0.0.1 和 [::1] 的默认超时为 150 秒，容纳首次加载 sharp 与 libvips 两个原生库的等待。其他地址仍为 30 秒，调用方可显式指定。
 
 ## 契约与路由
 
@@ -39,9 +47,9 @@ SessionRuntime actor 继续接收；重开复用其内存投影。权威终态�
 
 | 能力 | Native | Pi | DSH |
 |---|---|---|---|
-| [A2UI 1.0 可选指令](a2ui-transcript.md)（2026-12-25 隔离候选） | 0.9.26 本机托管，显式 Coding 经 preset 预检 | 1.5.0，前台会话授权与显式扩展 | 0.2.2-rc.1，Managed Local 的独立 Cordis 插件。外部实例默认关闭 |
+| [A2UI 1.0 可选指令](a2ui-transcript.md)（2026-12-25 隔离候选） | 0.9.26 本机托管，显式 Coding 经 preset 预检 | 1.5.0、1.11.0、1.12.0，前台会话授权与显式扩展 | 0.2.2-rc.1、0.3.0-rc.4、0.3.0-rc.5、0.4.0-alpha.1，Managed Local 的独立 Cordis 插件。外部实例默认关闭 |
 | 生命周期 | 显式 URL / bearer，host 启动 Kernel | 显式可执行文件/参数/env，每会话一个 stdio 子进程 | 显式 URL / cookie 或 header，host 启动 DSH |
-| 版本证据 | v4 host description | CLI `--version`，只接受配置允许版本 | `/api/tekes/harness-version` 官方 runtime version probe |
+| 版本证据 | v4 host description | CLI `--version`，只接受配置允许版本 | `/api/agentkit/harness-version` 官方 runtime version probe |
 | 会话 inventory/control | 权威原生流 | 宿主指针 inventory；原生 state 保存在 conversation；共享 control 基线为空 | `$events` + 分页 list；session/control |
 | 创建与模型 | 原生 unary | 显式 cwd；原生 model catalog / set_model | session/create；session/modelCatalog、模型选择 |
 | Prompt/取消 | 原生 unary / rpcId | text/image/file、持久化 queue/steer、abort | session/prompt、cancel |

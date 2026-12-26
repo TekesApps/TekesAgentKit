@@ -246,12 +246,30 @@ mod tests {
     use super::*;
     #[test]
     fn new_log_only_events_and_plugin_records_survive_without_fake_surface_changes() {
-        for kind in ["working-directory/change", "job/registered", "job/settled"] {
-            let raw = json!({"type":"event","event":{"type":kind,"seq":2,"time":1,"data":{"opaque":"preserved"}}});
-            let entries = decode_records(&[raw]).unwrap();
+        for (kind, data) in [
+            ("working-directory/change", json!({"cwd":"/legacy"})),
+            ("job/registered", json!({"opaque":"preserved"})),
+            ("job/settled", json!({"opaque":"preserved"})),
+            (
+                "action-cards/decision",
+                json!({"cardId":"c","action":"export","phase":"dismissed","data":{"note":"later"}}),
+            ),
+            ("team/mode", json!({"enabled":true})),
+            (
+                "workspace-root/change",
+                json!({"cwd":"/local","host":{"id":"remote","cwd":"/other"}}),
+            ),
+            ("environment/change", json!({"id":"env"})),
+        ] {
+            let mut raw =
+                json!({"type":"event","event":{"type":kind,"seq":2,"time":1,"data":data}});
+            let entries = decode_records(std::slice::from_ref(&raw)).unwrap();
             assert_eq!(entries[0].event.kind, kind);
-            assert_eq!(entries[0].event.data["opaque"], "preserved");
+            assert_eq!(entries[0].event.data, data);
             assert_eq!(entries[0].event.ignorable, None);
+            assert!(entries[0].view.is_none());
+            raw["event"]["surfaceOp"] = json!("append");
+            assert!(decode_records(&[raw]).is_err());
         }
         let plugin = json!({"type":"event","event":{"type":"plugin:sample/state","seq":3,"time":1,"ignorable":true,"data":{"counter":4}}});
         assert_eq!(

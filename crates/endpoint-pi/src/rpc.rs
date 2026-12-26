@@ -408,22 +408,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_rpc_binds_its_owned_permission_file_over_global_environment() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = std::env::temp_dir().join(format!("agentkit-rpc-env-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&root).await.unwrap();
-        let executable = root.join("fake-pi");
-        tokio::fs::write(
-            &executable,
-            "#!/bin/sh\nprintf '%s' \"$AGENTKIT_PERMISSION_FILE\" > \"$AGENTKIT_CAPTURE\"\nexec /bin/sleep 5\n",
-        )
-        .await
-        .unwrap();
-        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&executable, permissions).unwrap();
-
-        let mut config = PiConfiguration::new(executable, root.join("data"));
+        // Run the system shell directly so macOS never needs to assess a
+        // newly written executable before recording the launch arguments.
+        let mut config = PiConfiguration::new("/bin/sh".into(), root.join("data"));
+        config.arguments = vec!["-c".into(), "printf '%s' \"$AGENTKIT_PERMISSION_FILE\" > \"$AGENTKIT_CAPTURE\"\nexec /bin/sleep 5\n".into(), "fake-pi".into()];
         config.environment.insert(
             "AGENTKIT_PERMISSION_FILE".into(),
             "/global/override.json".into(),
@@ -789,26 +779,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a2ui_launch_orders_extensions_strips_ambient_env_and_rejects_no_session() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = std::env::temp_dir().join(format!("agentkit-rpc-a2ui-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&root).await.unwrap();
-        let executable = root.join("fake-pi");
-        tokio::fs::write(
-            &executable,
-            "#!/bin/sh\n{\nprintf 'ARGS=%s\\n' \"$*\"\nprintf 'BINDING=%s\\n' \"$AGENTKIT_A2UI_BINDING_FILE\"\nprintf 'TOKEN_SET=%s\\n' \"${AGENTKIT_A2UI_TOKEN:+yes}\"\nprintf 'CONTROL_SET=%s\\n' \"${AGENTKIT_CONTROL_TOKEN:+yes}\"\n} > \"$AGENTKIT_CAPTURE\"\nexec /bin/sleep 5\n",
-        )
-        .await
-        .unwrap();
-        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&executable, permissions).unwrap();
-
         let capture = root.join("captured.txt");
         let user_ext = root.join("user-ext.mjs");
         let a2ui_ext = root.join("data/agentkit-a2ui.mjs");
         let binding_file = root.join("data/a2ui-runtime/s1.json");
-        let mut config = PiConfiguration::new(executable, root.join("data"));
+        // Run the system shell directly so macOS never needs to assess a
+        // newly written executable before recording the launch arguments.
+        let mut config = PiConfiguration::new("/bin/sh".into(), root.join("data"));
+        config.arguments = vec!["-c".into(), "{\nprintf 'ARGS=%s\\n' \"$*\"\nprintf 'BINDING=%s\\n' \"$AGENTKIT_A2UI_BINDING_FILE\"\nprintf 'TOKEN_SET=%s\\n' \"${AGENTKIT_A2UI_TOKEN:+yes}\"\nprintf 'CONTROL_SET=%s\\n' \"${AGENTKIT_CONTROL_TOKEN:+yes}\"\n} > \"$AGENTKIT_CAPTURE\"\nexec /bin/sleep 5\n".into(), "fake-pi".into()];
         config.extensions.push(user_ext.clone());
         config.environment.insert(
             "AGENTKIT_A2UI_BINDING_FILE".into(),

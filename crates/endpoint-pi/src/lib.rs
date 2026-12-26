@@ -1,4 +1,4 @@
-//! Pi 1.3/1.4 native stdio RPC adapter. Native session-tree records never masquerade as journal events.
+//! Pi native stdio RPC adapter. Native session-tree records never masquerade as journal events.
 pub mod a2ui;
 mod attachments;
 mod extensions;
@@ -30,6 +30,9 @@ use tokio::{
     sync::{Mutex, broadcast},
 };
 
+/// Original Pi releases exercised with the stdio RPC and control extensions.
+pub const PI_SUPPORTED_VERSIONS: &[&str] = &["1.3.0", "1.4.0", "1.5.0", "1.11.0", "1.12.0"];
+
 #[derive(Clone)]
 pub struct PiConfiguration {
     pub identity: String,
@@ -52,7 +55,10 @@ impl PiConfiguration {
             data_root,
             extensions: Vec::new(),
             session_roots: Vec::new(),
-            supported_versions: ["1.3.0".into(), "1.4.0".into(), "1.5.0".into()].into(),
+            supported_versions: PI_SUPPORTED_VERSIONS
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect(),
         }
     }
 }
