@@ -4817,9 +4817,19 @@ mod tests {
         ep.push_artifact("doc.rs", "r1", "STALE_V1_BODY");
         ep.push_artifact("doc.rs", "r2", "CURRENT_V2_BODY");
         let ws_a = Arc::clone(&ws);
+        let ep_a = Arc::clone(&ep);
         std::thread::spawn(move || {
             assert!(Handle::try_current().is_err());
             ws_a.reload_artifact_async("doc.rs");
+            // The endpoint assigns payloads in arrival order. Wait for the first
+            // read to claim both v1 and its gate before issuing the fast reload.
+            wait_until("doc.rs v1 blocked", || {
+                ep_a.gates
+                    .lock()
+                    .expect("gates lock")
+                    .get("read:doc.rs")
+                    .is_some_and(VecDeque::is_empty)
+            });
             ws_a.reload_artifact_async("doc.rs");
         })
         .join()
