@@ -323,7 +323,14 @@ mod tests {
     #[test]
     fn exact_versions_require_official_evidence() {
         let config = DshConfiguration::new("dsh", "http://localhost:1/").unwrap();
-        for version in ["0.2.0-rc.2", "0.2.1-rc.2", "0.2.2-rc.1"] {
+        for version in [
+            "0.2.0-rc.2",
+            "0.2.1-rc.2",
+            "0.2.2-rc.1",
+            "0.3.0-rc.4",
+            "0.3.0-rc.5",
+            "0.4.0-alpha.1",
+        ] {
             let evidence = json!({"product":"@deepseek-ai/dsh","source":"@deepseek-ai/dsh-app-boot#getDshRuntimeVersion","version":version});
             assert_eq!(
                 version_evidence(&evidence, &config.supported_versions).unwrap(),
@@ -333,6 +340,10 @@ mod tests {
         for (version, source) in [
             (
                 "0.2.1-rc.3",
+                "@deepseek-ai/dsh-app-boot#getDshRuntimeVersion",
+            ),
+            (
+                "0.4.0-alpha.2",
                 "@deepseek-ai/dsh-app-boot#getDshRuntimeVersion",
             ),
             ("0.2.1-rc.2", "caller supplied"),

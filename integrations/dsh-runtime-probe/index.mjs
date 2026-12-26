@@ -17,6 +17,10 @@ export function registerRuntimeVersionHTTP(ctx, { runtimeEntry = process.argv[1]
 }
 export default function apply(ctx) {
   ctx.inject(['connection', 'webServer'], host => {
-    host.effect(() => registerRuntimeVersionHTTP(host));
+    // DSH 0.3 moved admission into a separate Cordis service. Inject it
+    // before calling admit(); 0.2 hosts only provide connection itself.
+    const mount = owner => { owner.effect(() => registerRuntimeVersionHTTP(owner)); };
+    if ('authentication' in host.connection) host.inject(['connection.authentication'], mount);
+    else mount(host);
   });
 }

@@ -6,17 +6,33 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import urllib.request
+import sys
+import tempfile
 
+MODERN = ('0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.1')
 parser = argparse.ArgumentParser()
-parser.add_argument('--version', default='0.2.1-rc.2', choices=['0.2.1-rc.2'])
+parser.add_argument('--version', default='0.3.0-rc.4',
+                    choices=['0.2.1-rc.2', '0.2.2-rc.1', *MODERN])
 parser.add_argument('--node-root', type=Path, required=True)
 parser.add_argument('--destination', type=Path, required=True)
 args = parser.parse_args()
 node_root = args.node_root.resolve(strict=True)
 node = node_root / 'bin/node'
 npm = (node_root / 'bin/npm').resolve(strict=True)
-assert node.is_file(), 'explicit Node runtime required'
+node_version = subprocess.check_output([str(node), '--version'], text=True).strip()
+if args.version in MODERN:
+    # Match the exact release's engines.node before creating any installation.
+    parts = node_version.removeprefix('v').split('.')
+    if len(parts) != 3 or not all(part.isdecimal() for part in parts):
+        parser.error(f'expected a stable Node release, got {node_version}')
+    version = tuple(map(int, parts))
+    if not ((24, 22, 3) <= version < (25, 0, 0) or version >= (26, 13, 1)):
+        parser.error(f'DSH {args.version} requires Node ^24.22.3 or >=26.13.1, got {node_version}')
+env = dict(os.environ, PATH=str(node_root / 'bin') + os.pathsep + os.environ.get('PATH', ''))
+registry = '--registry=https://registry.npmjs.org'
+metadata = json.loads(subprocess.check_output(
+    [str(node), str(npm), 'view', f'@deepseek-ai/dsh@{args.version}', 'dist', '--json', registry],
+    env=env, timeout=60))
 root = args.destination.absolute()
 root.mkdir(parents=True, exist_ok=False)
 (root / 'node').symlink_to(node_root, target_is_directory=True)
@@ -24,18 +40,29 @@ root.mkdir(parents=True, exist_ok=False)
     'name': 'agentkit-dsh-runtime', 'private': True,
     'dependencies': {'@deepseek-ai/dsh': args.version},
 }, indent=2) + '\n')
-metadata = json.load(urllib.request.urlopen(
-    'https://registry.npmjs.org/@deepseek-ai%2fdsh/' + args.version, timeout=30))
-env = dict(os.environ, PATH=str(node_root / 'bin') + os.pathsep + os.environ.get('PATH', ''))
-subprocess.run([str(node), str(npm), 'install', '--no-audit', '--no-fund', '--save-exact'], cwd=root, env=env, check=True)
+subprocess.run([str(node), str(npm), 'install', registry, '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact'], cwd=root, env=env, check=True)
 installed = json.loads((root / 'node_modules/@deepseek-ai/dsh/package.json').read_text())
-assert installed['version'] == args.version
+if installed['version'] != args.version:
+    raise RuntimeError('installed DSH version differs from the requested version')
 lock = (root / 'package-lock.json').read_bytes()
-assert json.loads(lock)['packages']['node_modules/@deepseek-ai/dsh']['integrity'] == metadata['dist']['integrity']
+if json.loads(lock)['packages']['node_modules/@deepseek-ai/dsh']['integrity'] != metadata['integrity']:
+    raise RuntimeError('installed DSH integrity differs from the registry')
+if sys.platform == 'darwin' and args.version in MODERN:
+    # Both addons are lazy. Check the installation before the first user
+    # mutation can stall in dyld while acquiring a session lock or decoding an image.
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run([str(node), '--input-type=module', '-e', """
+            import { open } from 'node:fs/promises';
+            import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock';
+            import sharp from 'sharp';
+            const file = await open(process.argv[1], 'wx', 0o600);
+            try { await tryLockExclusive(file.fd); } finally { await file.close(); }
+            await sharp({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer();
+        """, str(Path(tmp) / 'session.lock')], cwd=root, env=env, check=True, timeout=300)
 evidence = {
     'package': '@deepseek-ai/dsh', 'version': args.version,
-    'dist': metadata['dist'],
-    'node': subprocess.check_output([str(node), '--version'], text=True).strip(),
+    'dist': metadata,
+    'node': node_version,
     'nodeRoot': str(node_root),
     'packageLockSha256': hashlib.sha256(lock).hexdigest(),
 }

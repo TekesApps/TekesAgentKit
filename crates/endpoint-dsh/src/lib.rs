@@ -19,6 +19,27 @@ use std::{
 };
 use tekes_agent_contract::*;
 use tokio::sync::{Mutex, broadcast};
+
+const DSH_022: &str = "0.2.2-rc.1";
+const DSH_030_RC4: &str = "0.3.0-rc.4";
+const DSH_030_RC5: &str = "0.3.0-rc.5";
+const DSH_040_ALPHA1: &str = "0.4.0-alpha.1";
+
+/// Exact authenticated endpoints supported by the adapter. Installation
+/// policy is separate: 0.2.0-rc.2 is accepted for external hosts only.
+pub const DSH_SUPPORTED_VERSIONS: &[&str] = &[
+    "0.2.0-rc.2",
+    "0.2.1-rc.2",
+    DSH_022,
+    DSH_030_RC4,
+    DSH_030_RC5,
+    DSH_040_ALPHA1,
+];
+
+// These native 0.2 calls are authorized by the parent. Never expose the
+// child-only 0.3 wire calls as unguarded public pass-throughs.
+const PARENT_ROUTES: [&str; 2] = ["subagents/interruptByParent", "subagents/prompt"];
+
 #[derive(Clone)]
 pub struct DshConfiguration {
     pub identity: String,
@@ -43,17 +64,21 @@ impl DshConfiguration {
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
         }
+        // First use can block a local macOS host in dyld for up to a minute
+        // per native library. An image prompt loads both sharp and libvips.
+        // Wait for the original request rather than retrying a mutation.
+        let local_macos =
+            cfg!(target_os = "macos") && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
         Ok(Self {
             identity: identity.into(),
             base_url: url,
             authorization: None,
-            supported_versions: [
-                "0.2.0-rc.2".into(),
-                "0.2.1-rc.2".into(),
-                "0.2.2-rc.1".into(),
-            ]
-            .into(),
-            timeout: Duration::from_secs(30),
+            supported_versions: DSH_SUPPORTED_VERSIONS
+                .iter()
+                .copied()
+                .map(String::from)
+                .collect(),
+            timeout: Duration::from_secs(if local_macos { 150 } else { 30 }),
         })
     }
 }
@@ -145,6 +170,7 @@ struct FollowState {
     remote: Arc<Remote>,
     raw: FrameStream,
     target: StreamTarget,
+    workspace_environments: bool,
     generation: String,
     client: Option<String>,
     began: bool,
@@ -186,6 +212,17 @@ impl FollowState {
                         let mut frame = value;
                         frame["generation"] = json!(generation);
                         frame
+                    }
+                    // The 0.4 feed also publishes separate environment records.
+                    // Workspace path changes arrive in their own upsert. Environment
+                    // IDs are not workspace IDs and grant no extra filesystem access.
+                    "environment" if self.workspace_environments => {
+                        string(&value["environment"], "environmentId")?;
+                        return Ok(());
+                    }
+                    "environmentRemoved" if self.workspace_environments => {
+                        string(&value, "environmentId")?;
+                        return Ok(());
                     }
                     _ => return Err(Error::Protocol("unknown workspace frame".into())),
                 };
@@ -457,6 +494,9 @@ impl SessionEndpoint for DshSessionEndpoint {
                 .chain(extensions::DIRECT_ROUTES)
                 .map(|s| (*s).into()),
         );
+        if !self.uses_child_scoped_rpc() {
+            caps.methods.extend(PARENT_ROUTES.map(String::from));
+        }
         caps.supports_archive_session = true;
         caps.supports_unarchive_session = true;
         caps.can_fork_completed_turn = true;
@@ -505,7 +545,7 @@ impl SessionEndpoint for DshSessionEndpoint {
                 let mut request = json!({"address":self.history_address(&session.session_id).await?,"maxMessages":max_messages,"assistantStream":true});
                 // Explicit user-open preserves the official client's cold-Agent
                 // restoration. Passive attachment/history probes use their own follow.
-                if self.host.product.version == "0.2.2-rc.1" {
+                if self.uses_reference_history() {
                     request["activate"] = json!(true);
                 }
                 ("session/follow", json!({"request":request}))
@@ -519,6 +559,7 @@ impl SessionEndpoint for DshSessionEndpoint {
             remote: self.remote.clone(),
             raw,
             target,
+            workspace_environments: self.host.product.version == DSH_040_ALPHA1,
             generation: self.generation.clone(),
             client: None,
             began: false,
@@ -558,8 +599,14 @@ impl SessionEndpoint for DshSessionEndpoint {
         }
         let result = self
             .remote
-            .call("session/page", json!({"request":query}), &rpc())
+            .call(self.history_route(), json!({"request":query}), &rpc())
             .await?;
+        if self.host.product.version == DSH_040_ALPHA1 {
+            require(
+                integer(&result, "cursor")? == request.through_sequence,
+                "DSH events page does not match frozen history cut",
+            )?;
+        }
         queue::reject_reserved_anywhere(&result)?;
         let page = HistoryPage {
             session_id: request.session_id.clone(),
@@ -625,7 +672,7 @@ impl SessionEndpoint for DshSessionEndpoint {
             working_directory,
             native_session_file: None,
             native_session_id: Some(id.into()),
-            history_source: "DSH session/follow + session/page".into(),
+            history_source: format!("DSH session/follow + {}", self.history_route()),
         })
     }
     async fn observe_files(&self, id: &str, path: &str) -> Result<FrameStream> {
@@ -700,9 +747,19 @@ impl SessionEndpoint for DshSessionEndpoint {
                 .child_catalog(string(&payload, "parentSessionId")?, rpc_id)
                 .await;
         }
+        let child_scoped = self.uses_child_scoped_rpc();
+        if !child_scoped && PARENT_ROUTES.contains(&method) {
+            return self.remote.call(method, payload, rpc_id).await;
+        }
         if matches!(method, "subagents.prompt" | "subagents.cancel") {
             let parent = string(&payload, "parentSessionId")?;
             let child = string(&payload, "childSessionId")?;
+            require(
+                !child.is_empty() && child != parent,
+                "invalid child identity",
+            )?;
+            // 0.3 authorizes the target Session at the Gateway. Keep our
+            // separate, live direct-parent check before either mutation.
             let catalog = self.child_catalog(parent, rpc_id).await?;
             require(
                 catalog["parentAvailable"] == true
@@ -712,7 +769,20 @@ impl SessionEndpoint for DshSessionEndpoint {
                 "child is not continuable under this parent",
             )?;
             if method == "subagents.cancel" {
-                return self.remote.call("subagents/interruptByParent",json!({"parentSessionId":parent,"childSessionId":child,"mode":"continuable"}),rpc_id).await;
+                let (route, args) = if child_scoped {
+                    ("subagents/interruptByUser", json!({"childSessionId":child}))
+                } else {
+                    (
+                        "subagents/interruptByParent",
+                        json!({"parentSessionId":parent,"childSessionId":child,"mode":"continuable"}),
+                    )
+                };
+                let receipt = self.remote.call(route, args, rpc_id).await?;
+                require(
+                    receipt["accepted"] == true,
+                    "invalid child interrupt receipt",
+                )?;
+                return Ok(receipt);
             }
             require(
                 !array(&payload, "content")?
@@ -720,12 +790,22 @@ impl SessionEndpoint for DshSessionEndpoint {
                     .any(|part| part["type"] == "file"),
                 "child continuation does not support files",
             )?;
-            payload["delivery"] = payload.get("mode").cloned().unwrap_or(json!("queue"));
-            payload["requestId"] = json!(rpc_id);
-            payload["mode"] = json!("continuable");
+            let mut request = json!({
+                "childSessionId":child,
+                "delivery":payload.get("mode").cloned().unwrap_or(json!("queue")),
+                "requestId":rpc_id,
+                "content":payload["content"],
+            });
+            if let Some(zone) = payload.get("clientTimeZone") {
+                request["clientTimeZone"] = zone.clone();
+            }
+            if !child_scoped {
+                request["parentSessionId"] = json!(parent);
+                request["mode"] = json!("continuable");
+            }
             let receipt = self
                 .remote
-                .call("subagents/prompt", json!({"request":payload}), rpc_id)
+                .call("subagents/prompt", json!({"request":request}), rpc_id)
                 .await?;
             require(
                 receipt["messageId"]
@@ -812,7 +892,13 @@ impl SessionEndpoint for DshSessionEndpoint {
                 return Err(unsupported("DSH runtime has no session/discard route"));
             }
             "session.prompt" => {
-                payload["delivery"] = payload.get("mode").cloned().unwrap_or(json!("queue"));
+                if self.uses_child_scoped_rpc() {
+                    if payload.get("mode").is_none() {
+                        payload["mode"] = json!("queue");
+                    }
+                } else {
+                    payload["delivery"] = payload.get("mode").cloned().unwrap_or(json!("queue"));
+                }
                 payload["requestId"] = json!(rpc_id);
                 "session/prompt"
             }
@@ -820,10 +906,12 @@ impl SessionEndpoint for DshSessionEndpoint {
             "session.updateQueue" => "session/updateQueue",
             "session.selectModel" => "session/selectModel",
             "models.list" | "session.models" => {
-                let catalog = self
-                    .remote
-                    .call("session/modelCatalog", json!({}), rpc_id)
-                    .await?;
+                let route = if self.uses_child_scoped_rpc() {
+                    "models/catalog"
+                } else {
+                    "session/modelCatalog"
+                };
+                let catalog = self.remote.call(route, json!({}), rpc_id).await?;
                 let mut current = catalog["default"].clone();
                 if method == "session.models" {
                     let projections = self
@@ -920,6 +1008,27 @@ impl DshSessionEndpoint {
     }
 }
 impl DshSessionEndpoint {
+    fn history_route(&self) -> &'static str {
+        if self.host.product.version == DSH_040_ALPHA1 {
+            "session/events"
+        } else {
+            "session/page"
+        }
+    }
+
+    fn uses_child_scoped_rpc(&self) -> bool {
+        matches!(
+            self.host.product.version.as_str(),
+            DSH_030_RC4 | DSH_030_RC5 | DSH_040_ALPHA1
+        )
+    }
+
+    // Explicit activation on user-open and immutable image references were
+    // introduced together. Passive history reads must never set activate.
+    fn uses_reference_history(&self) -> bool {
+        self.host.product.version == DSH_022 || self.uses_child_scoped_rpc()
+    }
+
     async fn history_address(&self, id: &str) -> Result<Value> {
         if let Some(address) = self.child_addresses.lock().await.get(id).cloned() {
             return Ok(address);
@@ -1094,6 +1203,27 @@ mod tests {
     };
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
+    #[test]
+    fn only_macos_loopback_ips_get_the_cold_plugin_load_budget() {
+        for url in ["http://127.0.0.1:8888", "https://[::1]:8888"] {
+            let config = DshConfiguration::new("dsh", url).unwrap();
+            assert_eq!(
+                config.timeout.as_secs(),
+                if cfg!(target_os = "macos") { 150 } else { 30 }
+            );
+        }
+        for url in [
+            "http://localhost",
+            "http://127.0.0.2",
+            "https://remote.example",
+        ] {
+            assert_eq!(
+                DshConfiguration::new("dsh", url).unwrap().timeout.as_secs(),
+                30
+            );
+        }
+    }
+
     async fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
@@ -1133,6 +1263,10 @@ mod tests {
         } else {
             ("404 Not Found", json!({"error":"unexpected request"}))
         };
+        reply_http(&mut stream, status, value).await;
+    }
+
+    async fn reply_http(stream: &mut TcpStream, status: &str, value: Value) {
         let body = value.to_string();
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1203,9 +1337,282 @@ mod tests {
         (format!("http://{address}/"), task)
     }
 
+    async fn wire_endpoint(url: &str, version: &str) -> DshSessionEndpoint {
+        let remote = Arc::new(
+            Remote::connect(DshConfiguration::new("test", url).unwrap())
+                .await
+                .unwrap(),
+        );
+        let (resolved, _) = broadcast::channel(8);
+        DshSessionEndpoint {
+            identity: "test".into(),
+            host: HostDescription {
+                protocol_version: 3,
+                product: Product {
+                    name: "DeepSeek Harness".into(),
+                    version: version.into(),
+                },
+                capabilities: BTreeSet::new(),
+                cwd: "/work".into(),
+                home: "/work".into(),
+                provider: None,
+                model: None,
+                attached_sessions: 0,
+                can_open_path: false,
+            },
+            remote,
+            generation: "test-generation".into(),
+            actionables: Arc::new(Mutex::new(BTreeMap::new())),
+            resolved,
+            child_addresses: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn alpha_environment_frames_preserve_workspace_upsert_and_frozen_events_cut() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let open = socket.next().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(open.to_text().unwrap()).unwrap();
+            assert_eq!(frame["endpoint"], "workspace/follow");
+            for value in [
+                json!({"type":"baseline","value":{"items":[],"environments":[],"pinnedSessionIds":[],"archivedSessionIds":[]}}),
+                json!({"type":"environmentRemoved","environmentId":"old"}),
+                json!({"type":"environment","environment":{"environmentId":"new","resources":[]}}),
+                json!({"type":"upsert","workspace":{"workspaceId":"w","defaultEnvironmentId":"new","path":"/new"}}),
+            ] {
+                let item = json!({"type":"item","streamId":frame["streamId"],"value":value});
+                socket
+                    .send(Message::Text(item.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            for cursor in [8, 9] {
+                let (mut http, _) = listener.accept().await.unwrap();
+                let (line, body) = read_http_request(&mut http).await;
+                assert!(line.starts_with("POST /api/session/events "));
+                let call: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    call["payload"]["args"]["request"],
+                    json!({"address":address("s"),"throughSeq":8,"beforeSeq":4,"maxMessages":2})
+                );
+                let page = json!({"cursor":cursor,"records":[],"hasMore":false});
+                reply_http(&mut http,"200 OK",json!({"type":"server-response","rpcId":call["rpcId"],"result":{"ok":true,"value":page}})).await;
+            }
+        });
+        let endpoint = wire_endpoint(&url, "0.4.0-alpha.1").await;
+        let mut frames = endpoint
+            .follow(StreamTarget::WorkspaceInventory)
+            .await
+            .unwrap();
+        assert_eq!(frames.next().await.unwrap().unwrap()["type"], "baseline");
+        let next = frames.next().await.unwrap().unwrap();
+        assert_eq!(next["type"], "upsert");
+        assert_eq!(next["workspace"]["path"], "/new");
+        endpoint
+            .child_addresses
+            .lock()
+            .await
+            .insert("s".into(), address("s"));
+        let request = HistoryRequest {
+            session_id: "s".into(),
+            through_sequence: 8,
+            before_sequence: Some(4),
+            max_messages: 2,
+        };
+        assert_eq!(
+            endpoint
+                .history_page(request.clone())
+                .await
+                .unwrap()
+                .through_sequence,
+            8
+        );
+        assert!(
+            matches!(endpoint.history_page(request).await,Err(Error::Protocol(message)) if message.contains("frozen history cut"))
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_and_child_routes_use_authenticated_version_and_preserve_parent_authority() {
+        for version in ["0.2.2-rc.1", "0.3.0-rc.4", "0.3.0-rc.5", "0.4.0-alpha.1"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _socket = accept_async(stream).await.unwrap();
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let (line, body) = read_http_request(&mut stream).await;
+                    let call: Value = serde_json::from_slice(&body).unwrap();
+                    let method = string(&call, "method").unwrap();
+                    assert!(line.starts_with(&format!("POST /api/{method} ")));
+                    let args = &call["payload"]["args"];
+                    let id = &call["rpcId"];
+                    let value = match method {
+                        "session/projections" => {
+                            let parent = &args["request"]["sessionId"];
+                            let child = if parent == "wrong" { "other" } else { "child" };
+                            json!({"kind":"sequenced","asOfSeq":8,"values":{"subagentCatalog":[
+                                {"id":child,"mode":"continuable"},{"id":"one","mode":"one-shot"}
+                            ]}})
+                        }
+                        "session/list" => {
+                            json!({"items":[{"sessionId":"parent","agentAvailable":true},{"sessionId":"wrong","agentAvailable":true},{"sessionId":"cold","agentAvailable":false}]})
+                        }
+                        _ => {
+                            sent.send((method.to_owned(), args.clone(), id.clone()))
+                                .unwrap();
+                            match method {
+                                "models/catalog" | "session/modelCatalog" => {
+                                    json!({"default":{"provider":"p","model":"m"},"routableProviders":["p"],"groups":[],"failures":[]})
+                                }
+                                "subagents/prompt" => json!({"messageId":"admitted"}),
+                                "subagents/interruptByUser" | "subagents/interruptByParent" => {
+                                    json!({"accepted":true})
+                                }
+                                _ => panic!("unexpected route {method}"),
+                            }
+                        }
+                    };
+                    let result = if id == "denied" && method.starts_with("subagents/") {
+                        json!({"ok":false,"error":{"code":"gateway/forbidden"}})
+                    } else {
+                        json!({"ok":true,"value":value})
+                    };
+                    reply_http(
+                        &mut stream,
+                        "200 OK",
+                        json!({"type":"server-response","rpcId":id,"result":result}),
+                    )
+                    .await;
+                }
+            });
+            let endpoint = wire_endpoint(&url, version).await;
+            let modern = version != "0.2.2-rc.1";
+            assert!(a2ui::supports_dsh_version(version));
+            let locator = endpoint.locator("parent").await.unwrap();
+            assert_eq!(
+                locator.history_source,
+                if version == "0.4.0-alpha.1" {
+                    "DSH session/follow + session/events"
+                } else {
+                    "DSH session/follow + session/page"
+                }
+            );
+            let catalog = endpoint
+                .call("models.list", json!({}), "models")
+                .await
+                .unwrap();
+            assert_eq!(catalog["routable"], true);
+            assert_eq!(
+                received.recv().await.unwrap().0,
+                if modern {
+                    "models/catalog"
+                } else {
+                    "session/modelCatalog"
+                }
+            );
+            let pair = json!({"parentSessionId":"parent","childSessionId":"child"});
+            for route in [
+                "subagents/prompt",
+                "subagents/interruptByParent",
+                "subagents/interruptByUser",
+            ] {
+                assert_eq!(
+                    endpoint.capabilities().supports(route),
+                    !modern && route != "subagents/interruptByUser"
+                );
+                if modern {
+                    assert!(matches!(
+                        endpoint.call(route, pair.clone(), "raw").await,
+                        Err(Error::Unsupported(_))
+                    ));
+                }
+            }
+            for (parent, child) in [
+                ("wrong", "child"),
+                ("cold", "child"),
+                ("parent", "one"),
+                ("parent", "parent"),
+            ] {
+                let invalid = json!({"parentSessionId":parent,"childSessionId":child,"content":[{"type":"text","text":"deny"}]});
+                for method in ["subagents.cancel", "subagents.prompt"] {
+                    assert!(matches!(
+                        endpoint.call(method, invalid.clone(), "invalid").await,
+                        Err(Error::Protocol(_))
+                    ));
+                }
+            }
+            assert!(received.try_recv().is_err());
+            let content = json!([{"type":"text","text":"continue"}]);
+            let prompt = json!({"parentSessionId":"parent","childSessionId":"child","mode":"steer","content":content,"clientTimeZone":"UTC"});
+            let receipt = endpoint
+                .call("subagents.prompt", prompt, "send")
+                .await
+                .unwrap();
+            assert_eq!(
+                receipt,
+                json!({"accepted":true,"rpcId":"send","messageId":"admitted"})
+            );
+            let mut expected = json!({"childSessionId":"child","requestId":"send","delivery":"steer","content":content,"clientTimeZone":"UTC"});
+            if !modern {
+                expected["parentSessionId"] = json!("parent");
+                expected["mode"] = json!("continuable");
+            }
+            assert_eq!(
+                received.recv().await.unwrap(),
+                (
+                    "subagents/prompt".into(),
+                    json!({"request":expected}),
+                    json!("send")
+                )
+            );
+            let (interrupt, args) = if modern {
+                (
+                    "subagents/interruptByUser",
+                    json!({"childSessionId":"child"}),
+                )
+            } else {
+                (
+                    "subagents/interruptByParent",
+                    json!({"parentSessionId":"parent","childSessionId":"child","mode":"continuable"}),
+                )
+            };
+            endpoint
+                .call("subagents.cancel", pair.clone(), "cancel")
+                .await
+                .unwrap();
+            assert_eq!(
+                received.recv().await.unwrap(),
+                (interrupt.into(), args.clone(), json!("cancel"))
+            );
+            assert!(
+                matches!(endpoint.call("subagents.cancel",pair,"denied").await,Err(Error::Remote(e)) if e["code"]=="gateway/forbidden")
+            );
+            assert_eq!(
+                received.recv().await.unwrap(),
+                (interrupt.into(), args, json!("denied"))
+            );
+            assert!(received.try_recv().is_err());
+            server.abort();
+        }
+        assert!(!a2ui::supports_dsh_version("0.4.0-alpha.2"));
+    }
+
     #[tokio::test]
     async fn user_journal_open_restores_activation_but_attachment_probe_stays_passive() {
-        for version in ["0.2.1-rc.2", "0.2.2-rc.1"] {
+        for version in [
+            "0.2.1-rc.2",
+            "0.2.2-rc.1",
+            "0.3.0-rc.4",
+            "0.3.0-rc.5",
+            "0.4.0-alpha.1",
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -1231,35 +1638,13 @@ mod tests {
                         .unwrap();
                 }
             });
-            let remote = Arc::new(
-                Remote::connect(DshConfiguration::new("test", &url).unwrap())
-                    .await
-                    .unwrap(),
-            );
-            let (resolved, _) = broadcast::channel(8);
-            let endpoint = DshSessionEndpoint {
-                identity: "test".into(),
-                host: HostDescription {
-                    protocol_version: 3,
-                    product: Product {
-                        name: "DeepSeek Harness".into(),
-                        version: version.into(),
-                    },
-                    capabilities: BTreeSet::new(),
-                    cwd: "/work".into(),
-                    home: "/work".into(),
-                    provider: None,
-                    model: None,
-                    attached_sessions: 0,
-                    can_open_path: false,
-                },
-                remote,
-                generation: "test-generation".into(),
-                actionables: Arc::new(Mutex::new(BTreeMap::new())),
-                resolved,
-                // Keep discovery outside this wire-parameter test.
-                child_addresses: Mutex::new(BTreeMap::from([("s".into(), address("s"))])),
-            };
+            let endpoint = wire_endpoint(&url, version).await;
+            // Keep discovery outside this wire-parameter test.
+            endpoint
+                .child_addresses
+                .lock()
+                .await
+                .insert("s".into(), address("s"));
             let mut journal = endpoint
                 .follow(StreamTarget::SessionJournal {
                     address: JournalAddress {
@@ -1277,7 +1662,7 @@ mod tests {
             assert_eq!(first["type"], "snapshot");
             let user_open = received.recv().await.unwrap();
             assert_eq!(user_open["assistantStream"], true);
-            if version == "0.2.2-rc.1" {
+            if version != "0.2.1-rc.2" {
                 assert_eq!(user_open["activate"], true);
                 drop(journal);
                 let result = endpoint

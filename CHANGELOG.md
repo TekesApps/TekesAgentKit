@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.1.0 — 2026-12-26
+
+- [#195](https://github.com/TekesApps/TekesAgentKit/issues/195) adds Pi 1.11.0 and 1.12.0, DSH 0.3.0-rc.4, 0.3.0-rc.5 and opt-in 0.4.0-alpha.1. The DSH adapter selects authenticated model, child and history routes per version. The independent extensions preserve per-session A2UI authorization. The DSH installer creates a new directory and defaults to rc.4.
+
+## 1.0.0 — 2026-12-26
+
 - [#150](https://github.com/TekesApps/TekesAgentKit/issues/150): Reuse persistent `tekes-workspace-service --serve` NDJSON worker sessions (with automatic one-shot fallback and cached confined git-root discovery) in `SubprocessWorkspaceServiceEndpoint`, and eliminate main-thread `block_on` on interactive UI click paths across `ui/bindings` and `ui/apphost` via async dispatch with monotonic generation fencing.
 - [#151](https://github.com/TekesApps/TekesAgentKit/issues/151): Skip idle `AgentRunAdapter::handle_actions` snapshot locks, cache `AgentRunAdapter::toolbar_items()` across unchanged revisions, and inspect `RichContent::has_link_actions()` read-only before mutating `ContentHost`.
 - [#152](https://github.com/TekesApps/TekesAgentKit/issues/152): Split the Run toolbar capsule into orthogonal Harness, Approval, Model + Effort, and Preset controls; upgrade native buttons, Gold7 Composer icon controls + delegated focus ring, and non-modal `FloatingSurface` `ShortcutLayer`.

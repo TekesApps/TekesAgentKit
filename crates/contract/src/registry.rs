@@ -75,7 +75,15 @@ pub const SURFACE_EVENTS: &[&str] = &[
     "user/message",
 ];
 
-// Additional log-only events verified against DSH 0.2.1-rc.2's persistence catalog.
-// Retain payloads losslessly; these do not create transcript surface replacements.
-pub const HARNESS_EXTENSION_EVENTS: &[&str] =
-    &["job/registered", "job/settled", "working-directory/change"];
+// DSH's persistence catalog includes these log-only records through
+// 0.4.0-alpha.1. They are not transcript messages or grants. The adapter
+// reads the current directory and permissions from authoritative projections.
+pub const HARNESS_EXTENSION_EVENTS: &[&str] = &[
+    "action-cards/decision",
+    "environment/change",
+    "job/registered",
+    "job/settled",
+    "team/mode",
+    "working-directory/change",
+    "workspace-root/change",
+];

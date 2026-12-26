@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -26,9 +26,16 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '../../..');
 const A2UI_EXT_PATH = path.resolve(TEST_DIR, '../index.mjs');
 const CONTROL_EXT_PATH = path.join(REPO_ROOT, 'crates/endpoint-pi/resources/agentkit-control.mjs');
-const PI_INSTALL_ROOT = path.join(
-  homedir(),
-  'Library/Application Support/TekesWebUI/current/Harnesses/Pi',
+const EXPLICIT_PI_HARNESS_DIR = process.env.TEKES_PI_HARNESS_DIR;
+const PI_INSTALL_ROOT = EXPLICIT_PI_HARNESS_DIR
+  ? path.resolve(EXPLICIT_PI_HARNESS_DIR)
+  : path.join(
+      homedir(),
+      'Library/Application Support/TekesWebUI/current/Harnesses/Pi',
+    );
+const PI_CODING_AGENT_PKG = path.join(
+  PI_INSTALL_ROOT,
+  'node_modules/@earendil-works/pi-coding-agent/package.json',
 );
 const PI_CODING_AGENT_ENTRY = path.join(
   PI_INSTALL_ROOT,
@@ -43,6 +50,28 @@ const PI_CLI_ENTRY = path.join(
   'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js',
 );
 const PI_NODE_BIN = path.join(PI_INSTALL_ROOT, 'node/bin/node');
+
+function readInstalledPiVersion() {
+  if (!existsSync(PI_CODING_AGENT_PKG)) {
+    return null;
+  }
+  const parsed = JSON.parse(readFileSync(PI_CODING_AGENT_PKG, 'utf8'));
+  return typeof parsed.version === 'string' && parsed.version.length > 0 ? parsed.version : null;
+}
+
+function compareSemver(left, right) {
+  const parse = value => {
+    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(value ?? '');
+    return match ? match.slice(1).map(Number) : null;
+  };
+  const a = parse(left);
+  const b = parse(right);
+  if (!a || !b) return NaN;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
 
 async function makeTempDir(t, prefix = 'agentkit-pi-a2ui-') {
   const dir = await mkdtemp(path.join(tmpdir(), prefix));
@@ -288,14 +317,23 @@ test('extension enforces isolation, compatibility, ownership, no-hook detection,
   }
 });
 
+const PI_VERSION = readInstalledPiVersion();
 const HAS_REAL_PI =
-  existsSync(PI_CODING_AGENT_ENTRY) && existsSync(PI_AI_ENTRY) && existsSync(PI_CLI_ENTRY);
+  PI_VERSION !== null &&
+  existsSync(PI_CODING_AGENT_ENTRY) &&
+  existsSync(PI_AI_ENTRY) &&
+  existsSync(PI_CLI_ENTRY);
+if (EXPLICIT_PI_HARNESS_DIR && !HAS_REAL_PI) {
+  throw new Error(`TEKES_PI_HARNESS_DIR does not contain a valid Pi install: ${PI_INSTALL_ROOT}`);
+}
+const PI_VERSION_LABEL = PI_VERSION ?? 'unavailable';
 
 async function loadPiModules() {
   const [piCoding, piAi] = await Promise.all([
     import(pathToFileURL(PI_CODING_AGENT_ENTRY).href),
     import(pathToFileURL(PI_AI_ENTRY).href),
   ]);
+  assert.equal(piCoding.VERSION, PI_VERSION);
   return { piCoding, piAi };
 }
 
@@ -315,7 +353,10 @@ async function openOfflinePiSession({
   const faux = piAi.fauxProvider({
     provider: 'offline-a2ui',
     api: 'offline-a2ui-api',
-    models: [{ id: 'mock-1', name: 'Mock 1', contextWindow: 128000, maxTokens: 4096 }],
+    models: [
+      { id: 'mock-1', name: 'Mock 1', contextWindow: 128000, maxTokens: 4096 },
+      { id: 'mock-2', name: 'Mock 2', contextWindow: 128000, maxTokens: 4096 },
+    ],
   });
   faux.setResponses(
     responses.map(step => (context, options, state, model) => {
@@ -403,7 +444,7 @@ async function openOfflinePiSession({
     session.dispose();
     if (envRestore) envRestore();
   });
-  return { session, piCoding, piAi };
+  return { session, piCoding, piAi, faux };
 }
 
 function setScopedEnv(values) {
@@ -429,8 +470,8 @@ function parseA2uiNotices(notices, token) {
 }
 
 test(
-  'real Pi 1.5.0 injects sections.tekes_a2ui, preserves other sections, revokes cleanly, handles continuation/compaction/resume',
-  { skip: !HAS_REAL_PI && 'Pi 1.5.0 install not found' },
+  `real Pi ${PI_VERSION_LABEL} injects sections.tekes_a2ui, preserves other sections, revokes cleanly, handles model switch/continuation/compaction/resume`,
+  { skip: !HAS_REAL_PI && 'Pi install not found' },
   async t => {
     const dir = await makeTempDir(t, 'agentkit-real-pi-a2ui-');
     const cwd = path.join(dir, 'cwd');
@@ -504,6 +545,7 @@ test(
     });
 
     const restoreEnv = setScopedEnv({
+      HOME: dir,
       PI_OFFLINE: '1',
       [BINDING_FILE_ENV]: bindingFile,
       [TOKEN_ENV]: token,
@@ -512,7 +554,7 @@ test(
     const captured = [];
     const extErrors = [];
     const notices = [];
-    const { session } = await openOfflinePiSession({
+    const { session, faux } = await openOfflinePiSession({
       t,
       cwd,
       agentDir,
@@ -523,6 +565,7 @@ test(
         piAi.fauxAssistantMessage('reply-2 ' + 'y'.repeat(256)),
         piAi.fauxAssistantMessage('reply-3'),
         piAi.fauxAssistantMessage('reply-4'),
+        piAi.fauxAssistantMessage('reply-5'),
       ],
       capturedContexts: captured,
       extensionErrors: extErrors,
@@ -537,6 +580,10 @@ test(
     assert.ok(captured[0].systemPrompt.includes('<other_section>\nKEEP_OTHER_SECTION\n</other_section>'));
     assert.ok(captured[0].systemPrompt.includes('<cwd>'));
     assert.ok(captured[0].systemPrompt.includes('You are a coding assistant running inside pi'));
+    assert.ok(
+      notices.some(message => typeof message === 'string' && message.startsWith('agentkit-reading/v1:')),
+      'agentkit-control.mjs must still emit reading lifecycle notices',
+    );
     const turn1Notices = parseA2uiNotices(notices, token);
     assert.equal(turn1Notices.at(-1).status, 'verified');
 
@@ -549,7 +596,21 @@ test(
     assert.ok(captured[2].systemPrompt.includes(`<${SECTION_NAME}>\n${promptV1}\n</${SECTION_NAME}>`));
     assert.ok(captured[2].systemPrompt.includes('<other_section>\nKEEP_OTHER_SECTION\n</other_section>'));
 
-    // Revoke before Turn 4: Pi diffs sections and emits tekes_a2ui: null patch.
+    // Switching models preserves tekes_a2ui and updates <model> on Pi >= 1.9.1.
+    const secondModel = faux.getModel('mock-2');
+    assert.ok(secondModel);
+    await session.setModel(secondModel);
+    await session.prompt('after model switch');
+    assert.ok(captured[3].systemPrompt.includes(`<${SECTION_NAME}>\n${promptV1}\n</${SECTION_NAME}>`));
+    assert.ok(captured[3].systemPrompt.includes('<other_section>\nKEEP_OTHER_SECTION\n</other_section>'));
+    if (compareSemver(PI_VERSION, '1.9.1') >= 0) {
+      assert.ok(
+        captured[3].systemPrompt.includes('<model>\nYou are powered by the model Mock 2'),
+        `expected updated model section on Pi ${PI_VERSION}`,
+      );
+    }
+
+    // Revoke before Turn 5: Pi diffs sections and emits tekes_a2ui: null patch.
     await writeBindingFile(bindingFile, {
       sessionFile,
       nativeSessionId,
@@ -557,10 +618,10 @@ test(
       revoked: true,
     });
     await session.prompt('after revoke');
-    assert.ok(!captured[3].systemPrompt.includes(promptV1));
-    assert.ok(!captured[3].systemPrompt.includes(`<${SECTION_NAME}>`));
-    assert.ok(captured[3].systemPrompt.includes('<other_section>\nKEEP_OTHER_SECTION\n</other_section>'));
-    const patchMsg = captured[3].messages.findLast(
+    assert.ok(!captured[4].systemPrompt.includes(promptV1));
+    assert.ok(!captured[4].systemPrompt.includes(`<${SECTION_NAME}>`));
+    assert.ok(captured[4].systemPrompt.includes('<other_section>\nKEEP_OTHER_SECTION\n</other_section>'));
+    const patchMsg = captured[4].messages.findLast(
       msg => msg.role === 'system' && msg.sections && SECTION_NAME in msg.sections,
     );
     assert.equal(patchMsg?.sections?.[SECTION_NAME], null);
@@ -579,6 +640,7 @@ test(
       prompt: contPrompt,
     });
     const restoreCont = setScopedEnv({
+      HOME: contDir,
       PI_OFFLINE: '1',
       [BINDING_FILE_ENV]: contBinding,
       [TOKEN_ENV]: contToken,
@@ -643,6 +705,7 @@ test(
       prompt: resumePrompt,
     });
     const restoreResume1 = setScopedEnv({
+      HOME: resumeDir,
       PI_OFFLINE: '1',
       [BINDING_FILE_ENV]: resumeBinding,
       [TOKEN_ENV]: 'resume-1',
@@ -675,6 +738,7 @@ test(
       extensionErrors: [],
       notices: [],
       envRestore: setScopedEnv({
+        HOME: resumeDir,
         PI_OFFLINE: '1',
         [BINDING_FILE_ENV]: resumeBinding,
         [TOKEN_ENV]: 'resume-2',
@@ -684,6 +748,7 @@ test(
     assert.ok(resumeCap1[1].systemPrompt.includes(resumePrompt));
 
     const restoreDisabled = setScopedEnv({
+      HOME: resumeDir,
       PI_OFFLINE: '1',
       [BINDING_FILE_ENV]: undefined,
       [TOKEN_ENV]: undefined,
@@ -707,8 +772,8 @@ test(
 );
 
 test(
-  'real Pi 1.5.0 isolates unbound/forked/in-memory sessions and reports forced/section conflicts',
-  { skip: !HAS_REAL_PI && 'Pi 1.5.0 install not found' },
+  `real Pi ${PI_VERSION_LABEL} isolates unbound/forked/in-memory sessions and reports forced/section conflicts`,
+  { skip: !HAS_REAL_PI && 'Pi install not found' },
   async t => {
     const dir = await makeTempDir(t, 'agentkit-real-pi-iso-');
     const cwd = path.join(dir, 'cwd');
@@ -747,6 +812,7 @@ test(
         extensionErrors: [],
         notices,
         envRestore: setScopedEnv({
+          HOME: dir,
           PI_OFFLINE: '1',
           [BINDING_FILE_ENV]: bindingFile,
           [TOKEN_ENV]: token,
@@ -771,6 +837,7 @@ test(
       extensionErrors: [],
       notices: [],
       envRestore: setScopedEnv({
+        HOME: dir,
         PI_OFFLINE: '1',
         [BINDING_FILE_ENV]: bindingFile,
         [TOKEN_ENV]: token,
@@ -796,6 +863,7 @@ test(
       extensionErrors: [],
       notices: forkNotices,
       envRestore: setScopedEnv({
+        HOME: dir,
         PI_OFFLINE: '1',
         [BINDING_FILE_ENV]: bindingFile,
         [TOKEN_ENV]: token,
@@ -862,6 +930,7 @@ test(
         extensionErrors: [],
         notices: cNotices,
         envRestore: setScopedEnv({
+          HOME: cDir,
           PI_OFFLINE: '1',
           [BINDING_FILE_ENV]: cBinding,
           [TOKEN_ENV]: `tok-${c.name}`,
@@ -876,8 +945,8 @@ test(
 );
 
 test(
-  'real Pi 1.5.0 CLI loads agentkit-control.mjs and pi-a2ui via explicit -e in RPC mode with no extra tools or commands',
-  { skip: !HAS_REAL_PI && 'Pi 1.5.0 install not found' },
+  `real Pi ${PI_VERSION_LABEL} CLI loads agentkit-control.mjs and pi-a2ui via explicit -e in RPC mode with no extra tools or commands`,
+  { skip: !HAS_REAL_PI && 'Pi install not found' },
   async t => {
     const dir = await makeTempDir(t, 'agentkit-real-pi-rpc-');
     const cwd = path.join(dir, 'cwd');
@@ -891,6 +960,20 @@ test(
     ]);
 
     const nodeBin = existsSync(PI_NODE_BIN) ? PI_NODE_BIN : process.execPath;
+    const versionOut = execFileSync(nodeBin, [PI_CLI_ENTRY, '--version'], {
+      cwd,
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: dir,
+        PI_CODING_AGENT_DIR: agentDir,
+        PI_OFFLINE: '1',
+      },
+      timeout: 15000,
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(versionOut, PI_VERSION);
+
+    const controlToken = 'rpc-smoke-token';
     const child = spawn(
       nodeBin,
       [
@@ -914,9 +997,9 @@ test(
           HOME: dir,
           PI_CODING_AGENT_DIR: agentDir,
           PI_OFFLINE: '1',
-          AGENTKIT_CONTROL_TOKEN: 'rpc-smoke-token',
+          AGENTKIT_CONTROL_TOKEN: controlToken,
           AGENTKIT_PERMISSION_FILE: path.join(dir, 'permission.json'),
-          AGENTKIT_A2UI_TOKEN: 'rpc-smoke-token',
+          AGENTKIT_A2UI_TOKEN: controlToken,
         },
         stdio: ['pipe', 'pipe', 'pipe'],
       },
@@ -931,15 +1014,25 @@ test(
 
     const rl = readline.createInterface({ input: child.stdout });
     const responses = new Map();
+    const controlReplies = new Map();
     const extErrors = [];
     rl.on('line', line => {
       const msg = JSON.parse(line);
       if (msg.type === 'extension_error') extErrors.push(msg);
       if (msg.type === 'response' && msg.id) responses.set(msg.id, msg);
+      if (
+        msg.type === 'extension_ui_request' &&
+        msg.method === 'notify' &&
+        typeof msg.message === 'string' &&
+        msg.message.startsWith('agentkit-control/v1:')
+      ) {
+        const reply = JSON.parse(msg.message.slice('agentkit-control/v1:'.length));
+        controlReplies.set(reply.id, reply);
+      }
     });
 
-    const request = async (id, command) => {
-      child.stdin.write(JSON.stringify({ id, type: command }) + '\n');
+    const request = async (id, command, extra = {}) => {
+      child.stdin.write(JSON.stringify({ id, type: command, ...extra }) + '\n');
       const deadline = Date.now() + 10000;
       while (!responses.has(id)) {
         if (Date.now() > deadline) {
@@ -948,6 +1041,28 @@ test(
         await new Promise(resolve => setTimeout(resolve, 25));
       }
       return responses.get(id);
+    };
+
+    const control = async (id, method, params = {}) => {
+      const encoded = Buffer.from(
+        JSON.stringify({ id, token: controlToken, method, params }),
+        'utf8',
+      ).toString('base64url');
+      const res = await request(`cmd-${id}`, 'prompt', {
+        message: `/agentkit-control ${encoded}`,
+      });
+      assert.equal(res.success, true, method);
+      assert.equal(res.data?.disposition, 'handled', method);
+      const deadline = Date.now() + 10000;
+      while (!controlReplies.has(id)) {
+        if (Date.now() > deadline) {
+          throw new Error(`Timed out waiting for control ${method}; stderr=${stderr.join('')}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      const reply = controlReplies.get(id);
+      assert.equal(reply.success, true, `${method}: ${reply.error}`);
+      return reply.data;
     };
 
     const state = await request('r1', 'get_state');
@@ -961,6 +1076,20 @@ test(
       !commands.data.commands.some(cmd => cmd.name.toLowerCase().includes('a2ui')),
       'pi-a2ui must not register commands',
     );
+    assert.ok(
+      commands.data.commands.some(cmd => cmd.name === 'agentkit-control'),
+      'agentkit-control must register cleanly',
+    );
+
+    const identities = await control('ctrl-1', 'reading.identities');
+    assert.deepEqual(identities, []);
+    const settings = await control('ctrl-2', 'settings.get');
+    assert.equal(typeof settings, 'object');
+    const tools = await control('ctrl-3', 'tools.list');
+    assert.ok(Array.isArray(tools));
+    assert.ok(!tools.some(tool => String(tool.name).toLowerCase().includes('a2ui')));
+    const skills = await control('ctrl-4', 'skills.list');
+    assert.ok(Array.isArray(skills));
 
     const entries = await request('r3', 'get_entries');
     assert.equal(entries.success, true);

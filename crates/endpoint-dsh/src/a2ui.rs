@@ -2,7 +2,7 @@
 //! and verified external-preset selection.
 //!
 //! Host integration:
-//! - ManagedLocal (`0.2.2-rc.1`): call [`prepare_bundled_deployment`] with a private
+//! - ManagedLocal ([`SUPPORTED_DSH_VERSIONS`]): call [`prepare_bundled_deployment`] with a private
 //!   host-owned state directory, then pass [`ManagedDeployment::patch_path`] via `--patch`
 //!   when launching the isolated DSH profile.
 //! - Toggle authorization per authoritative session ID with [`ManagedDeployment::set_grant`],
@@ -37,7 +37,12 @@ pub const DEFAULT_MAX_INSTRUCTION_BYTES: usize = 32 * 1024;
 pub const MAX_INSTRUCTION_BYTES_CEILING: usize = 64 * 1024;
 pub const STANDARD_PRESET_ID: &str = "standard";
 pub const MINIMAL_PRESET_ID: &str = "minimal";
-pub const SUPPORTED_DSH_VERSIONS: &[&str] = &["0.2.2-rc.1"];
+pub const SUPPORTED_DSH_VERSIONS: &[&str] = &[
+    super::DSH_022,
+    super::DSH_030_RC4,
+    super::DSH_030_RC5,
+    super::DSH_040_ALPHA1,
+];
 
 const BUNDLED_PACKAGE_JSON: &str = include_str!("../../../integrations/dsh-a2ui/package.json");
 const BUNDLED_GRANTS_MJS: &str = include_str!("../../../integrations/dsh-a2ui/grants.mjs");
