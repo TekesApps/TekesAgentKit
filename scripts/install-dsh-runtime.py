@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 
 MODERN = ('0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.1')
 parser = argparse.ArgumentParser()
@@ -45,6 +47,18 @@ if installed['version'] != args.version:
 lock = (root / 'package-lock.json').read_bytes()
 if json.loads(lock)['packages']['node_modules/@deepseek-ai/dsh']['integrity'] != metadata['integrity']:
     raise RuntimeError('installed DSH integrity differs from the registry')
+if sys.platform == 'darwin' and args.version in MODERN:
+    # Both addons are lazy. Check the installation before the first user
+    # mutation can stall in dyld while acquiring a session lock or decoding an image.
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run([str(node), '--input-type=module', '-e', """
+            import { open } from 'node:fs/promises';
+            import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock';
+            import sharp from 'sharp';
+            const file = await open(process.argv[1], 'wx', 0o600);
+            try { await tryLockExclusive(file.fd); } finally { await file.close(); }
+            await sharp({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer();
+        """, str(Path(tmp) / 'session.lock')], cwd=root, env=env, check=True, timeout=300)
 evidence = {
     'package': '@deepseek-ai/dsh', 'version': args.version,
     'dist': metadata,
