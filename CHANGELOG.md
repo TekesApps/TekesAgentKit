@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.1.2 — 2026-12-26
+
+- The native UI now uses [TekesUI v1.0.1](https://github.com/TekesApps/TekesUI/releases/tag/v1.0.1). Single-line fields and search fields inherit the compact circular clear button while retaining their original hit area and edit behavior.
+
 ## 1.1.1 — 2026-12-26
 
 - [#195](https://github.com/TekesApps/TekesAgentKit/issues/195) prevents a new draft from sending a stale reasoning effort to a model whose session catalog exposes no reasoning controls.
