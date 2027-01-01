@@ -2,15 +2,12 @@
 //! A scoped Popover would move focus away from the inline editor.
 use crate::{
     AgentLocale, COMPOSER_EDITOR_ID, ComposerSurface,
-    ui_helpers::{
-        CONVERSATION_COLUMN_MAX_WIDTH, CONVERSATION_GUTTER, CenteredColumn, caption_text,
-        secondary_text,
-    },
+    ui_helpers::{caption_text, secondary_text},
 };
 use std::cell::Cell;
 use tekes_agent_presentation::{ShortcutDescriptor, ShortcutQuery, ShortcutResolution};
 use tekes_ui_controls::{
-    ButtonTextRenderer, ButtonVariant, ControlKey,
+    ButtonTextRenderer, ButtonVariant, ControlKey, ScrollArea,
     composition::*,
     layout::{Insets, MeasuredChild},
 };
@@ -19,6 +16,7 @@ use tekes_ui_scene::{Rect, Size};
 pub const SHORTCUT_LAYER: ComponentId = ComponentId(435);
 pub const SHORTCUT_PANEL: ComponentId = ComponentId(436);
 pub const SHORTCUT_SEARCH: ComponentId = ComponentId(437);
+const RESULTS: ComponentId = ComponentId(552);
 const BODY: ComponentId = ComponentId(438);
 const LIST: ComponentId = ComponentId(439);
 const STATUS: ComponentId = ComponentId(440);
@@ -68,14 +66,17 @@ impl ShortcutLayer {
                 "Search commands, skills and references",
                 "搜索命令、技能和引用",
             );
-            let mut field = TextFieldContent::new(title, "").with_delegate_focus_ring(true);
+            let mut field = TextFieldContent::new(title, "")
+                .with_show_metadata(false)
+                .with_delegate_focus_ring(true);
             field.set_placeholder(Some(title.to_owned()));
             body.push(Content::new(SHORTCUT_SEARCH, field));
         }
-        let floating = FloatingSurface::new(Content::new(BODY, StackContent::vertical(6., body)))
-            .with_padding(Insets::new(10., 10., 10., 10.))
-            .with_max_width(Some(CONVERSATION_COLUMN_MAX_WIDTH))
-            .with_viewport_margin(8.0);
+        let floating = FloatingSurface::new(Content::new(
+            BODY,
+            StackContent::vertical(6., body).with_flexible_child(RESULTS),
+        ))
+        .with_padding(Insets::new(10., 10., 10., 10.));
         host.insert(SHORTCUT_LAYER, Content::new(SHORTCUT_PANEL, floating))
             .expect("shortcut layer mounted");
     }
@@ -116,17 +117,12 @@ impl ShortcutLayer {
         pending: bool,
         status: &str,
     ) {
-        let plus_frame = host
-            .get(crate::COMPOSER_ATTACH_BTN_ID)
-            .map(Content::frame)
-            .unwrap_or_default();
         let layer = Self::get(host).expect("mounted shortcut layer");
-        layer.plus_frame = plus_frame;
         layer.has_selection = selected.is_some();
         layer.pending = pending;
         let locale = layer.locale;
-        if host.get(LIST).is_some() {
-            host.remove(LIST).expect("mounted shortcuts");
+        if host.get(RESULTS).is_some() {
+            host.remove(RESULTS).expect("mounted shortcuts");
         }
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum ShortcutGroup {
@@ -218,11 +214,14 @@ impl ShortcutLayer {
             );
             children.push(Content::new(HINTS, caption_text(hints)));
         }
-        host.insert(
-            BODY,
+        let results = ScrollContent::new(
+            ScrollArea::default(),
             Content::new(LIST, StackContent::vertical(2., children)),
         )
-        .expect("mount shortcut rows");
+        .fit_content_height()
+        .with_initial_reveal(selected.map(|i| ComponentId(FIRST + i as u64)));
+        host.insert(BODY, Content::new(RESULTS, results))
+            .expect("mount shortcut rows");
     }
     pub fn search(host: &ContentHost) -> Option<&TextFieldContent> {
         host.get(SHORTCUT_SEARCH)?.component::<TextFieldContent>()
@@ -267,26 +266,21 @@ impl Component for ShortcutLayer {
     }
     fn arrange(&mut self, text: &mut dyn ButtonTextRenderer, frame: Rect, clip: Rect) {
         self.children[0].arrange(text, frame, clip);
-        let bottom = self.children[0]
-            .component::<StackContent>()
-            .and_then(|stack| stack.children().last())
-            .map(|c| c.frame().min_y())
-            .unwrap_or(frame.max_y());
-        if let Some(panel) = self.children.get_mut(1) {
-            let width = CenteredColumn::inner_width(
-                (frame.size.width - CONVERSATION_GUTTER * 2.0).max(0.0),
-            )
-            .min((frame.size.width - 16.).max(0.0));
-            let size = panel
-                .measure(text, Size::new(width, frame.size.height))
-                .size;
-            let rect = Rect::new(
-                frame.min_x() + ((frame.size.width - width) * 0.5).floor().max(0.0),
-                (bottom - size.height - 6.).max(frame.min_y()),
-                width,
-                size.height,
+        let [main, panel] = self.children.as_mut_slice() else {
+            return;
+        };
+        self.plus_frame = main
+            .anchor_frame(crate::COMPOSER_ATTACH_BTN_ID)
+            .unwrap_or_default();
+        if let Some(card) = main.anchor_frame(crate::COMPOSER_CARD_ID) {
+            FloatingSurface::arrange_above(
+                panel,
+                text,
+                card,
+                frame.intersection(&clip).unwrap_or_default(),
             );
-            panel.arrange(text, rect, clip);
+        } else {
+            panel.arrange(text, Rect::default(), clip);
         }
     }
     fn overlay_open(&self) -> bool {
@@ -382,10 +376,53 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_layer_uses_floating_surface_column_width_row_selection_groups_and_hints() {
-        let editor = TextFieldContent::multiline("Prompt", "");
+    fn shortcut_layer_tracks_the_floating_card_and_scrolls_only_the_results() {
         let main = Content::new(
             ComponentId(9000),
+            FloatingOverlayContent::new(
+                Content::new(ComponentId(9001), TextContent::new("Transcript")),
+                ComposerSurface::new().content_floating(),
+                OverlayAnchor::BottomFill,
+                Insets::ZERO,
+            ),
+        );
+        let mut host = ContentHost::with_actions(ShortcutLayer::wrap(main)).unwrap();
+        let mut items = sample_items();
+        items.extend(sample_items());
+        for plus in [true, false] {
+            ShortcutLayer::open(&mut host, AgentLocale::En, plus);
+            for (width, height, selection) in [(1200., 720., 0), (560., 300., 7), (560., 300., 0)] {
+                ShortcutLayer::show(&mut host, &items, Some(selection), false, "");
+                render_host(&mut host, width, height);
+                let card = host.get(crate::COMPOSER_CARD_ID).unwrap().frame();
+                let panel = host.get(SHORTCUT_PANEL).unwrap().frame();
+                assert_eq!(panel.min_x(), card.min_x());
+                assert_eq!(panel.max_x(), card.max_x());
+                assert_eq!(panel.max_y() + FloatingSurface::anchor_gap(), card.min_y());
+                assert!(panel.min_y() >= 0.);
+                if width == 1200. {
+                    assert_eq!(panel.size.width, CONVERSATION_COLUMN_MAX_WIDTH);
+                    assert!(panel.min_y() > 50.);
+                }
+                let row = host.get(ComponentId(FIRST + selection as u64)).unwrap();
+                assert_eq!(row.visible().unwrap().size.height, row.frame().size.height);
+                if plus {
+                    let search = host.get(SHORTCUT_SEARCH).unwrap();
+                    assert_eq!(
+                        search.visible().unwrap().size.height,
+                        search.frame().size.height
+                    );
+                }
+            }
+            ShortcutLayer::close(&mut host, false);
+        }
+    }
+
+    #[test]
+    fn shortcut_layer_uses_floating_surface_row_selection_groups_and_hints() {
+        let editor = TextFieldContent::multiline("Prompt", "");
+        let main = Content::new(
+            crate::COMPOSER_CARD_ID,
             StackContent::vertical(0.0, vec![Content::new(COMPOSER_EDITOR_ID, editor)]),
         );
         let mut host = ContentHost::with_actions(ShortcutLayer::wrap(main)).expect("shortcut host");
@@ -424,17 +461,6 @@ mod tests {
             .and_then(|c| c.component::<FloatingSurface>())
             .expect("SHORTCUT_PANEL mounts FloatingSurface");
         assert_eq!(surface.child().id(), BODY);
-
-        let panel_bounds = host
-            .get(SHORTCUT_PANEL)
-            .expect("shortcut panel mounted")
-            .frame();
-        assert!(
-            (panel_bounds.size.width - CONVERSATION_COLUMN_MAX_WIDTH).abs() < 1.0,
-            "expected ShortcutLayer width {}, got {}",
-            CONVERSATION_COLUMN_MAX_WIDTH,
-            panel_bounds.size.width
-        );
 
         // Selected item uses Quiet + row-selection (never Primary).
         let row0 = host

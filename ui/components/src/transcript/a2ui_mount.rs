@@ -45,6 +45,8 @@ impl std::fmt::Debug for A2uiSurfaceStore {
 pub(super) struct TurnOutputMessage {
     pub(super) message_key: String,
     pub(super) text: String,
+    pub(super) is_assistant: bool,
+    pub(super) is_provisional: bool,
     pub(super) allow_a2ui: bool,
     pub(super) settled: bool,
     pub(super) aborted_or_errored: bool,
@@ -60,7 +62,10 @@ pub(super) struct TurnA2uiSig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ParsedBodyPart {
-    Markdown(String),
+    Markdown {
+        text: String,
+        is_assistant: bool,
+    },
     A2ui {
         key: String,
         raw: String,
@@ -73,6 +78,7 @@ pub(super) struct ParsedTurnBody {
     pub(super) has_a2ui: bool,
     pub(super) parts: Vec<ParsedBodyPart>,
     pub(super) single_markdown: Option<String>,
+    pub(super) single_markdown_is_assistant: bool,
 }
 
 pub(super) fn message_key_from_doc(key: TranscriptMessageKey<'_>) -> String {
@@ -145,18 +151,26 @@ pub(super) fn parse_turn_body(
     let mut all_msg_markdowns = Vec::new();
     let mut pending_md = String::new();
     let mut pending_md_msg_idx: Option<usize> = None;
+    let mut pending_md_has_assistant = false;
+    let mut any_assistant_markdown = false;
 
-    let flush_md =
-        |pending: &mut String, pending_idx: &mut Option<usize>, out: &mut Vec<ParsedBodyPart>| {
-            if !pending.is_empty() {
-                let trimmed = pending.trim_matches(['\r', '\n']);
-                if !trimmed.trim().is_empty() {
-                    out.push(ParsedBodyPart::Markdown(trimmed.to_owned()));
-                }
-                pending.clear();
+    let flush_md = |pending: &mut String,
+                    pending_idx: &mut Option<usize>,
+                    pending_has_assistant: &mut bool,
+                    out: &mut Vec<ParsedBodyPart>| {
+        if !pending.is_empty() {
+            let trimmed = pending.trim_matches(['\r', '\n']);
+            if !trimmed.trim().is_empty() {
+                out.push(ParsedBodyPart::Markdown {
+                    text: trimmed.to_owned(),
+                    is_assistant: *pending_has_assistant,
+                });
             }
-            *pending_idx = None;
-        };
+            pending.clear();
+        }
+        *pending_idx = None;
+        *pending_has_assistant = false;
+    };
 
     for (msg_idx, msg) in messages.iter().enumerate() {
         let mut msg_md = String::new();
@@ -171,9 +185,13 @@ pub(super) fn parse_turn_body(
                     }
                 }
                 pending_md.push_str(&msg.text);
+                if !msg.text.trim().is_empty() {
+                    pending_md_has_assistant |= msg.is_assistant;
+                }
                 pending_md_msg_idx = Some(msg_idx);
             }
             if !msg_md.trim().is_empty() {
+                any_assistant_markdown |= msg.is_assistant;
                 all_msg_markdowns.push(msg_md);
             }
             continue;
@@ -194,12 +212,20 @@ pub(super) fn parse_turn_body(
                             }
                         }
                         pending_md.push_str(md);
+                        if !md.trim().is_empty() {
+                            pending_md_has_assistant |= msg.is_assistant;
+                        }
                         pending_md_msg_idx = Some(msg_idx);
                     }
                 }
                 Part::A2ui(raw) => {
                     has_a2ui = true;
-                    flush_md(&mut pending_md, &mut pending_md_msg_idx, &mut parts);
+                    flush_md(
+                        &mut pending_md,
+                        &mut pending_md_msg_idx,
+                        &mut pending_md_has_assistant,
+                        &mut parts,
+                    );
                     parts.push(ParsedBodyPart::A2ui {
                         key: a2ui_block_key(turn_key, &msg.message_key, block_index),
                         raw: raw.to_owned(),
@@ -210,24 +236,33 @@ pub(super) fn parse_turn_body(
             }
         }
         if !msg_md.trim().is_empty() {
+            any_assistant_markdown |= msg.is_assistant;
             all_msg_markdowns.push(msg_md);
         }
     }
 
     if !has_a2ui {
         let joined = all_msg_markdowns.join("\n\n");
+        let has_text = !joined.trim().is_empty();
         return ParsedTurnBody {
             has_a2ui: false,
             parts: Vec::new(),
-            single_markdown: (!joined.trim().is_empty()).then_some(joined),
+            single_markdown: has_text.then_some(joined),
+            single_markdown_is_assistant: has_text && any_assistant_markdown,
         };
     }
 
-    flush_md(&mut pending_md, &mut pending_md_msg_idx, &mut parts);
+    flush_md(
+        &mut pending_md,
+        &mut pending_md_msg_idx,
+        &mut pending_md_has_assistant,
+        &mut parts,
+    );
     ParsedTurnBody {
         has_a2ui: true,
         parts,
         single_markdown: None,
+        single_markdown_is_assistant: false,
     }
 }
 

@@ -12,6 +12,9 @@ use crate::ui_helpers::{
 mod a2ui_mount;
 #[cfg(test)]
 mod a2ui_tests;
+mod text_reveal;
+#[cfg(test)]
+mod text_reveal_tests;
 use a2ui_mount::*;
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use std::borrow::Cow;
@@ -47,6 +50,7 @@ use tekes_ui_motion::{Motion, MotionOptions, MotionSpec, Spring};
 use tekes_ui_scene::{ImageQuad, Rect, Scene, Size, TransformedImageQuad};
 use tekes_ui_text::{LabelOptions, LabelOverflow};
 use tekes_ui_tokens::{Spacing, proposal, proposal::layout::MainAxisDistribution};
+use text_reveal::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TranscriptIntent {
@@ -765,6 +769,22 @@ impl TurnRenderModel {
             && self.can_fork == other.can_fork
     }
 
+    fn has_assistant_prose(&self) -> bool {
+        self.output_messages
+            .iter()
+            .any(|m| m.is_assistant && !m.text.trim().is_empty())
+    }
+
+    fn has_provisional_assistant(&self) -> bool {
+        self.output_messages
+            .iter()
+            .any(|m| m.is_assistant && m.is_provisional)
+    }
+
+    fn is_live_for_reveal(&self) -> bool {
+        self.is_turn_running || self.has_provisional_assistant()
+    }
+
     fn activity_title(&self, locale: crate::AgentLocale) -> String {
         let has_reason = !self.reasoning_parts.is_empty();
         let tool_count = self.tools.len();
@@ -910,6 +930,7 @@ pub struct TranscriptSurface {
     has_pending_submission: bool,
     last_composer_occlusion: f32,
     needs_post_layout_paged_reconcile: bool,
+    text_reveal: TranscriptTextRevealTracker,
 }
 
 impl Default for TranscriptSurface {
@@ -1008,6 +1029,7 @@ impl TranscriptSurface {
             has_pending_submission: false,
             last_composer_occlusion: 0.0,
             needs_post_layout_paged_reconcile: false,
+            text_reveal: TranscriptTextRevealTracker::new(),
         }
     }
 
@@ -1049,6 +1071,7 @@ impl TranscriptSurface {
         }
         self.a2ui_scope = scope;
         self.reset_a2ui_runtime();
+        self.text_reveal.mark_auth_changed();
     }
 
     pub fn drain_a2ui_actions(&mut self) -> Vec<(RunScope, u64, String, String)> {
@@ -1173,6 +1196,16 @@ impl TranscriptSurface {
             .get(turn_key)
             .cloned()
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn tracked_reveal_segment_count(&self) -> usize {
+        self.text_reveal.tracked_segment_count()
+    }
+
+    #[cfg(test)]
+    fn has_tracked_reveal_segment(&self, turn_key: &str, segment_idx: usize) -> bool {
+        self.text_reveal.has_segment(turn_key, segment_idx)
     }
 
     fn apply_turn_feedback_rating(
@@ -1547,6 +1580,7 @@ impl TranscriptSurface {
         if let Some(st) = self.chevron_states.remove(&old_chev_key) {
             self.chevron_states.entry(new_chev_key).or_insert(st);
         }
+        self.text_reveal.adopt_turn_identity(old_key, new_key);
     }
 
     fn next_doc_revision(&mut self, reading_key: &str) -> u64 {
@@ -1980,28 +2014,74 @@ impl TranscriptSurface {
         turn: &TurnRenderModel,
         base: u64,
         parsed_body: Option<&ParsedTurnBody>,
+        reveal_ctx: TurnRevealContext,
     ) -> Option<Content> {
-        let make_rich = |surface: &mut Self, id: ComponentId, markdown: &str, suffix: &str| {
+        let mut active_reveal_segments = BTreeSet::new();
+        let is_live_turn = turn.is_live_for_reveal();
+        let make_rich = |surface: &mut Self,
+                         id: ComponentId,
+                         markdown: &str,
+                         suffix: &str,
+                         is_assistant: bool,
+                         segment_idx: usize,
+                         active_reveal_segments: &mut BTreeSet<usize>| {
             surface.rich_doc_revision = surface.rich_doc_revision.saturating_add(1).max(1);
             let doc = RichDocument::from_styled_markdown(markdown);
-            let rich = RichContent::new(
+            let reveal_state = surface.text_reveal.resolve_segment(
+                &turn.turn_key,
+                segment_idx,
+                doc.text(),
+                is_assistant,
+                is_live_turn,
+                reveal_ctx,
+            );
+            if is_assistant && !surface.text_reveal.is_empty() {
+                active_reveal_segments.insert(segment_idx);
+            }
+            let mut rich = RichContent::new(
                 format!("turn-rich-{dest_key}-{}{suffix}", turn.turn_key),
                 surface.rich_doc_revision,
                 doc,
             )
             .expect("valid turn RichContent")
             .with_markdown_preferences();
+            if let Some(state) = reveal_state {
+                rich = rich.with_text_reveal(state);
+            }
             Content::new(id, rich)
         };
 
         let Some(parsed) = parsed_body.filter(|p| p.has_a2ui) else {
-            let markdown = match parsed_body {
-                Some(parsed) => parsed.single_markdown.as_deref()?,
-                None if !turn.assistant_markdown.is_empty() => turn.assistant_markdown.as_str(),
-                None => return None,
+            let (markdown, is_assistant) = match parsed_body {
+                Some(parsed) => match parsed.single_markdown.as_deref() {
+                    Some(md) => (md, parsed.single_markdown_is_assistant),
+                    None => {
+                        self.text_reveal
+                            .prune_turn_segments(&turn.turn_key, &active_reveal_segments);
+                        return None;
+                    }
+                },
+                None if !turn.assistant_markdown.is_empty() => {
+                    (turn.assistant_markdown.as_str(), turn.has_assistant_prose())
+                }
+                None => {
+                    self.text_reveal
+                        .prune_turn_segments(&turn.turn_key, &active_reveal_segments);
+                    return None;
+                }
             };
             let rich_id = ComponentId(base + 16);
-            let content = make_rich(self, rich_id, markdown, "");
+            let content = make_rich(
+                self,
+                rich_id,
+                markdown,
+                "",
+                is_assistant,
+                0,
+                &mut active_reveal_segments,
+            );
+            self.text_reveal
+                .prune_turn_segments(&turn.turn_key, &active_reveal_segments);
             self.turn_rich_ids.insert(turn.turn_key.clone(), rich_id);
             self.turn_all_rich_ids
                 .insert(turn.turn_key.clone(), vec![rich_id]);
@@ -2014,10 +2094,14 @@ impl TranscriptSurface {
         let mut a2ui_keys = Vec::new();
         let mut a2ui_interactive_ids = Vec::new();
         let mut a2ui_blocks = Vec::new();
+        let mut preceding_a2ui = 0usize;
 
         for (part_idx, part) in parsed.parts.iter().enumerate() {
             match part {
-                ParsedBodyPart::Markdown(md) => {
+                ParsedBodyPart::Markdown {
+                    text: md,
+                    is_assistant,
+                } => {
                     let is_first = all_rich_ids.is_empty();
                     let rich_id = if is_first {
                         ComponentId(base + 16)
@@ -2029,7 +2113,15 @@ impl TranscriptSurface {
                     } else {
                         format!("-part-{part_idx}")
                     };
-                    body_parts.push(make_rich(self, rich_id, md, &suffix));
+                    body_parts.push(make_rich(
+                        self,
+                        rich_id,
+                        md,
+                        &suffix,
+                        *is_assistant,
+                        preceding_a2ui,
+                        &mut active_reveal_segments,
+                    ));
                     if is_first {
                         self.turn_rich_ids.insert(turn.turn_key.clone(), rich_id);
                     }
@@ -2066,9 +2158,12 @@ impl TranscriptSurface {
                         }
                     }
                     a2ui_blocks.push((key.clone(), raw.clone()));
+                    preceding_a2ui = preceding_a2ui.saturating_add(1);
                 }
             }
         }
+        self.text_reveal
+            .prune_turn_segments(&turn.turn_key, &active_reveal_segments);
 
         if !all_rich_ids.is_empty() {
             self.turn_all_rich_ids
@@ -2108,6 +2203,7 @@ impl TranscriptSurface {
         turn: &TurnRenderModel,
         expanded: bool,
         parsed_body: Option<&ParsedTurnBody>,
+        reveal_ctx: TurnRevealContext,
     ) -> Content {
         let slot = self.slot_for_turn(&turn.turn_key);
         let base = TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE;
@@ -2397,7 +2493,8 @@ impl TranscriptSurface {
         }
 
         let mut assistant_body: Option<Content> = None;
-        if let Some(body) = self.build_assistant_body(dest_key, turn, base, parsed_body) {
+        if let Some(body) = self.build_assistant_body(dest_key, turn, base, parsed_body, reveal_ctx)
+        {
             if turn.is_settled_output {
                 assistant_body = Some(body);
             } else {
@@ -3411,15 +3508,28 @@ impl TranscriptSurface {
             self.mounted_turn_sigs.clear();
             self.mounted_turn_order.clear();
 
+            let reveal_plan = self.text_reveal.begin_switched_document(
+                &reading_key,
+                &self.search_query,
+                snapshot,
+                current_dest,
+                migrated_echo_slot.as_deref(),
+                &desired_keys,
+                |k| desired_sigs[k].turn.is_live_for_reveal(),
+                |k| desired_sigs[k].turn.has_assistant_prose(),
+            );
             let mut built_turns = Vec::with_capacity(desired_keys.len());
             for key in &desired_keys {
                 let sig = &desired_sigs[key];
                 let parsed = parsed_bodies.get(key);
+                let reveal_ctx =
+                    reveal_plan.context_for_turn(sig.turn.is_live_for_reveal(), desired_keys.len());
                 built_turns.push(self.build_turn_content(
                     dest_key,
                     &sig.turn,
                     sig.expanded,
                     parsed,
+                    reveal_ctx,
                 ));
             }
             let _ = self.a2ui_surfaces.0.drain_actions();
@@ -3436,6 +3546,7 @@ impl TranscriptSurface {
                 self.doc_version = Some(ver);
                 self.selected_key = reading_key.clone();
                 self.last_dest_key = dest_key.to_owned();
+                self.text_reveal.commit_destination(current_dest);
                 self.mounted_turn_sigs = desired_sigs;
                 self.mounted_turn_order = desired_keys;
                 self.refresh_mounted_turn_indices();
@@ -3444,6 +3555,34 @@ impl TranscriptSurface {
                 }
             }
             return;
+        }
+
+        let reveal_plan = self.text_reveal.begin_same_document(
+            &reading_key,
+            snapshot,
+            auth_changed,
+            &self.mounted_turn_order,
+            &desired_keys,
+        );
+        if matches!(
+            reveal_plan,
+            SameDocRevealPlan::SnapshotBoundary | SameDocRevealPlan::AuthChanged
+        ) {
+            self.text_reveal
+                .rebaseline_mounted_segments(host, &self.turn_all_rich_ids);
+        }
+        if matches!(reveal_plan, SameDocRevealPlan::SnapshotBoundary) {
+            self.text_reveal.prune_non_live_turns(|k| {
+                desired_sigs
+                    .get(k)
+                    .is_some_and(|s| s.turn.is_live_for_reveal())
+            });
+        } else {
+            self.text_reveal.prune_superseded_turns(&desired_keys, |k| {
+                desired_sigs
+                    .get(k)
+                    .is_some_and(|s| s.turn.is_live_for_reveal())
+            });
         }
 
         let captured_id = host.pointer_capture().map(|(id, _)| id);
@@ -3553,6 +3692,8 @@ impl TranscriptSurface {
             changed_indices.push(idx);
         }
         let order_changed = self.mounted_turn_order != desired_keys;
+        self.text_reveal
+            .mark_deferred_on_boundary(&reveal_plan, &deferred_keys);
 
         // Preserve previous signatures for deferred turns so the next sync after release applies them.
         let mut next_mounted_sigs = desired_sigs.clone();
@@ -3605,6 +3746,7 @@ impl TranscriptSurface {
         let mut remove_ids = Vec::new();
         for key in &removed_keys {
             self.release_turn_metadata(key);
+            self.text_reveal.remove_turn(key);
             if let Some(&slot) = self.turn_key_to_slot.get(key) {
                 remove_ids.push(ComponentId(
                     TRANSCRIPT_TURN_BASE + slot * TRANSCRIPT_TURN_STRIDE,
@@ -3626,11 +3768,24 @@ impl TranscriptSurface {
             let key = &desired_keys[idx];
             let sig = &desired_sigs[key];
             let parsed = parsed_bodies.get(key);
+            let reveal_ctx = self.text_reveal.context_for_same_doc_turn(
+                &reveal_plan,
+                idx,
+                key,
+                self.mounted_turn_sigs
+                    .get(key)
+                    .map(|s| s.turn.is_live_for_reveal()),
+                self.mounted_turn_sigs
+                    .get(key)
+                    .map(|s| s.turn.has_assistant_prose()),
+                sig.turn.is_live_for_reveal(),
+            );
             insert_contents.push(self.build_turn_content(
                 dest_key,
                 &sig.turn,
                 sig.expanded,
                 parsed,
+                reveal_ctx,
             ));
         }
         let _ = self.a2ui_surfaces.0.drain_actions();
@@ -3686,6 +3841,7 @@ impl TranscriptSurface {
                         &sig.turn,
                         sig.expanded,
                         parsed,
+                        TurnRevealContext::passive(),
                     ));
                 }
                 let _ = self.a2ui_surfaces.0.drain_actions();
@@ -3991,6 +4147,7 @@ impl TranscriptSurface {
 
     /// Arm streaming paged output for an explicit user send and resume following.
     pub fn on_user_submit(&mut self, host: &mut ContentHost) {
+        self.text_reveal.on_user_submit();
         self.paged_output
             .on_user_submit(self.mounted_turn_order.last().cloned());
         Self::follow_latest(host);
@@ -4983,6 +5140,8 @@ fn collect_turn_models(
                         entry.output_messages.push(TurnOutputMessage {
                             message_key,
                             text: item.text.clone(),
+                            is_assistant: item.kind == TranscriptItemKind::Assistant,
+                            is_provisional: item.is_provisional,
                             allow_a2ui,
                             settled: !item.is_provisional && item.is_final,
                             aborted_or_errored,
@@ -5216,6 +5375,8 @@ fn collect_turn_models(
                 output_messages.push(TurnOutputMessage {
                     message_key: message_key_from_doc(output.key),
                     text: output.item.text.clone(),
+                    is_assistant: output.item.kind == TranscriptItemKind::Assistant,
+                    is_provisional: output.item.is_provisional,
                     allow_a2ui,
                     settled,
                     aborted_or_errored,
