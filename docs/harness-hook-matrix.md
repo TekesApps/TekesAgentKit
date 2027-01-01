@@ -2,6 +2,8 @@
 
 2027-01-01 · [统一契约](unified-hooks.md) · [推演](hooks-p0-scenarios.md) · [#204](https://github.com/TekesApps/TekesAgentKit/issues/204)。**产品范围只有 Kernel、Pi、DSH。** 其余三者只用来检查契约假设，未排接入、依赖、适配器或发布工作。
 
+[AgentKit 内部边界](agentkit-endpoint-boundaries.md) · [端点逐项补齐计划](hook-gap-plan.md)
+
 ## 结论与证据等级
 
 CLI 是启动入口。接口语义取决于启动的是单次结构化输出、双向协议、嵌入式 SDK，还是有权限在执行前作决定的原生扩展。stdout 上一个叫 start 的事件也可能只代表预检。将它当成可以阻断的通知，会同时误报执行状态与授权强度。
@@ -30,16 +32,16 @@ CLI 是启动入口。接口语义取决于启动的是单次结构化输出、�
 | 工具 pre / post | [hook.rs](https://github.com/TekesApps/TekesKernel/blob/96338ef551aba0404c12f85bb0484f9f027a82eb/crates/tools/src/hook.rs) 和 [pipeline.rs](https://github.com/TekesApps/TekesKernel/blob/96338ef551aba0404c12f85bb0484f9f027a82eb/crates/tools/src/pipeline.rs) | pre 可 allow、deny、mutate、ask。保留 tool_call，变换记录 effective_execution。post 可附注或扣留返回结果。Open 与 Closed 分别协商，扣留不能撤销副作用 |
 | 生命周期 format 2 | [事件枚举](https://github.com/TekesApps/TekesKernel/blob/96338ef551aba0404c12f85bb0484f9f027a82eb/crates/tools/src/lifecycle_hook.rs) 和 [worker 调用](https://github.com/TekesApps/TekesKernel/blob/96338ef551aba0404c12f85bb0484f9f027a82eb/crates/worker/src/lifecycle_hooks.rs) | turn.before 是前置通知，context.prepare 才可补充上下文，context.before_compact 是压缩前通知。tool.completed、turn.settled 分别观察 ToolResult、Settle。崩溃窗口可能重投，按 event_id 去重 |
 
-AgentKit 当前可消费端点事实和待答请求。上述进程钩子由 Kernel 自己拥有，不等于外部订阅者能返回同步决定。离线观察与在线监听看到同一事件应合并来源，不能补跑原生 hooks。原生程序不依赖本库也能运行。
+AgentKit 当前可消费端点事实和待答请求。上述进程钩子由 Kernel 自己拥有，不等于外部订阅者能返回同步决定。tool_execution_started 在调用 backend 之前写入，只能证明派发进入该边界。离线观察与在线监听看到同一事件应合并来源，不能补跑原生 hooks。原生程序不依赖本库也能运行。
 
 <a id="pi"></a>
 ## Pi
 
 核对 [Pi 1.12.0 发布包](https://registry.npmjs.org/@earendil-works/pi-coding-agent/1.12.0) 随包 docs/extensions.md、dist/core/extensions/runner.js 和 dist/modes/rpc/rpc-mode.js。另见[上游类型](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/extensions/types.ts)、[本仓适配器](../crates/endpoint-pi/src/lib.rs)及[已有扩展](../integrations/pi-a2ui/index.mjs)。
 
-- RPC 的 prompt、steer、abort、get_state、get_entries 和 extension_ui_request 各有目的。根据 leafId / parentId 重建当前分支。agent_start、agent_settled、message_end、session_switch、auto_compaction_end 等触发刷新。提交前保存 pending，ACK 后 accepted，重连缺 ACK 不自动发送。回答绑定原进程，请求退出后作废。
+- RPC 的 prompt、steer、abort、get_state、get_entries 和 extension_ui_request 各有目的。根据 leafId / parentId 重建当前分支。agent_start、agent_settled、message_end、session_switch 等触发刷新。1.12.0 的 agent-session.js 发出 compaction_start / compaction_end，当前专项刷新条件仍匹配 auto_compaction_end。其他事件可经 native-event 透传，但专项刷新未对齐，见 [A12](hook-gap-plan.md#pi)。提交前保存 pending，ACK 后 accepted，重连缺 ACK 不自动发送。回答绑定原进程，请求退出后作废。
 - `agent_end` 后可有重试、压缩或排队任务。`agent_settled` 更适合映射 run.idle，不能直接映射业务成功。`tool_execution_start` 在预检就可出现，映射 tool.requested。未知工具或无效参数可能绕过 tool_call，阻止或中断后可无 tool_result 而有带错误的 tool_execution_end。
-- 扩展可在 before_agent_start 增补材料、在 tool_call 阻止或修改输入、在 tool_result 调整结果。后续扩展仍可能改变输入。当前 A2UI 扩展使用上下文入口，不能当作通用授权桥。普通 RPC 的 bash、用户命令、其他扩展的副作用均不据此取得全路径保证。子运行按已安装受管扩展的目录与归属协商，不能假设裸 RPC 有同样能力。
+- 扩展可在 before_agent_start 增补材料、在 tool_call 阻止或修改输入、在 tool_result 调整结果。后续扩展仍可能改变输入。当前 A2UI 扩展使用上下文入口，不能当作通用授权桥。1.12.0 已加载的 tool_call 处理者抛错会阻断该调用，普通 RPC bash 另走 user_bash。不能推导出缺少扩展、超时或其他进程也受保护。子运行按已安装受管扩展的目录与归属协商，不能假设裸 RPC 有同样能力。
 
 <a id="dsh"></a>
 ## DSH
@@ -47,7 +49,7 @@ AgentKit 当前可消费端点事实和待答请求。上述进程钩子由 Kern
 核对 [Remote 适配器](../crates/endpoint-dsh/src/lib.rs)、[版本探针](dsh-runtime-probe.md)、[现有系统提示插件](../integrations/dsh-a2ui/index.mjs)以及上游[架构](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)和[插件示例](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/cookbook/extension-cookbook.md)。
 
 - 已有 Remote 用 requestId 关联提交。follow/page 展开 packed rows，按原生 seq 和边界回读。assistant-stream 以 revision/index 校验，缺口重新同步。`$events` 的 waterfall 只把 approval/request 与 user-questions/request 放进相应待答通道，按 clientId、eventId 和 agent 归属回复。cancel 使等待失效。观察目录的客户端不能代答。
-- Host 内 `agent/pre-step`、`agent/turn-stopping` 与已提交的 turn/start、turn/end 属于不同阶段。停止前回调不能替代结算。`tools/pre-execute` 的决定可为 allow、deny、cancel、ask。`tools/post-execute` 可处理返回内容、值或反馈。前者的决定枚举不承诺任意输入改写。已有 A2UI 插件注册 systemPrompt.section，版本路由也不证明拦截器已安装。
+- Host 内 `agent/pre-step`、`agent/turn-stopping` 与已提交的 turn/start、turn/end 属于不同阶段。停止前回调不能替代结算。`tools/pre-execute` 的决定可为 allow、deny、cancel、ask。`tools/post-execute` 可处理返回内容、值或反馈。0.4.0-alpha.1 的参数在策略前已深度冻结，pre 决定明确排除输入改写。允许后还可有单向拒绝的 ToolGuard。tools/execute 是可短路的包装层，单凭进入此层不能证明工具体已经运行。已有 A2UI 插件注册 systemPrompt.section，版本路由也不证明拦截器已安装。
 - 可对已核实父子归属的目标按目录继续或取消。普通 fork 没有临时 discard 保证。外部 Host 未声明插件、版本或权限时只使用已有 Remote 能力，不能修改其 profile 来满足组件要求。
 
 | 发布包源码复核 | 范围 |
