@@ -9,12 +9,12 @@
 | P0 | 今天可以直接组合的能力 | 完整目标额外需要什么 | 最小归属 |
 |---|---|---|---|
 | [1 任务与运行](#runs) | 提交一次、看队列与轮次、查历史与原生操作、响应审批、停止可控运行 | 跨多次尝试的同一目标、角色交接与停止后禁止再派发 | 单次用核心。跨运行才选 WorkflowKit，无 TaskKit |
-| [2 工作树隔离](#workspace) | 独立 Workspace Service 的授权文件、Git 状态、分支、差异与 turn changes | 受管工作树生命周期、真实写入范围、多仓整组就绪和交接 | 单仓补 Kernel 仓内服务。多仓计划用 WorkspaceKit |
+| [2 工作树隔离](#workspace) | 独立 Workspace Service 的授权文件、Git 状态、分支、差异与 turn changes | 受管工作树生命周期、真实写入范围、多仓整组就绪和交接 | 需要自动创建时评估独立服务。多仓协调才考虑 WorkspaceKit |
 | [3 交付与复验](#review) | 看已提交消息、资产引用、差异和原始结果，向明确目标提交反馈 | 哪份产物被测、哪条反馈属于哪一版、谁在何条件下接收 | 有版本和决定才用 ReviewKit，单人也可独立用 |
 | [4 受限 Computer Use](#tools) | 观察工具阶段、批准或拒绝、查看已知操作状态 | 约束实际调用路径、逐次授权、输入前验窗、撤回及真实效果查询 | 补 Kernel MCP 和现有 TekesComputerUse，三个新组件均非前提 |
-| [5 角色与独立复核](#workflow) | 查看 child、有界历史、用量和运行终态，显式创建另一根会话 | 资格、材料范围、尝试、跨运行预算、停派与返工 | WorkflowKit。需要验收时组合 ReviewKit，需要受管目录时组合 WorkspaceKit |
+| [5 角色与独立复核](#workflow) | 查看 child、有界历史、用量和运行终态，显式创建另一根会话 | 资格、材料范围、尝试、跨运行预算、停派与返工 | WorkflowKit。需要验收时组合 ReviewKit，共享多仓计划时再评估 WorkspaceKit |
 
-**建议在 TekesAgentKit 仓内保留三个可选、无 UI 的模块边界。** Workspace 和 Review 均能单独调用。Workflow 首先只协调明确选择的运行，按任务要求注入另外两项能力。普通聊天不加载三个组件，单次使用不产生它们的文件。先按模块隔离依赖，有独立编译需求再拆 crate。有脱离 AgentKit 的实际消费者、独立发布周期和稳定交换格式时再评估拆仓。
+**建议在 TekesAgentKit 仓内保留三个可选的职责边界。** 其中 WorkspaceKit 暂作多仓协调场景的名称，是否独立成模块取决于实际复用需求。独立工作区服务和 Review 可以分别使用。Workflow 首先只协调明确选择的运行，按任务要求注入另外两项能力。普通聊天不加载三个组件，单次使用不产生它们的文件。先按模块隔离依赖，有独立编译需求再拆 crate。有脱离 AgentKit 的实际消费者、独立发布周期和稳定交换格式时再评估拆仓。
 
 <a id="basis"></a>
 ## 核对依据和上限
@@ -63,7 +63,28 @@
 **引入组件的界线。** 一次运行或查看既有 Goal 无需持久化新对象。若要求在原端尚未收到请求时也能找回用户的派发意图，或把两个会话认作同一目标的不同尝试，就交给 Workflow。保持原生运行引用纯净，旧方案中 taskId、attemptId、role 等作为可选关联存入 Workflow。
 
 <a id="workspace"></a>
-## 2　WorkspaceKit 管整组，服务管单仓 · #201 / Kernel #190 / Tekes #129
+## 2　何时才需要 WorkspaceKit · #201 / Kernel #190 / Tekes #129
+
+**为什么提出这项能力。** [最初的两仓用例](https://github.com/TekesApps/Tekes/blob/670311d27ca19bf3d634baac224aaee79976632a/docs/design-p0-agent-workflows.md#trees)要求两个仓库从指定版本分别准备，依赖也指向指定候选。A 完成而 B 失败时，换一个客户端仍能找到 A，只处理 B，防止误用主目录或重复创建。Git 能列出工作树，无法仅凭该列表知道用户指定了哪一组仓库、哪几个必须同时就绪。
+
+| 实际需要 | 最小处理方式 |
+|---|---|
+| 指定已有目录，包括用户或外部工具预先建好的 worktree | 用会话已有执行范围和现有文件、Git 接口。无需增加工作区记录 |
+| 一个工作流偶尔要核对两个已知目录 | 在该工作流内引用各目录和必要版本，按需查询。不引入单独的计划文件或新 Kit |
+| 需要自动创建、查回执或回收单仓工作树 | 评估独立的受授权服务。单仓动作不需要多仓协调组件 |
+| 多个独立消费者需要共享同一组工作树的准备、故障恢复、交接和回收 | 才考虑提取下面的 WorkspaceKit 契约。迁移后以计划引用替代重复记录 |
+
+**核心只理解会话执行范围。** [Kernel 执行契约](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/spec/session-execution.md)允许一个 cwd 和多项读写范围，不管理项目身份。创建时固定 execution，写范围受读范围限制。Native 的 [normalize_kernel_create_payload](../crates/endpoint-kernel/src/lib.rs) 保留显式 execution，移除 workspaceId 和 projectFolders。仅给 cwd 不会自动授权其他目录。原始 endpoint 可使用自己的术语，公共 Session 和 Hooks 不要求 WorkspaceId、注册表、项目生命周期或工作区状态库。现有独立 WorkspaceServiceEndpoint 和兼容投影保持原状。
+
+**若上层需要 workspace 词汇。** 在可选的无 UI 适配层按下表翻译。下面的名称是消费端示例，未加入公共 Hook 枚举。普通消费者可直接使用原始会话能力。
+
+| 权威来源 | 上层可选表达 | 不能推出 |
+|---|---|---|
+| 已确认会话及有权读取的 execution 快照 | `workspace.scopeResolved`，保留来源、会话、范围及已知字段。只有 cwd 时标记其他范围未知 | 不能补全权限、生成共享 Workspace 身份或声称发生了切换 |
+| 已登记路径的文件变化通知 | `workspace.fileChanged`，保留原路径授权边界及版本或缺失标记 | 不保证覆盖整个目录，不能推断 Git 变更已完成 |
+| 外部组件显式改变分组、选择或确认多仓就绪 | 由组件自行通报选择或就绪结果，并注明来源与版本 | 不能写回 Kernel，也不能给进行中的会话增加访问权 |
+
+仅切换上层分组时，由切换产生的原生事件数应为零，权限不变。两个会话指向同一路径时仍按各自权限读取。没有消费者需要上述别名时，直接省略适配层。多仓校验只在已有派发检查时交回允许或拒绝，Kernel 无需解析计划。
 
 现有 [WorkspaceMethod](../crates/contract/src/workspace.rs) 可查 Git、文件和轮次变更，未提供下列受管工作树方法。仅选择已有目录、查看差异或使用已授权 Git 能力时直接复用服务。单仓受管操作也应允许独立 CLI 直调未来的[服务契约](https://github.com/TekesApps/TekesKernel/issues/190)。
 

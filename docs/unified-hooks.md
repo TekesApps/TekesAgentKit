@@ -123,6 +123,8 @@
 
 ## 可选组件的领域操作示例
 
+**Workspace 是可选消费语义。** 公共 Session 与 Hooks 无须维护 Workspace 实体。Native 保持原生 execution 的语义，一个主目录可以附带多个授权目录。可选适配器按[目录映射规则](p0-component-boundaries.md#workspace)表达已确认的范围或文件变化，保留来源和覆盖范围。下表的准备与就绪由外部服务或协调者提供，不能从目录列表翻译出来。
+
 | 所有者 | 可独立注册的领域语义 | 事实依据及边界 |
 |---|---|---|
 | Workspace · #201 | `workspace.prepare / inspect / release`、`workspace.readinessChanged`，给 dispatch.guard 提供当前计划约束 | 服务逐仓回执和 generation。组件负责计划，核心不认识 Git |
