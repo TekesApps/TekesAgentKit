@@ -228,3 +228,15 @@ capability; that failure is retained separately from the corrected fixture pass.
 There were no paid model requests, daily-instance changes, GUI acceptance, main
 merge or release in this candidate batch. This does not close the broader Web
 capability gaps or re-label historical performance failures.
+
+## 统一 Hooks 的适配边界（设计，2027-01-01）
+
+以上矩阵记录现有能力。[契约 #204](unified-hooks.md) 及[三端源码核对与外部样本](harness-hook-matrix.md)是拟议的增量映射，未向现有端点、Web 或原生客户端开放新方法。
+
+| 来源 | 可作为统一语义的现有依据 | 须另证实的引擎内干预 |
+|---|---|---|
+| Native | 在线 journal、固定上界、原生 actionable。公开文件来源按独立清单评估 | 授权 profile 中实际启用的 pre/post 和生命周期 binding、故障策略与最终入参。单有读取权不够 |
+| Pi | RPC 事件及 get_entries、原进程 UI 请求、提交 receipt | 当前进程已加载的扩展、工具覆盖范围与顺序。tool_execution_start 只证明进入预检 |
+| DSH | follow/page、实时 revision/index、本 client 的 waterfall | Host 内 tools/pre-execute 与 tools/post-execute 插件及权限。版本探针不证明插件安装 |
+
+[运行操作 #199](https://github.com/TekesApps/TekesAgentKit/issues/199) 后续逐端记录预设、缺口、查询边界和不可用原因。现有 ProjectionSubscription 的合并刷新继续用于展示。重放不驱动外部效果，未支持的严格要求不得以观察模式代替。
