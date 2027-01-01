@@ -2,7 +2,7 @@
 
 2027-01-01 · 修订提案 · [Epic #14](https://github.com/TekesApps/TekesAgentKit/issues/14) · 待办。本文给出接口与责任边界。未启动实现，不要求新仓库或改变当前发布。
 
-**主线复评。** Kernel 和 Native 的本地候选已完成限定范围的对照。见[五项 P0 组件边界](p0-component-boundaries.md)。单次运行直接使用核心，工作区计划、版本验收与跨运行协调建议分别按需组合。受限输入继续由执行端保障。本文保留原设计范围，组件未实施，Pi、DSH 暂缓。
+**主线复评。** Kernel 和 Native 的本地候选已完成限定范围的对照。见[五项 P0 组件边界](p0-component-boundaries.md)。[Workflow 与 Review 复评](workflow-review-assessment.md)将普通交接、查阅和批注留在现有能力内。下文的组件名称表达职责，暂不单独建 Kit。受限输入继续由执行端保障。本文保留原设计范围，组件未实施，Pi、DSH 暂缓。
 
 ## 统一 Hooks 是组件之间的公共契约
 
@@ -23,7 +23,7 @@
 |---|---|---|
 | contract / session / endpoint-* | 公开能力、会话操作、回执核对、重连及各原生 Harness 的适配 | 每个引擎保持原生身份和存储。无需 UI，不把一个引擎的数据格式强加给其他引擎 |
 | presentation | 从原始事件和可选组件的结果生成与渲染无关的视图状态，保留来源和未知状态 | 可以从来源重建，不持有第二套执行事实 |
-| 可选 workflow 组件 · [#202](https://github.com/TekesApps/TekesAgentKit/issues/202) | 仅负责多次运行之间的协作约定、约束、关系、调度和恢复。按需调用工作区与审阅能力 | 建议先在本仓以独立无 UI 模块或 crate 提供。普通单会话和单独使用其他组件不依赖它 |
+| 可选 workflow 组件 · [#202](https://github.com/TekesApps/TekesAgentKit/issues/202) | 仅负责多次运行之间的协作约定、约束、关系、调度和恢复。按需调用工作区与审阅能力 | 先复用公开操作，只在需要自动恢复时补无 UI 协调逻辑。普通单会话和单独使用其他组件不依赖它 |
 | Workspace 与 Review 组件 | 前者管理服务适配、工作区选择与多仓准备，后者管理版本化材料、批注、验收和复验 | 各自可以独立调用。共享契约不导入桌面绑定。Git 操作与执行回执由服务端提供 |
 | ui/components、ui/bindings、ui/apphost | 现有 Transcript、Composer、Tasks、Summary、ChildRun、Review、Artifact 组成标准容器，也允许单独挂载和定制 | 业务意图回到共享层。基础控件和窗口机制沿用 TekesUI |
 | 应用消费者 | 装配窗口、导航、品牌、Keychain 和系统授权回调，注入可用端点、领域材料或预览器 | 不需要实现执行循环、持久化协议、跨引擎业务状态机或直接解析日志 |

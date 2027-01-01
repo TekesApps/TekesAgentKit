@@ -2,7 +2,7 @@
 
 2027-01-01 · [契约 #204](unified-hooks.md) · [能力证据](harness-hook-matrix.md) · [组件设计](task-execution-and-review.md)。本文逐条推演接口，表中是预期判定，未运行完整的跨组件场景。
 
-**主线复评。** Kernel 和 Native 的本地候选已完成限定范围的对照。见[五项 P0 组件边界](p0-component-boundaries.md)。单次运行直接使用核心，工作区计划、版本验收与跨运行协调建议分别按需组合。受限输入继续由执行端保障。本文保留原设计范围，组件未实施，Pi、DSH 暂缓。
+**主线复评。** Kernel 和 Native 的本地候选已完成限定范围的对照。见[五项 P0 组件边界](p0-component-boundaries.md)。[Workflow 与 Review 复评](workflow-review-assessment.md)将普通交接、查阅和批注留在现有能力内。下文的组件名称表达职责，暂不单独建 Kit。受限输入继续由执行端保障。本文保留原设计范围，组件未实施，Pi、DSH 暂缓。
 
 首轮以最小消费者对照原生事实和双向决定，参见[原生验收向量](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#verification)。以下 P0 用例不作为必须先交付的组件。下表保留原场景假设。具体可用能力以候选证据和复评为准。
 
