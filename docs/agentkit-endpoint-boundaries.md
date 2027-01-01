@@ -1,6 +1,6 @@
 # AgentKit 内部架构与 SessionEndpoint 责任边界
 
-2027-01-01 · [契约 #204](https://github.com/TekesApps/TekesAgentKit/issues/204) · [三端适配 #199](https://github.com/TekesApps/TekesAgentKit/issues/199) · 待办。本文仅作设计。文中的新类型均为候选名称，不承诺已经发布。参阅[逐项补齐表](hook-gap-plan.md)、[公共语义](unified-hooks.md)和[现有能力](session-endpoints.md)。
+2027-01-01 · [契约 #204](https://github.com/TekesApps/TekesAgentKit/issues/204) · [三端适配 #199](https://github.com/TekesApps/TekesAgentKit/issues/199) · 本文保留三端设计。文中的新类型均为候选名称，不承诺已经发布。参阅[逐项补齐表](hook-gap-plan.md)、[公共语义](unified-hooks.md)和[现有能力](session-endpoints.md)。
 
 ## 决策及验收目标
 
@@ -11,7 +11,7 @@
 <a id="native"></a>
 ## 当前主线　Kernel → NativeSessionEndpoint → 公共 Hooks → 消费者
 
-先用 [Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md) 的 [28 项原生职责表](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#points) 作为对照。当前仅做设计。Pi、DSH 维持兼容，不以新增补偿为首阶段目标。下文的领域组件均为候选，待真实消费验证后决定是否需要。
+先用 [Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md) 的 [28 项原生职责表](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#points) 作为对照。Native 的本地候选已完成限定范围对照，见[复评和组件职责](p0-component-boundaries.md)。Pi、DSH 维持兼容。组件仅作设计。
 
 | 边界 | 必须保留 | 禁止替代 |
 |---|---|---|

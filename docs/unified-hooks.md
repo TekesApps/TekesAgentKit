@@ -2,11 +2,13 @@
 
 2027-01-01 · [设计 #204](https://github.com/TekesApps/TekesAgentKit/issues/204) · 待办。下文是 v1 提案，名字用于讨论，未增加运行接口或自动安装插件。
 
+以上为实施前状态，Native 子集已在独立候选验证，未发布。
+
 [六种 Harness 的依据和差异](harness-hook-matrix.md) · [五项 P0 推演](hooks-p0-scenarios.md) · [已有端点](session-endpoints.md) · [组件分工](task-execution-and-review.md)
 
 [AgentKit 内部边界](agentkit-endpoint-boundaries.md) · [端点逐项补齐计划](hook-gap-plan.md)
 
-**阶段安排。** 先按[Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md)和[Native 透传边界](agentkit-endpoint-boundaries.md#native)验证独立 Kernel 与 AgentKit 的一致性。Pi、DSH 保持现有兼容，新增补偿暂缓。下面的组件和跨端场景用于评估需求，主线通过后再决定是否需要 WorkspaceKit、WorkflowKit、ReviewKit 或其他组件。
+**主线复评。** Kernel 和 Native 的本地候选已完成限定范围的对照。见[五项 P0 组件边界](p0-component-boundaries.md)。单次运行直接使用核心，工作区计划、版本验收与跨运行协调建议分别按需组合。受限输入继续由执行端保障。本文保留原设计范围，组件未实施，Pi、DSH 暂缓。
 
 ## 决策
 
@@ -119,13 +121,13 @@
 - 无共同写入者时，各组件对自己的记录以预期 revision 和原子更新声明唯一决定权。两个消费者同时抢答，只有取得有效权且原生等待仍匹配的一方可答。没有跨进程排他保证时只允许原生拥有者回答。重复同键不同输入拒绝，同键同输入优先返回既有结果或待核。崩溃后按原键核对，不保证跨进程恰好一次。
 - 停止先冻结新派发，再针对可控制的原目标逐个取消。已发动作分别查效果。界面关闭、流断开、子进程退出与引擎确认已停是不同事实。重连时列出仍未结算的对象。旧代次不得覆盖新目标，即使名称相同。
 
-## 主线验证后再评估的组件扩展示例
+## 可选组件的领域操作示例
 
 | 所有者 | 可独立注册的领域语义 | 事实依据及边界 |
 |---|---|---|
 | Workspace · #201 | `workspace.prepare / inspect / release`、`workspace.readinessChanged`，给 dispatch.guard 提供当前计划约束 | 服务逐仓回执和 generation。组件负责计划，核心不认识 Git |
 | Review · #200 | `review.candidateChanged / evidenceChanged`、`review.submitFeedback / accept` | 固定候选和用户决定。Diff 控件只提供定位意图，不能直接发反馈 |
-| Workflow · #202 | `workflow.assign / stop`、`workflow.attemptChanged`，维护预算、所有权与派发关联 | 原端负责执行，组件仅持跨次关系。没有组件时普通会话照常工作 |
+| Workflow · #202 | `workflow.assign / stop`、`workflow.attemptChanged`，维护预算、角色与派发关联 | 原端负责执行，组件仅持跨次关系。没有组件时普通会话照常工作 |
 | 受限工具 | 复用 interaction、tool 和 operation；专用目标验证由工具提供方完成 | 工具服务核验实际范围和撤回，通用事件不携带服务密钥 |
 
 新增组件应提供有版本的命名空间、输入输出、所需保证、降级、自有事实与恢复样例。组件能单独运行，互相通过显式服务引用组合。卸载 UI 或某一组件不会撤回其他原生会话。优先在现有仓库分模块，独立发布或第二消费方确有需要时再评估拆仓。

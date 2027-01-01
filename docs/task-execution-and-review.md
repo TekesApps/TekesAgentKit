@@ -2,7 +2,7 @@
 
 2027-01-01 · 修订提案 · [Epic #14](https://github.com/TekesApps/TekesAgentKit/issues/14) · 待办。本文给出接口与责任边界。未启动实现，不要求新仓库或改变当前发布。
 
-**阶段安排。** 先按[Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md)和[Native 透传边界](agentkit-endpoint-boundaries.md#native)验证独立 Kernel 与 AgentKit 的一致性。Pi、DSH 保持现有兼容，新增补偿暂缓。下面的组件和跨端场景用于评估需求，主线通过后再决定是否需要 WorkspaceKit、WorkflowKit、ReviewKit 或其他组件。
+**主线复评。** Kernel 和 Native 的本地候选已完成限定范围的对照。见[五项 P0 组件边界](p0-component-boundaries.md)。单次运行直接使用核心，工作区计划、版本验收与跨运行协调建议分别按需组合。受限输入继续由执行端保障。本文保留原设计范围，组件未实施，Pi、DSH 暂缓。
 
 ## 统一 Hooks 是组件之间的公共契约
 
@@ -51,7 +51,7 @@
 | 哪些仓库已就绪、哪些成果属于这个版本 | Workspace 组件的准备引用及原服务收据，Review 组件的候选清单和证据引用。大对象由原资产服务或受托文件存储提供 |
 | 谁接受了哪个版本 | Review 组件记录具体候选、条件版本、用户决定和时间。workflow 引用决定。应用只呈现结果 |
 
-若主线验证后确认需要独立组件，可由组件提供可移植、版本化的文件读写器，允许调用者选择已授权的存放位置。单个原生工作流可直接复用原生事实。跨引擎没有共同上游时，只保存不能从任何一方恢复的关系和用户决定。独立记录归相应组件，禁止把所有会话、日志、密钥、模型输入或每次状态刷新复制进去。未启用协作时不创建协作文件。跨进程以稳定 ID、预期 revision、短时排他写锁和原子替换更新。外部调用不持锁。未知格式不覆盖，内容损坏时保留可读原件和明确诊断。存放位置与拆仓均为设计提案。
+建议各可选组件提供可移植、版本化的文件读写器，允许调用者选择已授权的存放位置。单个原生工作流可直接复用原生事实。跨引擎没有共同上游时，只保存不能从任何一方恢复的关系和用户决定。独立记录归相应组件，禁止把所有会话、日志、密钥、模型输入或每次状态刷新复制进去。未启用协作时不创建协作文件。跨进程以稳定 ID、预期 revision、短时排他写锁和原子替换更新。外部调用不持锁。未知格式不覆盖，内容损坏时保留可读原件和明确诊断。存放位置与拆仓均为设计提案。
 
 ### 从一次请求到独立验收
 
@@ -71,7 +71,7 @@
 
 ### 引用与更新
 
-- `ExecutionRef` 包含可选协作组件产生的 taskId、scopeRevision、attemptId、role、dispatchId、原端点实例和项目身份。目标分为尚未绑定、根会话、同会话有界 child、独立 child。已绑定目标保存 [RunScope](../crates/presentation/src/scope.rs) 和可选 turnId。有界 child 另含父 scope 与 catalog childId。不能靠拆字符串构造地址。
+- `ExecutionRef` 标识原端点、项目与原生运行。taskId、scopeRevision、attemptId、role、dispatchId 由 Workflow 单独关联，单次使用无需生成。目标分为尚未绑定、根会话、同会话有界 child、独立 child。已绑定目标保存 [RunScope](../crates/presentation/src/scope.rs) 和可选 turnId。有界 child 另含父 scope 与 catalog childId。不能靠拆字符串构造地址。
 - `ExecutionObservation` 带原端点、连接代次、本地请求代次、来源路径、可选上游序号、状态、新鲜度和错误。请求模型、服务端选中值、实际调用报告分列，保留供应商、模型、强度和权限的来源。上下文占用和计费用量分别显示。不存在的值为未知。
 - `ExecutionCapabilities` 按当前目标返回查看、创建、继续、停止、查询投递、隔离工作区和强制只读的独立判定。每项为 supported、unsupported 或 unknown，附来源及原因。能取消不能推出能创建，能列目录不能推出能强制只读。网络错误保持错误，不能转写为 unsupported。
 - `ExecutionIntent` 表示经调用者选择的动作，带预期任务版本、尝试、目标、代次和操作键。跨运行时先由协作组件记录关联意图，再检查当前目录与权限，经既有端点路径提交。提交结果区分未发送、已接纳、确定拒绝和结果未知。已接纳不表示已完成。
@@ -93,7 +93,7 @@
 对应 [#201](https://github.com/TekesApps/TekesAgentKit/issues/201)，服务端见 [Workspace Service 提案](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/workspace-and-mcp-operations.md#git)。
 
 1. 由 WorkspaceServiceEndpoint 独立声明受管工作树能力。已有 SessionEndpoint 文件读取、Git 分支列表、Shell 或本机路径均不构成该能力。Workspace 适配器通过已核验的服务版本或能力协商注入支持列表，老 helper 不接收未知变更请求。
-2. 提供类型化的 `gitWorktreeInspect`、`gitWorktreePrepare`、`gitWorktreeOperation`、`gitWorktreeRelease`。请求使用 workspaceId、repositoryPath、可选 treeId、operationId 和方法特定字段，受管根仅由服务端授权。查询回执不能隐式 prepare。释放发生在用户确认后，需先重新 inspect 取得新鲜状态。
+2. 提供类型化的 `gitWorktreeInspect`、`gitWorktreePrepare`、`gitWorktreeOperation`、`gitWorktreeRelease`。独立协商 `gitWorktreeSetWriter`，用于按预期代次领取、移交或解除写入占用。请求使用 workspaceId、repositoryPath、可选 treeId、operationId 和方法特定字段，受管根仅由服务端授权。查询回执不能隐式 prepare。释放发生在用户确认后，需先重新 inspect 取得新鲜状态。
 3. 回执保留 host、服务实例、repo、源 baseOid、treeId、分支、实际工作区引用、generation、状态与具体阻塞。远端返回的路径只在对应远端有意义。切换服务后旧回执可展示给原任务，不绑定当前面板。无法访问或结果待核，保持原目录，不能改走本地。
 4. 复用 WorkspaceBinding 的异步刷新与 git_load_gen。UI 线程仅投递意图和消费不可变快照。准备完成后由 Workspace 组件核对后重新绑定目标，原会话、草稿与 Review 留在原连接。新工作区核对身份后刷新 Files 和 Review。未就绪时禁用依赖新树的写入。
 5. 样例要覆盖 capability 缺失、基线冲突、有忽略文件、同键不同参数、提交已完成而进程退出、查询直到明确结果，以及两个窗口同时释放。核对原有只读 Git 与可选提交能力无回归。

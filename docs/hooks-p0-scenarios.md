@@ -1,10 +1,10 @@
 # 用五项 P0 检验统一 Hooks
 
-2027-01-01 · [契约 #204](unified-hooks.md) · [能力证据](harness-hook-matrix.md) · [组件设计](task-execution-and-review.md)。本文逐条推演接口，表中是预期判定，未运行任何实现或真实会话。
+2027-01-01 · [契约 #204](unified-hooks.md) · [能力证据](harness-hook-matrix.md) · [组件设计](task-execution-and-review.md)。本文逐条推演接口，表中是预期判定，未运行完整的跨组件场景。
 
-**阶段安排。** 先按[Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md)和[Native 透传边界](agentkit-endpoint-boundaries.md#native)验证独立 Kernel 与 AgentKit 的一致性。Pi、DSH 保持现有兼容，新增补偿暂缓。下面的组件和跨端场景用于评估需求，主线通过后再决定是否需要 WorkspaceKit、WorkflowKit、ReviewKit 或其他组件。
+**主线复评。** Kernel 和 Native 的本地候选已完成限定范围的对照。见[五项 P0 组件边界](p0-component-boundaries.md)。单次运行直接使用核心，工作区计划、版本验收与跨运行协调建议分别按需组合。受限输入继续由执行端保障。本文保留原设计范围，组件未实施，Pi、DSH 暂缓。
 
-首轮只用最小消费者对照原生事实和双向决定，覆盖[原生验收向量](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#verification)。以下 P0 用例不作为必须先交付的组件。主线过后记录哪些动作已有公开能力、哪些确实需要共享领域状态，再判断是否立项。
+首轮以最小消费者对照原生事实和双向决定，参见[原生验收向量](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#verification)。以下 P0 用例不作为必须先交付的组件。下表保留原场景假设。具体可用能力以候选证据和复评为准。
 
 ## 结论
 
@@ -12,11 +12,11 @@
 
 | 场景 | 核心能力 | 各组件必须另行提供 | 无法满足时 |
 |---|---|---|---|
-| 1 任务与执行 | dispatch、run、turn、history、operation | Workflow 保存跨运行关系和写入权 | 仅显示已有事实，不重发 |
-| 2 多仓工作树 | 准备与最终 guard、资源 generation、查询 | Workspace 服务的受管目录、租用和逐仓收据 | 部分就绪，拒绝依赖整组的写入 |
+| 1 任务与执行 | dispatch、run、turn、history、operation | Workflow 保存跨运行关系，写入权由执行端落实 | 仅显示已有事实，不重发 |
+| 2 多仓工作树 | 准备与最终 guard，另查服务代次 | Workspace 服务的受管目录、租用和逐仓收据 | 部分就绪，拒绝依赖整组的写入 |
 | 3 交付与复验 | 已确认消息、稳定目标、提交及回执 | Review 的不可变候选、证据、批次和用户决定 | 允许查看，拒绝过期投递及接收 |
 | 4 受限工具 | interaction、tool、operation，必要时 beforeExecute | 引擎约束和工具服务逐次验权、撤回、效果核对 | 缺强制保证则不暴露受限写工具 |
-| 5 角色与独立复核 | 目录、子运行控制、用量、取消 | Workflow 核验独立性、只读、预算和交接 | 人工核对或明确授权的新隔离运行，不能冒充复核 |
+| 5 角色与独立复核 | 按能力查子运行、用量和可控目标，Native 有界 child 仅可观察 | Workflow 核验独立性、只读、预算和交接 | 人工核对或明确授权的新隔离运行，不能冒充复核 |
 
 <a id="cases"></a>
 ## 可复核的输入和预期结果

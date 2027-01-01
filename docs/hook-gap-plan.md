@@ -1,8 +1,8 @@
 # 三个 SessionEndpoint 的 Hooks 缺口与补齐计划
 
-2027-01-01 · 设计，待办 · [#199](https://github.com/TekesApps/TekesAgentKit/issues/199) 维护端点适配，[#204](https://github.com/TekesApps/TekesAgentKit/issues/204) 维护公共契约。参阅[内部边界与结构词典](agentkit-endpoint-boundaries.md#storage)、[核对依据](harness-hook-matrix.md)及[五项推演](hooks-p0-scenarios.md)。无实现或运行验收。
+2027-01-01 · 设计，待办 · [#199](https://github.com/TekesApps/TekesAgentKit/issues/199) 维护端点适配，[#204](https://github.com/TekesApps/TekesAgentKit/issues/204) 维护公共契约。参阅[内部边界与结构词典](agentkit-endpoint-boundaries.md#storage)、[核对依据](harness-hook-matrix.md)及[五项推演](hooks-p0-scenarios.md)。下表是实施前的缺口记录，Native 候选结果见复评。
 
-**阶段安排。** 先按[Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md)和[Native 透传边界](agentkit-endpoint-boundaries.md#native)验证独立 Kernel 与 AgentKit 的一致性。Pi、DSH 保持现有兼容，新增补偿暂缓。下面的组件和跨端场景用于评估需求，主线通过后再决定是否需要 WorkspaceKit、WorkflowKit、ReviewKit 或其他组件。
+**主线复评。** Kernel 和 Native 的本地候选已完成限定范围的对照。见[五项 P0 组件边界](p0-component-boundaries.md)。单次运行直接使用核心，工作区计划、版本验收与跨运行协调建议分别按需组合。受限输入继续由执行端保障。本文保留原设计范围，组件未实施，Pi、DSH 暂缓。
 
 **本表记录调整优先级前的能力评估。** Kernel 各行的“条件、部分”描述旧接口下的上限。主线目标改为在 Kernel 原生补足事实与控制，再由 Native 透传。缺证和不可逆限制仍然成立。三端编号保留作追踪依据，不构成同步实施计划。
 
@@ -135,7 +135,7 @@
 
 1. **Kernel #193 先行。** 以独立客户端核对全部 28 个点位，包含原表已有支持的行。A01–A06 与工具限制回归原生所有者，先完成真实来源、时序和故障定义。
 2. **#204 与 #199 验证 Native。** 在同一保证下比较直连和 SDK，缺少原生证据的项回到 Kernel。留存两条路径的原始输入、事件、回执、权限、指向目标、写入位置及次数。Pi、DSH 只做兼容性回归。
-3. **主线通过后再评估。** 根据无 UI 和定制消费者的实测需求，分别判断是否需要领域 Kit 或外部端点补偿。范围和拆包不在本阶段定案。
+3. **复评结果。** 见[可选组件边界](p0-component-boundaries.md)。本表保留初始缺口编号，不能当作候选实测清单。Pi、DSH 的补偿未启动。
 
 **可复查证据。** [Kernel 工具管线](https://github.com/TekesApps/TekesKernel/blob/96338ef551aba0404c12f85bb0484f9f027a82eb/crates/tools/src/pipeline.rs) 在调用 backend 前写入开始标记。[Pi 1.12.0 发布包](https://registry.npmjs.org/@earendil-works/pi-coding-agent/1.12.0) 的 dist/core/agent-session.js、dist/modes/rpc/rpc-mode.js、docs/extensions.md 和 [Pi 适配器](../crates/endpoint-pi/src/lib.rs) 用于核对 A09、A11–A15、B05 和 B08。[DSH 0.4.0-alpha.1 工具包](https://registry.npmjs.org/@deepseek-ai/dsh-tools/0.4.0-alpha.1) 的 src/contracts.ts、src/events.ts 与 src/pipeline.ts 用于核对 B01、B04、B06 和 B09。该版本的 tools/execute 包装层仍早于工具体，包装层可短路返回。只有可信工具体或服务证据才可报告真正的 tool.started。旧版须重新协商，不能从版本号推断桥接已生效。
 
