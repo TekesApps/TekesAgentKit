@@ -1030,11 +1030,15 @@ fn apply_composer_intents(
                 let _ = workbench.open_host_folder_for_draft();
             }
             ComposerIntent::SelectDraftSessionPreset { preset_id } => {
-                run.set_draft_session_preset(preset_id.as_deref());
-                workbench.bump_revision();
+                if workbench.shows_session_preset_control() && run.is_new_thread_draft() {
+                    run.set_draft_session_preset(preset_id.as_deref());
+                    workbench.bump_revision();
+                }
             }
             ComposerIntent::RefreshSessionPresets => {
-                run.refresh_session_preset_catalog();
+                if workbench.shows_session_preset_control() && run.is_new_thread_draft() {
+                    run.refresh_session_preset_catalog();
+                }
             }
         }
     }

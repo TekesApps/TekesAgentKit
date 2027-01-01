@@ -515,9 +515,33 @@ fn phase1_streaming_load_earlier_anchor_compact_layout_and_gpu_render() {
             assert_eq!(m.title, "Tekes");
             assert!(m.icon.is_none());
             assert!(!m.dropdown_indicator);
-            assert!(!m.enabled);
+            assert!(m.enabled);
+            assert!(m.read_only);
             assert_eq!(m.tone, LocalToolbarTone::Secondary);
-            assert!(m.entries.is_empty());
+            assert!(!m.tooltip.as_deref().is_some_and(|t| t.contains("Coding")));
+            assert_eq!(
+                m.entries,
+                vec![
+                    MenuEntry::Item {
+                        value: "Tekes".to_owned(),
+                        label: "Tekes".to_owned(),
+                        checked: Some(true),
+                        disabled: false,
+                    },
+                    MenuEntry::Item {
+                        value: "Pi".to_owned(),
+                        label: "Pi".to_owned(),
+                        checked: Some(false),
+                        disabled: false,
+                    },
+                    MenuEntry::Item {
+                        value: "DSH".to_owned(),
+                        label: "DSH".to_owned(),
+                        checked: Some(false),
+                        disabled: false,
+                    },
+                ]
+            );
         }
         other => panic!("expected Harness menu item, got {other:?}"),
     }

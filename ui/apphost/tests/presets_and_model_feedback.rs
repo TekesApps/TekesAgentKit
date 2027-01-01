@@ -4,7 +4,7 @@
 //! 2. Unavailable, Failed, Stale catalog states, disappeared preset recovery notice, and `preset-invalid` refusal.
 //! 3. Read-only locked session preset resolution for existing sessions & draft/toolbar isolation.
 //! 4. `session.selectModel` success reconciliation, backend rejection rollback, error display, and target isolation.
-//! 5. Legacy 4-item toolbar preserved when `shows_session_preset_control` is disabled.
+//! 5. Legacy setup toolbar preserved when `shows_session_preset_control` is disabled.
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tekes_agent_apphost::{
-    AgentRunContainer, RUN_TOOLBAR_EFFORT_CMD, RUN_TOOLBAR_SESSION_PRESET_CMD,
-    RUN_TOOLBAR_SETUP_GROUP_ID, SharedAgentWorkbench,
+    AgentRunContainer, RUN_TOOLBAR_EFFORT_CMD, RUN_TOOLBAR_HARNESS_CMD,
+    RUN_TOOLBAR_SESSION_PRESET_CMD, RUN_TOOLBAR_SETUP_GROUP_ID, SharedAgentWorkbench,
 };
 use tekes_agent_contract::{
     EndpointCapabilities, EndpointConnector, Error as AgentError, FrameStream, HistoryPage,
@@ -186,6 +186,8 @@ struct MockState {
     next_session_num: u64,
     custom_models_groups: Option<Vec<Value>>,
     approvals_policy: Option<Value>,
+    initial_control_projections: Vec<Value>,
+    control_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Value>>,
 }
 
 struct PresetMockConnector {
@@ -243,16 +245,26 @@ impl SessionEndpoint for PresetMockEndpoint {
                     .chain(stream::pending()),
                 ))
             }
-            StreamTarget::SessionControl => Ok(Box::pin(
-                stream::once(async {
-                    Ok(json!({
-                        "type": "baseline",
-                        "generation": "g1",
-                        "snapshot": { "queues": [], "jobs": [], "projections": [] }
-                    }))
-                })
-                .chain(stream::pending()),
-            )),
+            StreamTarget::SessionControl => {
+                let (projections, rx_opt) = {
+                    let mut st = self.state.lock().unwrap();
+                    (st.initial_control_projections.clone(), st.control_rx.take())
+                };
+                let baseline = json!({
+                    "type": "baseline",
+                    "generation": "g1",
+                    "snapshot": { "queues": [], "jobs": [], "projections": projections }
+                });
+                let tail: FrameStream = match rx_opt {
+                    Some(rx) => Box::pin(stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|frame| (Ok(frame), rx))
+                    })),
+                    None => Box::pin(stream::pending()),
+                };
+                Ok(Box::pin(
+                    stream::once(async move { Ok(baseline) }).chain(tail),
+                ))
+            }
             StreamTarget::Actionables => Ok(Box::pin(
                 stream::once(async { Ok(json!({ "type": "reset", "generation": "g1" })) })
                     .chain(stream::pending()),
@@ -839,7 +851,7 @@ fn existing_session_displays_locked_preset_and_ignores_toolbar_edits() {
     wb.set_host_session_preset_entries(vec![reviewer_host_entry()]);
     run.refresh_controls_blocking();
 
-    let extract_preset_item = |wb: &SharedAgentWorkbench| {
+    let extract_harness_item = |wb: &SharedAgentWorkbench| {
         let items = AgentRunContainer::build_toolbar_items(wb);
         assert_eq!(items.len(), 1);
         let LocalToolbarItem::Group(group) = &items[0] else {
@@ -858,39 +870,172 @@ fn existing_session_displays_locked_preset_and_ignores_toolbar_edits() {
                 RUN_TOOLBAR_EFFORT_CMD
             ]]
         );
-        match group.items.last() {
+        assert!(
+            !group
+                .items
+                .iter()
+                .any(|item| item.id() == RUN_TOOLBAR_SESSION_PRESET_CMD),
+            "session preset must be merged into the Harness menu"
+        );
+        match group.items.first() {
             Some(LocalToolbarItem::Menu(m)) => {
-                assert_eq!(m.id, RUN_TOOLBAR_SESSION_PRESET_CMD);
+                assert_eq!(m.id, RUN_TOOLBAR_HARNESS_CMD);
                 assert!(m.icon.is_none());
                 assert!(!m.dropdown_indicator);
                 m.clone()
             }
-            other => panic!("expected preset menu at end of setup group, got {other:?}"),
+            other => panic!("expected merged Harness menu at start of setup group, got {other:?}"),
         }
     };
 
-    run.open_initial_session("s-coding").unwrap();
-    let m1 = extract_preset_item(&wb);
-    assert_eq!(m1.title, "Coding");
-    assert!(!m1.enabled);
-    assert!(m1.entries.is_empty());
-
-    // Toolbar edits on an existing session must not alter draft selection.
-    assert!(AgentRunContainer::handle_toolbar_action(
-        &wb,
-        &LocalToolbarAction {
-            id: RUN_TOOLBAR_SESSION_PRESET_CMD,
-            source: ContentActionSource::Pointer,
-            payload: menu_selection_payload("preset:id:host:reviewer"),
+    let expected_full_menu = |checked_value: &str, extra_locked: Option<&str>| {
+        let mut entries = vec![
+            MenuEntry::Item {
+                value: "Tekes".to_owned(),
+                label: "Tekes".to_owned(),
+                checked: Some(true),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "Pi".to_owned(),
+                label: "Pi".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "DSH".to_owned(),
+                label: "DSH".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                value: "preset:auto".to_owned(),
+                label: "Auto".to_owned(),
+                checked: Some(checked_value == "preset:auto"),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "preset:id:general".to_owned(),
+                label: "General".to_owned(),
+                checked: Some(checked_value == "preset:id:general"),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "preset:id:coding".to_owned(),
+                label: "Coding".to_owned(),
+                checked: Some(checked_value == "preset:id:coding"),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "preset:id:host:reviewer".to_owned(),
+                label: "Read-Only Reviewer".to_owned(),
+                checked: Some(checked_value == "preset:id:host:reviewer"),
+                disabled: false,
+            },
+        ];
+        if let Some(label) = extra_locked {
+            entries.push(MenuEntry::Item {
+                value: "preset:locked".to_owned(),
+                label: label.to_owned(),
+                checked: Some(true),
+                disabled: false,
+            });
         }
-    ));
-    assert_eq!(run.selected_draft_session_preset_id(), None);
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Item {
+            value: "action:refresh_presets".to_owned(),
+            label: "Refresh Presets".to_owned(),
+            checked: None,
+            disabled: false,
+        });
+        entries
+    };
+
+    // Leave a stale draft selection before switching to an existing session so we prove
+    // read-only existing sessions check their actual mode rather than the draft selection.
+    run.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: "kernel-local".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+        cwd: "/tmp/proj-26".to_owned(),
+        label: "proj-26".to_owned(),
+        is_remote: false,
+    });
+    run.set_draft_session_preset(Some("general"));
+
+    run.open_initial_session("s-coding").unwrap();
+    let m1 = extract_harness_item(&wb);
+    assert_eq!(m1.title, "Tekes");
+    assert!(
+        m1.tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes · Coding")),
+        "expected tooltip with Tekes · Coding, got {:?}",
+        m1.tooltip
+    );
+    assert!(m1.enabled);
+    assert!(m1.read_only);
+    assert_eq!(m1.entries, expected_full_menu("preset:id:coding", None));
+
+    // Toolbar edits on an existing session must not alter harness or draft selection.
+    for (cmd, val) in [
+        (RUN_TOOLBAR_HARNESS_CMD, "Pi"),
+        (RUN_TOOLBAR_HARNESS_CMD, "preset:id:host:reviewer"),
+        (RUN_TOOLBAR_HARNESS_CMD, "preset:auto"),
+        (RUN_TOOLBAR_HARNESS_CMD, "preset:locked"),
+        (RUN_TOOLBAR_HARNESS_CMD, "action:refresh_presets"),
+        (RUN_TOOLBAR_SESSION_PRESET_CMD, "preset:id:host:reviewer"),
+        (RUN_TOOLBAR_SESSION_PRESET_CMD, "preset:auto"),
+    ] {
+        assert!(AgentRunContainer::handle_toolbar_action(
+            &wb,
+            &LocalToolbarAction {
+                id: cmd,
+                source: ContentActionSource::Pointer,
+                payload: menu_selection_payload(val),
+            }
+        ));
+    }
+    assert_eq!(run.selected_harness(), "Tekes");
+    assert_eq!(
+        run.selected_draft_session_preset_id().as_deref(),
+        Some("general")
+    );
 
     run.open_initial_session("s-reviewer").unwrap();
-    assert_eq!(extract_preset_item(&wb).title, "Read-Only Reviewer");
+    let m_reviewer = extract_harness_item(&wb);
+    assert_eq!(m_reviewer.title, "Tekes · Read-Only Reviewer");
+    assert!(
+        m_reviewer
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes · Read-Only Reviewer"))
+    );
+    assert!(m_reviewer.enabled);
+    assert!(m_reviewer.read_only);
+    assert_eq!(
+        m_reviewer.entries,
+        expected_full_menu("preset:id:host:reviewer", None)
+    );
 
     run.open_initial_session("s-inline").unwrap();
-    assert_eq!(extract_preset_item(&wb).title, "Security Auditor");
+    let m_inline = extract_harness_item(&wb);
+    assert_eq!(m_inline.title, "Tekes · Security Auditor");
+    assert!(
+        m_inline
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes · Security Auditor"))
+    );
+    assert!(m_inline.enabled);
+    assert!(m_inline.read_only);
+    assert_eq!(
+        m_inline.entries,
+        expected_full_menu("", Some("Security Auditor"))
+    );
+
+    // Clear draft selection before asserting the draft starts on Auto.
+    run.set_draft_session_preset(None);
 
     // Returning to a new-thread draft must not inherit the locked session preset.
     run.begin_new_thread_draft(DraftProjectTarget {
@@ -900,15 +1045,65 @@ fn existing_session_displays_locked_preset_and_ignores_toolbar_edits() {
         label: "proj-26".to_owned(),
         is_remote: false,
     });
-    let draft_menu = extract_preset_item(&wb);
-    assert_eq!(draft_menu.title, "Auto");
-    assert!(draft_menu.entries.iter().any(|e| matches!(
-        e,
-        MenuEntry::Item {
-            disabled: false,
-            ..
+    let draft_menu = extract_harness_item(&wb);
+    assert!(draft_menu.enabled);
+    assert!(!draft_menu.read_only);
+    assert_eq!(draft_menu.title, "Tekes · Auto");
+    assert!(
+        draft_menu
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes · Auto") && !t.contains("Coding"))
+    );
+    assert_eq!(draft_menu.entries, expected_full_menu("preset:auto", None));
+
+    // Selecting Coding via merged Harness menu collapses trigger to harness name while tooltip shows Coding.
+    assert!(AgentRunContainer::handle_toolbar_action(
+        &wb,
+        &LocalToolbarAction {
+            id: RUN_TOOLBAR_HARNESS_CMD,
+            source: ContentActionSource::Pointer,
+            payload: menu_selection_payload("preset:id:coding"),
         }
-    )));
+    ));
+    let draft_coding = extract_harness_item(&wb);
+    assert_eq!(draft_coding.title, "Tekes");
+    assert!(
+        draft_coding
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes · Coding"))
+    );
+
+    // Selecting a non-default preset via merged Harness menu shows `Harness · <mode>`.
+    assert!(AgentRunContainer::handle_toolbar_action(
+        &wb,
+        &LocalToolbarAction {
+            id: RUN_TOOLBAR_HARNESS_CMD,
+            source: ContentActionSource::Pointer,
+            payload: menu_selection_payload("preset:id:host:reviewer"),
+        }
+    ));
+    let draft_reviewer = extract_harness_item(&wb);
+    assert_eq!(draft_reviewer.title, "Tekes · Read-Only Reviewer");
+    assert!(
+        draft_reviewer
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes · Read-Only Reviewer"))
+    );
+
+    // Legacy RUN_TOOLBAR_SESSION_PRESET_CMD remains compatible on drafts.
+    assert!(AgentRunContainer::handle_toolbar_action(
+        &wb,
+        &LocalToolbarAction {
+            id: RUN_TOOLBAR_SESSION_PRESET_CMD,
+            source: ContentActionSource::Pointer,
+            payload: menu_selection_payload("preset:auto"),
+        }
+    ));
+    assert_eq!(run.selected_draft_session_preset_id(), None);
+    assert_eq!(extract_harness_item(&wb).title, "Tekes · Auto");
 }
 
 #[test]
@@ -1018,10 +1213,19 @@ fn select_model_reconciles_success_rolls_back_rejection_and_isolates_sessions() 
 #[test]
 fn switching_to_a_model_without_reasoning_removes_effort_but_keeps_the_preset_menu() {
     let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        describe_layers: vec![json!({
+            "kind": "kernel",
+            "id": "coding",
+            "version": "1",
+            "title": "Coding"
+        })],
+        ..Default::default()
+    }));
     let (wb, run) = setup_binding(
         &rt,
         caps_for(&["models.list", "session.presets.describe"]),
-        Arc::new(Mutex::new(MockState::default())),
+        state,
     );
     wb.set_shows_session_preset_control(true);
     run.begin_new_thread_draft(DraftProjectTarget {
@@ -1046,9 +1250,27 @@ fn switching_to_a_model_without_reasoning_removes_effort_but_keeps_the_preset_me
                 .any(|item| item.id() == RUN_TOOLBAR_EFFORT_CMD),
             supports_effort
         );
-        assert_eq!(
-            group.items.last().unwrap().id(),
-            RUN_TOOLBAR_SESSION_PRESET_CMD
+        assert!(
+            !group
+                .items
+                .iter()
+                .any(|item| item.id() == RUN_TOOLBAR_SESSION_PRESET_CMD)
+        );
+        let LocalToolbarItem::Menu(harness) = &group.items[0] else {
+            panic!("expected merged Harness menu at index 0");
+        };
+        assert_eq!(harness.id, RUN_TOOLBAR_HARNESS_CMD);
+        assert!(
+            harness
+                .entries
+                .iter()
+                .any(|e| matches!(e, MenuEntry::Item { value, .. } if value == "preset:auto"))
+        );
+        assert!(
+            harness
+                .entries
+                .iter()
+                .any(|e| matches!(e, MenuEntry::Item { value, .. } if value == "preset:id:coding"))
         );
     }
 }
@@ -1069,6 +1291,23 @@ fn disabled_session_preset_control_keeps_legacy_four_item_toolbar() {
         panic!("expected single compact setup group");
     };
     assert_eq!(group.items.len(), 3);
+    let LocalToolbarItem::Menu(harness) = &group.items[0] else {
+        panic!("expected merged Harness menu at index 0");
+    };
+    assert_eq!(harness.id, RUN_TOOLBAR_HARNESS_CMD);
+    assert!(
+        !harness
+            .entries
+            .iter()
+            .any(|e| matches!(e, MenuEntry::Item { value, .. } if value.starts_with("preset:")))
+    );
+    assert!(!harness.title.contains("Coding"));
+    assert!(
+        !harness
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Coding"))
+    );
     match &group.items[2] {
         LocalToolbarItem::Button(status) => {
             assert_eq!(status.id, tekes_agent_apphost::RUN_TOOLBAR_MODEL_STATUS_CMD);
@@ -1381,8 +1620,16 @@ fn draft_harness_routes_only_the_captured_input_and_local_bytes_to_the_chosen_en
         panic!("harness menu")
     };
     assert!(menu.enabled);
+    assert!(!menu.read_only);
     assert!(menu.icon.is_none());
     assert!(!menu.dropdown_indicator);
+    assert!(!menu.title.contains("Coding"));
+    assert!(
+        !menu
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Coding"))
+    );
     assert!(
         menu.entries.iter().any(
             |e| matches!(e, MenuEntry::Item { value, checked: Some(true), .. } if value == "Pi")
@@ -1414,6 +1661,7 @@ fn draft_harness_routes_only_the_captured_input_and_local_bytes_to_the_chosen_en
                 .find(|e| e != &effort)
                 .unwrap(),
         ),
+        (RUN_TOOLBAR_HARNESS_CMD, "preset:auto".to_owned()),
         (RUN_TOOLBAR_SESSION_PRESET_CMD, "preset:auto".to_owned()),
     ] {
         let stale = LocalToolbarAction {
@@ -1423,6 +1671,9 @@ fn draft_harness_routes_only_the_captured_input_and_local_bytes_to_the_chosen_en
         };
         assert!(AgentRunContainer::handle_toolbar_action(&wb, &stale));
     }
+    assert_eq!(*chosen.borrow(), Some((dest.clone(), "Pi".to_owned())));
+    assert_eq!(source.selected_harness(), "Tekes");
+    assert_eq!(source.selected_draft_session_preset_id(), None);
     assert_eq!(source.selected_approval_value(), approval);
     assert_eq!(source.selected_model(), model);
     assert_eq!(source.selected_effort(), effort);
@@ -1761,17 +2012,46 @@ fn p23a_duplicate_models_disambiguate_send_raw_ids_and_single_model_hides_defaul
     let LocalToolbarItem::Menu(model_menu) = &group.items[2] else {
         panic!("expected model menu");
     };
+    assert_eq!(
+        model_menu.entries,
+        vec![
+            MenuEntry::submenu(
+                "provider-group:0",
+                "Alpha",
+                vec![MenuEntry::Item {
+                    value: serde_json::to_string(&["provider-a", "shared-model"]).unwrap(),
+                    label: "shared-model".to_owned(),
+                    checked: Some(true),
+                    disabled: false,
+                }],
+            ),
+            MenuEntry::submenu(
+                "provider-group:1",
+                "Beta",
+                vec![MenuEntry::Item {
+                    value: serde_json::to_string(&["provider-b", "shared-model"]).unwrap(),
+                    label: "shared-model".to_owned(),
+                    checked: Some(false),
+                    disabled: false,
+                }],
+            ),
+        ]
+    );
+    assert_eq!(model_menu.title, "shared-model · Alpha");
     let model_entries: Vec<(String, String)> = model_menu
         .entries
         .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Submenu { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .flatten()
         .filter_map(|e| match e {
             MenuEntry::Item { value, label, .. } => Some((value.clone(), label.clone())),
             _ => None,
         })
         .collect();
     assert_eq!(model_entries.len(), 2);
-    assert_eq!(model_entries[0].1, "shared-model · provider-a");
-    assert_eq!(model_entries[1].1, "shared-model · provider-b");
     assert_ne!(model_entries[0].0, model_entries[1].0);
 
     // Select provider-b's duplicate model using its stable encoded key.
@@ -1900,10 +2180,40 @@ fn p23a_single_model_works_and_running_session_locks_toolbar() {
     let LocalToolbarItem::Menu(harness) = &group.items[0] else {
         panic!("expected harness menu");
     };
-    assert!(!harness.enabled);
+    assert!(harness.enabled);
+    assert!(harness.read_only);
     assert!(!harness.dropdown_indicator);
     assert!(harness.icon.is_none());
-    assert!(harness.entries.is_empty());
+    assert_eq!(harness.title, "Tekes");
+    assert!(
+        !harness
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Coding"))
+    );
+    assert_eq!(
+        harness.entries,
+        vec![
+            MenuEntry::Item {
+                value: "Tekes".to_owned(),
+                label: "Tekes".to_owned(),
+                checked: Some(true),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "Pi".to_owned(),
+                label: "Pi".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "DSH".to_owned(),
+                label: "DSH".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+        ]
+    );
 
     let LocalToolbarItem::Menu(approval) = &group.items[1] else {
         panic!("expected approval menu");
@@ -1940,6 +2250,12 @@ fn p27_running_session_locks_model_and_effort_while_idle_session_keeps_them_inte
  {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let state = Arc::new(Mutex::new(MockState {
+        describe_layers: vec![json!({
+            "kind": "kernel",
+            "id": "coding",
+            "version": "1",
+            "title": "Coding"
+        })],
         inventory_items: vec![
             json!({
                 "sessionId": "s-idle",
@@ -2019,7 +2335,7 @@ fn p27_running_session_locks_model_and_effort_while_idle_session_keeps_them_inte
     );
     wb.set_shows_session_preset_control(true);
 
-    // 1. Draft: all 5 items interactive, text-only (no icon, no dropdown indicator), Auto preset checked.
+    // 1. Draft: all 4 items interactive (Harness+Mode merged), text-only, Auto mode checked.
     wb.begin_new_thread_in_project("kernel-local", "/tmp/proj-p27", false);
     run.refresh_controls_blocking();
     let draft_items = AgentRunContainer::build_toolbar_items(&wb);
@@ -2039,27 +2355,66 @@ fn p27_running_session_locks_model_and_effort_while_idle_session_keeps_them_inte
             RUN_TOOLBAR_EFFORT_CMD
         ]]
     );
-    assert_eq!(draft_group.items.len(), 5);
+    assert_eq!(draft_group.items.len(), 4);
+    assert!(
+        !draft_group
+            .items
+            .iter()
+            .any(|item| item.id() == RUN_TOOLBAR_SESSION_PRESET_CMD)
+    );
     for item in &draft_group.items {
         let LocalToolbarItem::Menu(m) = item else {
-            panic!("expected menu item in draft 5-item group, got {item:?}");
+            panic!("expected menu item in draft 4-item group, got {item:?}");
         };
         assert!(m.icon.is_none());
         assert!(!m.dropdown_indicator);
         assert!(m.enabled);
-        assert!(m.entries.iter().any(|e| matches!(
-            e,
-            MenuEntry::Item {
-                checked: Some(true),
-                disabled: false,
-                ..
-            }
-        )));
+        assert!(!m.read_only);
+        if m.id == tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD {
+            let expected_key = serde_json::to_string(&["p1", "gpt-5"]).unwrap();
+            assert!(m.entries.iter().any(|e| matches!(
+                e,
+                MenuEntry::Submenu {
+                    value,
+                    label,
+                    disabled: false,
+                    entries,
+                } if value == "provider-group:0"
+                    && label == "Primary"
+                    && entries.iter().any(|leaf| matches!(
+                        leaf,
+                        MenuEntry::Item {
+                            value: leaf_value,
+                            label: leaf_label,
+                            checked: Some(true),
+                            disabled: false,
+                        } if leaf_value == &expected_key && leaf_label == "gpt-5"
+                    ))
+            )));
+        } else {
+            assert!(m.entries.iter().any(|e| matches!(
+                e,
+                MenuEntry::Item {
+                    checked: Some(true),
+                    disabled: false,
+                    ..
+                }
+            )));
+        }
     }
+    let LocalToolbarItem::Menu(draft_harness) = &draft_group.items[0] else {
+        panic!("expected merged Harness menu");
+    };
+    assert_eq!(draft_harness.title, "Tekes · Auto");
+    assert!(
+        draft_harness
+            .entries
+            .iter()
+            .any(|e| matches!(e, MenuEntry::Item { value, checked: Some(true), .. } if value == "preset:auto"))
+    );
 
-    // 2. Idle existing session: wait until journal resolves to Idle and approvals load;
-    //    Harness & Mode locked (.enabled(false), empty entries);
-    //    Approval, Model & Effort remain interactive with checkmarks.
+    // 2. Idle existing session: Harness+Mode opens read-only (enabled=true, read_only=true)
+    //    with readable checked entries; Approval, Model & Effort remain interactive with checkmarks.
     run.open_initial_session("s-idle").unwrap();
     assert!(wait_until(Duration::from_secs(2), || {
         run.run_snapshot()
@@ -2076,8 +2431,13 @@ fn p27_running_session_locks_model_and_effort_while_idle_session_keeps_them_inte
     let LocalToolbarItem::Group(idle_group) = &idle_items[0] else {
         panic!("expected setup group");
     };
-    assert_eq!(idle_group.items.len(), 5);
-    for (idx, expected_enabled) in [(0, false), (1, true), (2, true), (3, true), (4, false)] {
+    assert_eq!(idle_group.items.len(), 4);
+    for (idx, (expected_enabled, expected_read_only)) in [
+        (0, (true, true)),
+        (1, (true, false)),
+        (2, (true, false)),
+        (3, (true, false)),
+    ] {
         let LocalToolbarItem::Menu(m) = &idle_group.items[idx] else {
             panic!("expected menu item at index {idx}");
         };
@@ -2087,15 +2447,72 @@ fn p27_running_session_locks_model_and_effort_while_idle_session_keeps_them_inte
             m.enabled, expected_enabled,
             "unexpected enabled at index {idx}"
         );
-        if expected_enabled {
-            assert!(!m.entries.is_empty());
-        } else {
-            assert!(m.entries.is_empty());
-        }
+        assert_eq!(
+            m.read_only, expected_read_only,
+            "unexpected read_only at index {idx}"
+        );
+        assert!(!m.entries.is_empty());
     }
+    let expected_p27_coding_entries = vec![
+        MenuEntry::Item {
+            value: "Tekes".to_owned(),
+            label: "Tekes".to_owned(),
+            checked: Some(true),
+            disabled: false,
+        },
+        MenuEntry::Item {
+            value: "Pi".to_owned(),
+            label: "Pi".to_owned(),
+            checked: Some(false),
+            disabled: false,
+        },
+        MenuEntry::Item {
+            value: "DSH".to_owned(),
+            label: "DSH".to_owned(),
+            checked: Some(false),
+            disabled: false,
+        },
+        MenuEntry::Separator,
+        MenuEntry::Item {
+            value: "preset:auto".to_owned(),
+            label: "Auto".to_owned(),
+            checked: Some(false),
+            disabled: false,
+        },
+        MenuEntry::Item {
+            value: "preset:id:general".to_owned(),
+            label: "General".to_owned(),
+            checked: Some(false),
+            disabled: false,
+        },
+        MenuEntry::Item {
+            value: "preset:id:coding".to_owned(),
+            label: "Coding".to_owned(),
+            checked: Some(true),
+            disabled: false,
+        },
+        MenuEntry::Separator,
+        MenuEntry::Item {
+            value: "action:refresh_presets".to_owned(),
+            label: "Refresh Presets".to_owned(),
+            checked: None,
+            disabled: false,
+        },
+    ];
+    let LocalToolbarItem::Menu(idle_harness) = &idle_group.items[0] else {
+        panic!("expected merged Harness menu on idle session");
+    };
+    assert_eq!(idle_harness.title, "Tekes");
+    assert!(
+        idle_harness
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes · Coding"))
+    );
+    assert_eq!(idle_harness.entries, expected_p27_coding_entries);
 
-    // 3. Running existing session: all 5 items locked (.enabled(false), empty entries),
-    //    and handle_toolbar_action ignores mutations.
+    // 3. Running existing session: Harness+Mode stays inspectable read-only (enabled=true, read_only=true);
+    //    Approval, Model & Effort are disabled with empty entries, and handle_toolbar_action ignores mutations.
     run.select_session("s-run");
     assert!(wait_until(Duration::from_secs(2), || {
         run.run_snapshot()
@@ -2108,19 +2525,40 @@ fn p27_running_session_locks_model_and_effort_while_idle_session_keeps_them_inte
     let LocalToolbarItem::Group(running_group) = &running_items[0] else {
         panic!("expected setup group");
     };
-    assert_eq!(running_group.items.len(), 5);
-    for item in &running_group.items {
-        let LocalToolbarItem::Menu(m) = item else {
-            panic!("expected menu item");
+    assert_eq!(running_group.items.len(), 4);
+    let LocalToolbarItem::Menu(running_harness) = &running_group.items[0] else {
+        panic!("expected merged Harness menu on running session");
+    };
+    assert!(running_harness.icon.is_none());
+    assert!(!running_harness.dropdown_indicator);
+    assert!(running_harness.enabled);
+    assert!(running_harness.read_only);
+    assert_eq!(running_harness.title, "Tekes");
+    assert!(
+        running_harness
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes · Coding"))
+    );
+    assert_eq!(running_harness.entries, expected_p27_coding_entries);
+    for idx in 1..4 {
+        let LocalToolbarItem::Menu(m) = &running_group.items[idx] else {
+            panic!("expected menu item at index {idx}");
         };
         assert!(m.icon.is_none());
         assert!(!m.dropdown_indicator);
         assert!(!m.enabled);
+        assert!(!m.read_only);
         assert!(m.entries.is_empty());
     }
+    let before_harness = run.selected_harness();
     let before_model = run.selected_model();
     let before_effort = run.selected_effort();
     for (cmd, val) in [
+        (RUN_TOOLBAR_HARNESS_CMD, "Pi"),
+        (RUN_TOOLBAR_HARNESS_CMD, "preset:id:general"),
+        (RUN_TOOLBAR_HARNESS_CMD, "preset:auto"),
+        (RUN_TOOLBAR_SESSION_PRESET_CMD, "preset:id:general"),
         (tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD, "gpt-5-mini"),
         (RUN_TOOLBAR_EFFORT_CMD, "High"),
     ] {
@@ -2133,6 +2571,1788 @@ fn p27_running_session_locks_model_and_effort_while_idle_session_keeps_them_inte
             }
         ));
     }
+    assert_eq!(run.selected_harness(), before_harness);
+    assert_eq!(run.selected_draft_session_preset_id(), None);
     assert_eq!(run.selected_model(), before_model);
     assert_eq!(run.selected_effort(), before_effort);
+}
+
+#[test]
+fn merged_harness_mode_menu_covers_locale_auto_single_failed_pi_dsh_missing_and_routed() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let extract_harness = |wb: &SharedAgentWorkbench| {
+        let items = AgentRunContainer::build_toolbar_items(wb);
+        assert_eq!(items.len(), 1);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            panic!("expected setup group");
+        };
+        assert!(
+            !group
+                .items
+                .iter()
+                .any(|item| item.id() == RUN_TOOLBAR_SESSION_PRESET_CMD)
+        );
+        let LocalToolbarItem::Menu(harness) = &group.items[0] else {
+            panic!("expected merged Harness menu");
+        };
+        assert_eq!(harness.id, RUN_TOOLBAR_HARNESS_CMD);
+        assert!(harness.icon.is_none());
+        assert!(!harness.dropdown_indicator);
+        (group.items.len(), harness.clone())
+    };
+
+    // 1. Kernel multi-mode draft & missing-preset existing session in En and ZhHans.
+    let kernel_state = Arc::new(Mutex::new(MockState {
+        describe_layers: vec![json!({
+            "kind": "kernel",
+            "id": "coding",
+            "version": "1",
+            "title": "Coding"
+        })],
+        inventory_items: vec![json!({
+            "sessionId": "s-no-preset",
+            "title": "Legacy Session",
+            "cwd": "/tmp/proj-26",
+            "status": "idle",
+            "running": false,
+            "blank": false,
+            "updatedAt": 1_760_000_000_000_i64
+        })],
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&[
+            "session.create",
+            "session.prompt",
+            "session.models",
+            "models.list",
+            "session.presets.describe",
+        ]),
+        Arc::clone(&kernel_state),
+    );
+    wb.set_host_session_preset_entries(vec![reviewer_host_entry()]);
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/proj-26", false);
+    run.refresh_controls_blocking();
+
+    // When shows_session_preset_control is false, direct/stale preset commands are blocked.
+    for cmd in [RUN_TOOLBAR_HARNESS_CMD, RUN_TOOLBAR_SESSION_PRESET_CMD] {
+        assert!(AgentRunContainer::handle_toolbar_action(
+            &wb,
+            &LocalToolbarAction {
+                id: cmd,
+                source: ContentActionSource::Pointer,
+                payload: menu_selection_payload("preset:id:coding"),
+            }
+        ));
+    }
+    assert_eq!(run.selected_draft_session_preset_id(), None);
+
+    wb.set_shows_session_preset_control(true);
+
+    // En Auto draft never fabricates Coding.
+    let (_, en_auto) = extract_harness(&wb);
+    assert!(en_auto.enabled && !en_auto.read_only);
+    assert_eq!(en_auto.title, "Tekes · Auto");
+    assert_eq!(en_auto.tooltip.as_deref(), Some("Harness: Tekes · Auto"));
+
+    // ZhHans Auto draft localizes Auto without fabricating Coding.
+    wb.set_locale(tekes_agent_apphost::AgentLocale::ZhHans);
+    let (_, zh_auto) = extract_harness(&wb);
+    assert_eq!(zh_auto.title, "Tekes · 自动");
+    assert_eq!(zh_auto.tooltip.as_deref(), Some("运行环境：Tekes · 自动"));
+    assert!(zh_auto.entries.iter().any(|e| matches!(
+        e,
+        MenuEntry::Item {
+            value,
+            label,
+            checked: Some(true),
+            disabled: false,
+        } if value == "preset:auto" && label == "自动"
+    )));
+
+    // Coding shows only harness name on trigger and `Harness · Coding` in tooltip in both locales.
+    run.set_draft_session_preset(Some("coding"));
+    let (_, zh_coding) = extract_harness(&wb);
+    assert_eq!(zh_coding.title, "Tekes");
+    assert_eq!(
+        zh_coding.tooltip.as_deref(),
+        Some("运行环境：Tekes · Coding")
+    );
+    wb.set_locale(tekes_agent_apphost::AgentLocale::En);
+    let (_, en_coding) = extract_harness(&wb);
+    assert_eq!(en_coding.title, "Tekes");
+    assert_eq!(
+        en_coding.tooltip.as_deref(),
+        Some("Harness: Tekes · Coding")
+    );
+
+    // Non-default modes (General, host preset) show `Harness · <actual mode>`.
+    run.set_draft_session_preset(Some("general"));
+    assert_eq!(extract_harness(&wb).1.title, "Tekes · General");
+    run.set_draft_session_preset(Some("host:reviewer"));
+    assert_eq!(extract_harness(&wb).1.title, "Tekes · Read-Only Reviewer");
+
+    // Routed draft in En & ZhHans never fabricates Coding and blocks stale preset commands.
+    wb.set_draft_harness_hooks(|_, _| Some("Pi".to_owned()), |_, _, _| {}, |_, _| {});
+    let (routed_en_len, routed_en) = extract_harness(&wb);
+    assert_eq!(routed_en_len, 1);
+    assert!(routed_en.enabled && !routed_en.read_only);
+    assert_eq!(routed_en.title, "Pi · Use connection defaults");
+    assert!(
+        !routed_en
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Coding"))
+    );
+    assert!(
+        !routed_en
+            .entries
+            .iter()
+            .any(|e| matches!(e, MenuEntry::Item { value, .. } if value.starts_with("preset:")))
+    );
+    wb.set_locale(tekes_agent_apphost::AgentLocale::ZhHans);
+    let (routed_zh_len, routed_zh) = extract_harness(&wb);
+    assert_eq!(routed_zh_len, 1);
+    assert_eq!(routed_zh.title, "Pi · 使用连接默认设置");
+    assert!(
+        !routed_zh
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Coding"))
+    );
+    for (cmd, val) in [
+        (RUN_TOOLBAR_HARNESS_CMD, "preset:id:general"),
+        (RUN_TOOLBAR_SESSION_PRESET_CMD, "preset:auto"),
+    ] {
+        assert!(AgentRunContainer::handle_toolbar_action(
+            &wb,
+            &LocalToolbarAction {
+                id: cmd,
+                source: ContentActionSource::Pointer,
+                payload: menu_selection_payload(val),
+            }
+        ));
+    }
+    assert_eq!(
+        run.selected_draft_session_preset_id().as_deref(),
+        Some("host:reviewer")
+    );
+    wb.set_draft_harness_hooks(|_, _| None, |_, _, _| {}, |_, _| {});
+    wb.set_locale(tekes_agent_apphost::AgentLocale::En);
+
+    // Existing Kernel session with missing preset metadata shows the full read-only catalog
+    // with only its actual Harness checked and never fabricates Coding or Auto.
+    run.open_initial_session("s-no-preset").unwrap();
+    let (_, missing_preset) = extract_harness(&wb);
+    assert!(missing_preset.enabled && missing_preset.read_only);
+    assert_eq!(missing_preset.title, "Tekes");
+    assert_eq!(
+        missing_preset.tooltip.as_deref(),
+        Some("Harness: Tekes (locked for this thread)")
+    );
+    assert_eq!(
+        missing_preset.entries,
+        vec![
+            MenuEntry::Item {
+                value: "Tekes".to_owned(),
+                label: "Tekes".to_owned(),
+                checked: Some(true),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "Pi".to_owned(),
+                label: "Pi".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "DSH".to_owned(),
+                label: "DSH".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                value: "preset:auto".to_owned(),
+                label: "Auto".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "preset:id:general".to_owned(),
+                label: "General".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "preset:id:coding".to_owned(),
+                label: "Coding".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Item {
+                value: "preset:id:host:reviewer".to_owned(),
+                label: "Read-Only Reviewer".to_owned(),
+                checked: Some(false),
+                disabled: false,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                value: "action:refresh_presets".to_owned(),
+                label: "Refresh Presets".to_owned(),
+                checked: None,
+                disabled: false,
+            },
+        ]
+    );
+
+    // 2. Single-mode catalog hides redundant mode entries and does not fabricate Coding.
+    let single_state = Arc::new(Mutex::new(MockState::default()));
+    let (wb_single, run_single) = setup_binding(
+        &rt,
+        caps_for(&["session.create", "session.presets.describe"]),
+        single_state,
+    );
+    wb_single.set_shows_session_preset_control(true);
+    wb_single.begin_new_thread_in_project("kernel-local", "/tmp/proj-26", false);
+    run_single.refresh_controls_blocking();
+    let (_, single_menu) = extract_harness(&wb_single);
+    assert!(single_menu.enabled && !single_menu.read_only);
+    assert_eq!(single_menu.title, "Tekes");
+    assert_eq!(single_menu.tooltip.as_deref(), Some("Harness: Tekes"));
+    assert_eq!(
+        single_menu
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { value, .. } => Some(value.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec!["Tekes", "Pi", "DSH"]
+    );
+
+    // 3. Failed catalog exposes status + Refresh Presets inside merged Harness menu and recovers.
+    let failed_state = Arc::new(Mutex::new(MockState {
+        describe_layers: vec![json!({
+            "kind": "kernel",
+            "id": "coding",
+            "version": "1",
+            "title": "Coding"
+        })],
+        describe_error: Some(json!({ "code": "internal", "message": "catalog down" })),
+        ..Default::default()
+    }));
+    let (wb_failed, run_failed) = setup_binding(
+        &rt,
+        caps_for(&["session.create", "session.presets.describe"]),
+        Arc::clone(&failed_state),
+    );
+    wb_failed.set_shows_session_preset_control(true);
+    wb_failed.begin_new_thread_in_project("kernel-local", "/tmp/proj-26", false);
+    run_failed.refresh_controls_blocking();
+    let (_, failed_menu) = extract_harness(&wb_failed);
+    assert_eq!(failed_menu.title, "Tekes");
+    assert!(
+        !failed_menu
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Coding"))
+    );
+    assert!(failed_menu.entries.iter().any(|e| matches!(
+        e,
+        MenuEntry::Item {
+            value,
+            label,
+            disabled: true,
+            ..
+        } if value == "preset:status" && label.contains("catalog down")
+    )));
+    assert!(failed_menu.entries.iter().any(|e| matches!(
+        e,
+        MenuEntry::Item {
+            value,
+            disabled: false,
+            ..
+        } if value == "action:refresh_presets"
+    )));
+    failed_state.lock().unwrap().describe_error = None;
+    assert!(AgentRunContainer::handle_toolbar_action(
+        &wb_failed,
+        &LocalToolbarAction {
+            id: RUN_TOOLBAR_HARNESS_CMD,
+            source: ContentActionSource::Pointer,
+            payload: menu_selection_payload("action:refresh_presets"),
+        }
+    ));
+    assert!(wait_until(Duration::from_secs(3), || matches!(
+        run_failed.session_preset_catalog_status(),
+        SessionPresetCatalogStatus::Ready { .. }
+    )));
+    let (_, recovered_menu) = extract_harness(&wb_failed);
+    assert_eq!(recovered_menu.title, "Tekes · Auto");
+    assert!(
+        recovered_menu
+            .entries
+            .iter()
+            .any(|e| matches!(e, MenuEntry::Item { value, .. } if value == "preset:id:coding"))
+    );
+
+    // 4. Pi and DSH (no session.presets.describe) never fabricate Coding or Auto in draft or existing sessions.
+    for (endpoint_id, expected_harness) in [("pi-local", "Pi"), ("dsh-local", "DSH")] {
+        let ep_state = Arc::new(Mutex::new(MockState {
+            inventory_items: vec![json!({
+                "sessionId": "s-existing",
+                "title": "Existing",
+                "cwd": "/tmp/proj-26",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_000_i64
+            })],
+            ..Default::default()
+        }));
+        let wb_ep = SharedAgentWorkbench::new();
+        let run_ep = endpoint_binding(
+            &rt,
+            endpoint_id,
+            caps_for(&["session.create", "session.prompt"]),
+            ep_state,
+        );
+        wb_ep.attach_run_binding(Arc::clone(&run_ep));
+        wb_ep.set_shows_session_preset_control(true);
+        wb_ep.begin_new_thread_in_project(endpoint_id, "/tmp/proj-26", false);
+        run_ep.refresh_controls_blocking();
+
+        let (_, draft_ep) = extract_harness(&wb_ep);
+        assert!(draft_ep.enabled && !draft_ep.read_only);
+        assert_eq!(draft_ep.title, expected_harness);
+        assert_eq!(
+            draft_ep.tooltip.as_deref(),
+            Some(format!("Harness: {expected_harness}").as_str())
+        );
+        assert!(
+            !draft_ep.entries.iter().any(
+                |e| matches!(e, MenuEntry::Item { value, .. } if value.starts_with("preset:"))
+            )
+        );
+
+        run_ep.open_initial_session("s-existing").unwrap();
+        let (_, existing_ep) = extract_harness(&wb_ep);
+        assert!(existing_ep.enabled && existing_ep.read_only);
+        assert_eq!(existing_ep.title, expected_harness);
+        assert_eq!(
+            existing_ep.tooltip.as_deref(),
+            Some(format!("Harness: {expected_harness} (locked for this thread)").as_str())
+        );
+        assert_eq!(
+            existing_ep.entries,
+            vec![
+                MenuEntry::Item {
+                    value: "Tekes".to_owned(),
+                    label: "Tekes".to_owned(),
+                    checked: Some(expected_harness == "Tekes"),
+                    disabled: false,
+                },
+                MenuEntry::Item {
+                    value: "Pi".to_owned(),
+                    label: "Pi".to_owned(),
+                    checked: Some(expected_harness == "Pi"),
+                    disabled: false,
+                },
+                MenuEntry::Item {
+                    value: "DSH".to_owned(),
+                    label: "DSH".to_owned(),
+                    checked: Some(expected_harness == "DSH"),
+                    disabled: false,
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn models_menu_groups_by_provider_uses_host_labels_hides_internal_ids_and_handles_single_and_interleaved()
+ {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        inventory_items: vec![json!({
+            "sessionId": "s-grouped",
+            "title": "Grouped Models",
+            "cwd": "/tmp/proj-models",
+            "status": "idle",
+            "running": false,
+            "blank": false,
+            "updatedAt": 1_760_000_000_000_i64
+        })],
+        custom_models_groups: Some(vec![
+            json!({
+                "id": "tekesas-ds-1",
+                "name": "tekesas-ds-1",
+                "models": [
+                    { "id": "shared-model", "name": "shared-model", "enabled": true }
+                ]
+            }),
+            json!({
+                "id": "tekesas-g-2",
+                "models": [
+                    { "id": "gemini-2.5-pro", "name": "gemini-2.5-pro", "enabled": true }
+                ]
+            }),
+            json!({
+                "id": "tekesas-ds-1",
+                "models": [
+                    { "id": "deepseek-r1", "name": "deepseek-r1", "enabled": true }
+                ]
+            }),
+            json!({
+                "id": "provider-a",
+                "name": "Alpha",
+                "models": [
+                    { "id": "shared-model", "name": "shared-model", "enabled": true }
+                ]
+            }),
+            json!({
+                "id": "tekesas-anon-3",
+                "models": [
+                    { "id": "anon-model", "name": "anon-model", "enabled": true }
+                ]
+            }),
+        ]),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&["models.list", "session.models", "session.selectModel"]),
+        Arc::clone(&state),
+    );
+    run.select_session("s-grouped");
+    run.refresh_controls_blocking();
+
+    let extract_model_menu = |wb: &SharedAgentWorkbench| {
+        let items = AgentRunContainer::build_toolbar_items(wb);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            panic!("expected setup group");
+        };
+        group
+            .items
+            .iter()
+            .find_map(|item| match item {
+                LocalToolbarItem::Menu(m) if m.id == tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD => {
+                    Some(m.clone())
+                }
+                _ => None,
+            })
+            .expect("expected model menu")
+    };
+
+    fn submenu_labels(entries: &[MenuEntry]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Submenu { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+    let checked_leaf_count = |entries: &[MenuEntry]| -> usize {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Submenu { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .filter(|e| {
+                matches!(
+                    e,
+                    MenuEntry::Item {
+                        checked: Some(true),
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+
+    // 1. Without host labels, internal `tekesas-...` IDs never leak and unnamed providers do not merge.
+    let before = extract_model_menu(&wb);
+    assert!(!before.title.contains("tekesas-"));
+    assert!(
+        !before
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("tekesas-"))
+    );
+    assert!(before.entries.iter().all(|e| matches!(
+        e,
+        MenuEntry::Submenu {
+            disabled: false,
+            ..
+        }
+    )));
+    assert_eq!(checked_leaf_count(&before.entries), 1);
+    assert_eq!(
+        before.entries,
+        vec![
+            MenuEntry::submenu(
+                "provider-group:0",
+                "Other 1",
+                vec![
+                    MenuEntry::Item {
+                        value: serde_json::to_string(&["tekesas-ds-1", "shared-model"]).unwrap(),
+                        label: "shared-model".to_owned(),
+                        checked: Some(true),
+                        disabled: false,
+                    },
+                    MenuEntry::Item {
+                        value: serde_json::to_string(&["tekesas-ds-1", "deepseek-r1"]).unwrap(),
+                        label: "deepseek-r1".to_owned(),
+                        checked: Some(false),
+                        disabled: false,
+                    },
+                ],
+            ),
+            MenuEntry::submenu(
+                "provider-group:1",
+                "Other 2",
+                vec![MenuEntry::Item {
+                    value: serde_json::to_string(&["tekesas-g-2", "gemini-2.5-pro"]).unwrap(),
+                    label: "gemini-2.5-pro".to_owned(),
+                    checked: Some(false),
+                    disabled: false,
+                }],
+            ),
+            MenuEntry::submenu(
+                "provider-group:2",
+                "Alpha",
+                vec![MenuEntry::Item {
+                    value: serde_json::to_string(&["provider-a", "shared-model"]).unwrap(),
+                    label: "shared-model".to_owned(),
+                    checked: Some(false),
+                    disabled: false,
+                }],
+            ),
+            MenuEntry::submenu(
+                "provider-group:3",
+                "Other 3",
+                vec![MenuEntry::Item {
+                    value: serde_json::to_string(&["tekesas-anon-3", "anon-model"]).unwrap(),
+                    label: "anon-model".to_owned(),
+                    checked: Some(false),
+                    disabled: false,
+                }],
+            ),
+        ]
+    );
+
+    // 2. Host-supplied readable names take precedence; empty values fall back to localized "Other",
+    //    while explicit host labels equal to raw IDs are honored verbatim.
+    let rev_before = run.ui_revision();
+    let mut labels = BTreeMap::new();
+    labels.insert("tekesas-ds-1".to_owned(), "DeepSeek".to_owned());
+    labels.insert("tekesas-g-2".to_owned(), "Google".to_owned());
+    labels.insert("provider-a".to_owned(), "Alpha Override".to_owned());
+    labels.insert("tekesas-anon-3".to_owned(), "   ".to_owned());
+    run.set_provider_labels(labels);
+    assert!(run.ui_revision() > rev_before);
+
+    let after_labels = extract_model_menu(&wb);
+    assert_eq!(after_labels.title, "shared-model · DeepSeek");
+    assert_eq!(
+        after_labels.tooltip.as_deref(),
+        Some("Model: DeepSeek · shared-model")
+    );
+    assert_eq!(
+        submenu_labels(&after_labels.entries),
+        vec!["DeepSeek", "Google", "Alpha Override", "Other"]
+    );
+    assert!(!after_labels.title.contains("tekesas-"));
+
+    // Explicit host label matching raw ID is accepted (no product-prefix filtering).
+    let mut same_as_id = BTreeMap::new();
+    same_as_id.insert("tekesas-ds-1".to_owned(), "DeepSeek".to_owned());
+    same_as_id.insert("tekesas-g-2".to_owned(), "Google".to_owned());
+    same_as_id.insert("provider-a".to_owned(), "provider-a".to_owned());
+    run.set_provider_labels(same_as_id);
+    assert_eq!(
+        submenu_labels(&extract_model_menu(&wb).entries),
+        vec!["DeepSeek", "Google", "provider-a", "Other"]
+    );
+
+    // 3. Selecting a unique model sends raw provider+model IDs and keeps trigger compact.
+    let r1_key = serde_json::to_string(&["tekesas-ds-1", "deepseek-r1"]).unwrap();
+    assert!(AgentRunContainer::handle_toolbar_action(
+        &wb,
+        &LocalToolbarAction {
+            id: tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD,
+            source: ContentActionSource::Pointer,
+            payload: menu_selection_payload(&r1_key),
+        }
+    ));
+    assert!(wait_until(Duration::from_secs(3), || {
+        state
+            .lock()
+            .unwrap()
+            .select_model_calls
+            .last()
+            .is_some_and(|c| c["provider"] == "tekesas-ds-1" && c["model"] == "deepseek-r1")
+            && run.selected_model() == "deepseek-r1"
+    }));
+    let after_pick = extract_model_menu(&wb);
+    assert_eq!(after_pick.title, "deepseek-r1");
+    assert_eq!(
+        after_pick.tooltip.as_deref(),
+        Some("Model: DeepSeek · deepseek-r1")
+    );
+
+    // 4. Unique-checkmark guarantee even when `selected_provider` is absent on duplicate model IDs.
+    let no_provider_state = Arc::new(Mutex::new(MockState {
+        custom_models_groups: Some(vec![
+            json!({
+                "id": "tekesas-cat-1",
+                "name": "DeepSeek",
+                "models": [{ "id": "shared-model", "name": "shared-model", "enabled": true }]
+            }),
+            json!({
+                "id": "provider-b",
+                "name": "Beta",
+                "models": [{ "id": "shared-model", "name": "shared-model", "enabled": true }]
+            }),
+        ]),
+        ..Default::default()
+    }));
+    let (wb_cat, run_cat) = setup_binding(&rt, caps_for(&["models.list"]), no_provider_state);
+    run_cat.refresh_controls_blocking();
+    let cat_menu = extract_model_menu(&wb_cat);
+    assert_eq!(submenu_labels(&cat_menu.entries), vec!["DeepSeek", "Beta"]);
+    assert_eq!(checked_leaf_count(&cat_menu.entries), 1);
+
+    // 5. Single selectable model stays inside its provider submenu with existing enabled policy.
+    let solo_state = Arc::new(Mutex::new(MockState {
+        custom_models_groups: Some(vec![json!({
+            "id": "tekesas-solo",
+            "name": "Solo",
+            "models": [{ "id": "solo-model", "name": "solo-model", "enabled": true }]
+        })]),
+        ..Default::default()
+    }));
+    let (wb_solo, run_solo) = setup_binding(&rt, caps_for(&["models.list"]), solo_state);
+    run_solo.refresh_controls_blocking();
+    let solo_menu = extract_model_menu(&wb_solo);
+    assert!(solo_menu.enabled);
+    assert_eq!(solo_menu.title, "solo-model");
+    assert_eq!(
+        solo_menu.tooltip.as_deref(),
+        Some("Model: Solo · solo-model")
+    );
+    assert_eq!(
+        solo_menu.entries,
+        vec![MenuEntry::submenu(
+            "provider-group:0",
+            "Solo",
+            vec![MenuEntry::Item {
+                value: serde_json::to_string(&["tekesas-solo", "solo-model"]).unwrap(),
+                label: "solo-model".to_owned(),
+                checked: Some(true),
+                disabled: false,
+            }],
+        )]
+    );
+}
+
+#[test]
+fn compact_toolbar_toggle_icons_tooltips_and_locked_harness_mode() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        describe_layers: vec![json!({
+            "kind": "kernel",
+            "id": "coding",
+            "version": "1",
+            "title": "Coding"
+        })],
+        inventory_items: vec![json!({
+            "sessionId": "s-locked-coding",
+            "title": "Locked Coding",
+            "cwd": "/tmp/proj-compact",
+            "status": "idle",
+            "running": false,
+            "blank": false,
+            "updatedAt": 1_760_000_000_000_i64,
+            "preset": {
+                "base": "general",
+                "layers": [{ "kind": "inline", "id": "coding", "version": "1", "identity": "Coding" }]
+            }
+        })],
+        custom_models_groups: Some(vec![json!({
+            "id": "p-multi",
+            "name": "Multi",
+            "models": [{
+                "id": "helium",
+                "name": "helium",
+                "enabled": true,
+                "reasoning": {
+                    "efforts": ["minimal", "low", "medium", "high", "xhigh", "max", "custom_z"],
+                    "defaultEffort": "medium"
+                }
+            }]
+        })]),
+        approvals_policy: Some(json!({
+            "threadLevel": [
+                { "value": "workspace-write", "title": "Workspace Write" },
+                { "value": "read-only", "title": "Read Only" },
+                { "value": "danger-full-access", "title": "Full Access" }
+            ]
+        })),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&[
+            "models.list",
+            "session.models",
+            "session.selectModel",
+            "approvals.policy",
+            "approvals.mode",
+            "approvals.select",
+            "session.presets.describe",
+        ]),
+        Arc::clone(&state),
+    );
+    wb.set_shows_session_preset_control(true);
+    wb.set_full_access_confirmation(|| true);
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/proj-compact", false);
+    run.refresh_controls_blocking();
+
+    let extract_menu = |wb: &SharedAgentWorkbench, id: u64| {
+        let items = AgentRunContainer::build_toolbar_items(wb);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            panic!("expected setup group");
+        };
+        group
+            .items
+            .iter()
+            .find_map(|item| match item {
+                LocalToolbarItem::Menu(m) if m.id == id => Some(m.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing menu {id}"))
+    };
+
+    // Default is Full text mode; setting false again is idempotent.
+    assert!(!run.compact_toolbar());
+    let rev0 = run.ui_revision();
+    run.set_compact_toolbar(false);
+    assert_eq!(run.ui_revision(), rev0);
+    assert!(extract_menu(&wb, RUN_TOOLBAR_HARNESS_CMD).icon.is_none());
+    assert!(
+        extract_menu(&wb, tekes_agent_apphost::RUN_TOOLBAR_APPROVAL_CMD)
+            .icon
+            .is_none()
+    );
+    assert!(
+        extract_menu(&wb, tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD)
+            .icon
+            .is_none()
+    );
+    assert!(extract_menu(&wb, RUN_TOOLBAR_EFFORT_CMD).icon.is_none());
+
+    // Switching to Compact bumps revision once and repeated calls are idempotent.
+    run.set_compact_toolbar(true);
+    let rev1 = run.ui_revision();
+    assert!(rev1 > rev0);
+    run.set_compact_toolbar(true);
+    assert_eq!(run.ui_revision(), rev1);
+
+    // Compact mode: Harness, Approval, Effort are icon-only with valid Glyph::CORE icons & tooltips;
+    // Model ALWAYS stays text with no icon.
+    let harness_c = extract_menu(&wb, RUN_TOOLBAR_HARNESS_CMD);
+    assert_eq!(harness_c.title, "");
+    assert!(!harness_c.dropdown_indicator);
+    assert_eq!(harness_c.icon.as_deref(), Some("tekes-app-server"));
+    assert!(tekes_ui_icons::Glyph::named("tekes-app-server").is_some());
+    assert!(
+        harness_c
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes"))
+    );
+
+    let model_c = extract_menu(&wb, tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD);
+    assert!(model_c.icon.is_none());
+    assert_eq!(model_c.title, "helium");
+
+    // Verify distinct Harness icons.
+    for (idx, expected_icon) in [
+        (0, "tekes-app-server"),
+        (1, "tekes-shell"),
+        (2, "tekes-router"),
+    ] {
+        run.set_harness(idx);
+        let icon = extract_menu(&wb, RUN_TOOLBAR_HARNESS_CMD)
+            .icon
+            .expect("harness icon in compact mode");
+        assert_eq!(icon, expected_icon);
+        assert!(tekes_ui_icons::Glyph::named(&icon).is_some());
+    }
+    run.set_harness(0);
+
+    // Verify distinct Approval icons and Warning tone for Full Access.
+    for (mode, expected_icon, expected_tone) in [
+        (
+            "workspace-write",
+            "tekes-folder-edit",
+            tekes_ui_app_host::LocalToolbarTone::Secondary,
+        ),
+        (
+            "read-only",
+            "tekes-access-read",
+            tekes_ui_app_host::LocalToolbarTone::Secondary,
+        ),
+        (
+            "danger-full-access",
+            "tekes-access-full",
+            tekes_ui_app_host::LocalToolbarTone::Warning,
+        ),
+    ] {
+        wb.request_approval_mode(mode);
+        let approval_c = extract_menu(&wb, tekes_agent_apphost::RUN_TOOLBAR_APPROVAL_CMD);
+        assert_eq!(approval_c.title, "");
+        assert!(!approval_c.dropdown_indicator);
+        assert_eq!(approval_c.icon.as_deref(), Some(expected_icon));
+        assert_eq!(approval_c.tone, expected_tone);
+        assert!(tekes_ui_icons::Glyph::named(expected_icon).is_some());
+        assert!(
+            approval_c
+                .tooltip
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Approval: "))
+        );
+    }
+
+    // Verify distinct Effort icons for known and custom tiers.
+    let mut seen_effort_icons = std::collections::BTreeSet::new();
+    for (wire, expected_icon, expected_label) in [
+        ("minimal", "tekes-flash", "Minimal"),
+        ("low", "tekes-think", "Low"),
+        ("medium", "tekes-context-usage", "Medium"),
+        ("high", "tekes-brain", "High"),
+        ("xhigh", "tekes-memory", "Extra High"),
+        ("max", "tekes-flash-fill", "Max"),
+        ("custom_z", "tekes-advanced-params", "custom_z"),
+    ] {
+        assert!(run.select_effort_value(wire));
+        let eff_c = extract_menu(&wb, RUN_TOOLBAR_EFFORT_CMD);
+        assert_eq!(eff_c.title, "");
+        assert!(!eff_c.dropdown_indicator);
+        assert_eq!(eff_c.icon.as_deref(), Some(expected_icon));
+        assert!(tekes_ui_icons::Glyph::named(expected_icon).is_some());
+        assert!(seen_effort_icons.insert(expected_icon));
+        assert!(
+            eff_c
+                .tooltip
+                .as_deref()
+                .is_some_and(|t| t.contains(expected_label))
+        );
+    }
+
+    // Locked existing session keeps readable tooltip (including locked harness & mode) and read_only=true.
+    run.select_session("s-locked-coding");
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.current_scope()
+            .is_some_and(|s| s.session_id == "s-locked-coding")
+    }));
+    run.refresh_controls_blocking();
+    let locked_h = extract_menu(&wb, RUN_TOOLBAR_HARNESS_CMD);
+    assert_eq!(locked_h.title, "");
+    assert_eq!(locked_h.icon.as_deref(), Some("tekes-app-server"));
+    assert!(locked_h.enabled);
+    assert!(locked_h.read_only);
+    assert!(
+        locked_h
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("Tekes") && t.contains("Coding") && t.contains("locked"))
+    );
+
+    // Chinese locale keeps tooltips localized in Compact mode.
+    wb.set_locale(tekes_agent_apphost::AgentLocale::ZhHans);
+    let locked_zh = extract_menu(&wb, RUN_TOOLBAR_HARNESS_CMD);
+    assert!(
+        locked_zh
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("运行环境：Tekes · Coding") && t.contains("已锁定"))
+    );
+
+    // Switching back to Full restores text labels and removes icons.
+    run.set_compact_toolbar(false);
+    wb.set_locale(tekes_agent_apphost::AgentLocale::En);
+    let restored_h = extract_menu(&wb, RUN_TOOLBAR_HARNESS_CMD);
+    assert!(restored_h.icon.is_none());
+    assert_eq!(restored_h.title, "Tekes");
+    assert!(
+        extract_menu(&wb, tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD)
+            .icon
+            .is_none()
+    );
+}
+
+#[test]
+fn effort_presets_preserve_wire_values_handle_model_switches_unknown_and_unsupported() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state = Arc::new(Mutex::new(MockState {
+        inventory_items: vec![json!({
+            "sessionId": "s-effort",
+            "title": "Effort Session",
+            "cwd": "/tmp/proj-effort",
+            "status": "idle",
+            "running": false,
+            "blank": false,
+            "updatedAt": 1_760_000_000_000_i64
+        })],
+        custom_models_groups: Some(vec![
+            json!({
+                "id": "google",
+                "name": "Google",
+                "models": [{
+                    "id": "gemini-helium",
+                    "name": "gemini-helium",
+                    "enabled": true,
+                    "reasoning": {
+                        "efforts": ["minimal", "low", "medium", "high", "xhigh"],
+                        "defaultEffort": "medium"
+                    }
+                }]
+            }),
+            json!({
+                "id": "deepseek",
+                "name": "DeepSeek",
+                "models": [
+                    {
+                        "id": "deepseek-v4-pro",
+                        "name": "deepseek-v4-pro",
+                        "enabled": true,
+                        "reasoning": {
+                            "efforts": ["low", "high", "max"],
+                            "defaultEffort": "high"
+                        }
+                    },
+                    {
+                        "id": "deepseek-chat",
+                        "name": "deepseek-chat",
+                        "enabled": true
+                    }
+                ]
+            }),
+            json!({
+                "id": "anthropic",
+                "name": "Anthropic",
+                "models": [{
+                    "id": "claude-adaptive",
+                    "name": "claude-adaptive",
+                    "enabled": true,
+                    "reasoning": {
+                        "efforts": ["low", "medium", "high", "xhigh", "max"]
+                    }
+                }]
+            }),
+            json!({
+                "id": "custom",
+                "name": "Custom",
+                "models": [{
+                    "id": "custom-model",
+                    "name": "custom-model",
+                    "enabled": true,
+                    "reasoning": {
+                        "efforts": ["low", "turbo_v2"],
+                        "defaultEffort": "low"
+                    }
+                }]
+            }),
+        ]),
+        session_models_map: BTreeMap::from([(
+            "s-effort".to_owned(),
+            (
+                "google".to_owned(),
+                "gemini-helium".to_owned(),
+                Some("medium".to_owned()),
+            ),
+        )]),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&["models.list", "session.models", "session.selectModel"]),
+        Arc::clone(&state),
+    );
+    run.select_session("s-effort");
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.current_scope()
+            .is_some_and(|s| s.session_id == "s-effort")
+    }));
+    run.refresh_controls_blocking();
+
+    let effort_menu = |wb: &SharedAgentWorkbench| {
+        let items = AgentRunContainer::build_toolbar_items(wb);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            panic!("expected setup group");
+        };
+        group.items.iter().find_map(|item| match item {
+            LocalToolbarItem::Menu(m) if m.id == RUN_TOOLBAR_EFFORT_CMD => Some(m.clone()),
+            _ => None,
+        })
+    };
+
+    // 1. Google Gemini Helium exposes exact 5-tier wire values.
+    let g_state = run.effort_toolbar_state().unwrap();
+    assert_eq!(
+        g_state.scale,
+        tekes_agent_ui_bindings::EffortScalePreset::MinimalLowMediumHighXHigh
+    );
+    let g_values: Vec<String> = effort_menu(&wb)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item { value, .. } => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(g_values, vec!["minimal", "low", "medium", "high", "xhigh"]);
+
+    // 2. Selecting "xhigh" sends exact wire value.
+    assert!(AgentRunContainer::handle_toolbar_action(
+        &wb,
+        &LocalToolbarAction {
+            id: RUN_TOOLBAR_EFFORT_CMD,
+            source: ContentActionSource::Pointer,
+            payload: menu_selection_payload("xhigh"),
+        }
+    ));
+    assert!(wait_until(Duration::from_secs(2), || {
+        state
+            .lock()
+            .unwrap()
+            .select_model_calls
+            .last()
+            .is_some_and(|c| c["reasoningEffort"] == "xhigh")
+    }));
+
+    // 3. Switching to DeepSeek V4 drops unsupported "xhigh" and uses declared default "high" without fabricating "medium".
+    let ds_key = serde_json::to_string(&["deepseek", "deepseek-v4-pro"]).unwrap();
+    assert!(run.select_model_option_key(&ds_key));
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.selected_model() == "deepseek-v4-pro"
+            && run.effort_toolbar_state().is_some_and(|s| {
+                s.scale == tekes_agent_ui_bindings::EffortScalePreset::LowHighMax
+                    && s.active_value == "high"
+            })
+    }));
+    let ds_values: Vec<String> = effort_menu(&wb)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item { value, .. } => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ds_values, vec!["low", "high", "max"]);
+
+    // 4. Switching to non-reasoning `deepseek-chat` hides Effort menu and omits `reasoningEffort`.
+    let chat_key = serde_json::to_string(&["deepseek", "deepseek-chat"]).unwrap();
+    assert!(run.select_model_option_key(&chat_key));
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.selected_model() == "deepseek-chat"
+            && state
+                .lock()
+                .unwrap()
+                .select_model_calls
+                .last()
+                .is_some_and(|c| {
+                    c["model"] == "deepseek-chat" && c.get("reasoningEffort").is_none()
+                })
+    }));
+    assert!(effort_menu(&wb).is_none());
+
+    // 5. Switching to Anthropic adaptive model without defaultEffort preserves "Default" without inventing a tier.
+    let ant_key = serde_json::to_string(&["anthropic", "claude-adaptive"]).unwrap();
+    assert!(run.select_model_option_key(&ant_key));
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.selected_model() == "claude-adaptive"
+            && run.effort_toolbar_state().is_some_and(|s| {
+                !s.active_in_catalog
+                    && s.active_preset == tekes_agent_ui_bindings::EffortLevelPreset::Default
+            })
+    }));
+
+    // 6. Custom unknown wire effort is preserved verbatim.
+    let custom_key = serde_json::to_string(&["custom", "custom-model"]).unwrap();
+    assert!(run.select_model_option_key(&custom_key));
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.selected_model() == "custom-model"
+    }));
+    assert!(run.select_effort_value("turbo_v2"));
+    assert!(wait_until(Duration::from_secs(2), || {
+        state
+            .lock()
+            .unwrap()
+            .select_model_calls
+            .last()
+            .is_some_and(|c| c["model"] == "custom-model" && c["reasoningEffort"] == "turbo_v2")
+    }));
+    let c_state = run.effort_toolbar_state().unwrap();
+    assert_eq!(c_state.active_value, "turbo_v2");
+    assert_eq!(c_state.active_label, "turbo_v2");
+    assert_eq!(
+        c_state.active_preset,
+        tekes_agent_ui_bindings::EffortLevelPreset::Custom
+    );
+}
+
+#[test]
+fn focus_toolbar_context_usage_progress_ring_live_refresh_and_session_isolation() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = Arc::new(Mutex::new(MockState {
+        inventory_items: vec![
+            json!({
+                "sessionId": "s-ctx-a",
+                "title": "Ctx A",
+                "cwd": "/tmp/proj-ctx",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_000_i64
+            }),
+            json!({
+                "sessionId": "s-ctx-b",
+                "title": "Ctx B",
+                "cwd": "/tmp/proj-ctx",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_000_i64
+            }),
+        ],
+        initial_control_projections: vec![
+            json!({
+                "sessionId": "s-ctx-a",
+                "projections": {
+                    "asOfSeq": 5,
+                    "values": {
+                        "contextUsage": {
+                            "usedTokens": 64_000,
+                            "contextWindow": 256_000,
+                            "basis": "reported"
+                        }
+                    }
+                }
+            }),
+            json!({
+                "sessionId": "s-ctx-b",
+                "projections": {
+                    "asOfSeq": 2,
+                    "values": {
+                        "tokenUsage": {
+                            "uncachedInputTokens": 200_000,
+                            "cacheReadTokens": 0,
+                            "cacheWriteTokens": 0,
+                            "outputTokens": 50_000
+                        }
+                    }
+                }
+            }),
+        ],
+        control_rx: Some(ctrl_rx),
+        ..Default::default()
+    }));
+    let (wb, run) = setup_binding(
+        &rt,
+        caps_for(&["models.list", "session.models"]),
+        Arc::clone(&state),
+    );
+    let find_ring = |wb: &SharedAgentWorkbench| {
+        let items = AgentRunContainer::build_toolbar_items(wb);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            return None;
+        };
+        group
+            .items
+            .iter()
+            .find(|item| item.id() == tekes_agent_apphost::RUN_TOOLBAR_CONTEXT_RING_CMD)
+            .cloned()
+    };
+
+    // 1. Session A shows 64k / 256k = 25% ring in Full and Compact modes.
+    run.select_session("s-ctx-a");
+    assert!(wait_until(Duration::from_secs(2), || {
+        find_ring(&wb).is_some()
+    }));
+    assert_eq!(
+        find_ring(&wb),
+        Some(LocalToolbarItem::progress_ring(
+            tekes_agent_apphost::RUN_TOOLBAR_CONTEXT_RING_CMD,
+            0.25,
+            "Context: 25% (64k / 256k tokens)",
+        ))
+    );
+    run.set_compact_toolbar(true);
+    wb.set_locale(tekes_agent_apphost::AgentLocale::ZhHans);
+    assert_eq!(
+        find_ring(&wb),
+        Some(LocalToolbarItem::progress_ring(
+            tekes_agent_apphost::RUN_TOOLBAR_CONTEXT_RING_CMD,
+            0.25,
+            "上下文：25%（64k / 256k tokens）",
+        ))
+    );
+    wb.set_locale(tekes_agent_apphost::AgentLocale::En);
+
+    // 2. Live projection update refreshes the ring in real time.
+    ctrl_tx
+        .send(json!({
+            "type": "projection",
+            "generation": "g1",
+            "state": {
+                "sessionId": "s-ctx-a",
+                "projections": {
+                    "asOfSeq": 6,
+                    "values": {
+                        "contextUsage": {
+                            "usedTokens": 128_000,
+                            "contextWindow": 256_000,
+                            "basis": "estimated"
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        find_ring(&wb)
+            == Some(LocalToolbarItem::progress_ring(
+                tekes_agent_apphost::RUN_TOOLBAR_CONTEXT_RING_CMD,
+                0.5,
+                "Context: ~50% (128k / 256k tokens, estimated)",
+            ))
+    }));
+
+    // 3. Switching to Session B (cumulative `tokenUsage` only) hides the ring with zero carryover.
+    run.select_session("s-ctx-b");
+    assert!(wait_until(Duration::from_secs(2), || {
+        run.current_scope()
+            .is_some_and(|s| s.session_id == "s-ctx-b")
+    }));
+    assert!(find_ring(&wb).is_none());
+
+    // 4. Switching to a new thread draft hides the ring immediately.
+    run.select_session("s-ctx-a");
+    assert!(wait_until(Duration::from_secs(2), || {
+        find_ring(&wb).is_some()
+    }));
+    wb.begin_new_thread_in_project("kernel-local", "/tmp/proj-ctx", false);
+    assert!(find_ring(&wb).is_none());
+
+    // 5. Explicit null/unknown projection clears the ring without resurrecting stale values.
+    run.select_session("s-ctx-a");
+    assert!(wait_until(Duration::from_secs(2), || {
+        find_ring(&wb).is_some()
+    }));
+    ctrl_tx
+        .send(json!({
+            "type": "projection",
+            "generation": "g1",
+            "state": {
+                "sessionId": "s-ctx-a",
+                "projections": {
+                    "asOfSeq": 7,
+                    "values": {
+                        "contextUsage": null
+                    }
+                }
+            }
+        }))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        find_ring(&wb).is_none()
+    }));
+}
+
+#[test]
+fn new_thread_draft_loads_endpoint_models_list_preserves_choice_and_isolates_sessions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DraftCatalogState {
+        models_list_calls: AtomicUsize,
+        models_list_response: Value,
+        session_models_response: Value,
+        create_calls: Mutex<Vec<Value>>,
+        select_model_calls: Mutex<Vec<Value>>,
+        next_created: AtomicUsize,
+    }
+
+    struct DraftCatalogConnector {
+        endpoint_id: String,
+        cwd: String,
+        caps: EndpointCapabilities,
+        state: Arc<DraftCatalogState>,
+        inventory_items: Vec<Value>,
+    }
+
+    struct DraftCatalogEndpoint {
+        endpoint_id: String,
+        host: HostDescription,
+        caps: EndpointCapabilities,
+        state: Arc<DraftCatalogState>,
+        inventory_items: Vec<Value>,
+    }
+
+    #[async_trait]
+    impl EndpointConnector for DraftCatalogConnector {
+        async fn connect(&self) -> AgentResult<Arc<dyn SessionEndpoint>> {
+            Ok(Arc::new(DraftCatalogEndpoint {
+                endpoint_id: self.endpoint_id.clone(),
+                host: mock_host(&self.cwd),
+                caps: self.caps.clone(),
+                state: Arc::clone(&self.state),
+                inventory_items: self.inventory_items.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl SessionEndpoint for DraftCatalogEndpoint {
+        fn identity(&self) -> &str {
+            &self.endpoint_id
+        }
+
+        fn host(&self) -> &HostDescription {
+            &self.host
+        }
+
+        fn capabilities(&self) -> EndpointCapabilities {
+            self.caps.clone()
+        }
+
+        async fn follow(&self, target: StreamTarget) -> AgentResult<FrameStream> {
+            match target {
+                StreamTarget::SessionInventory => {
+                    let items = self.inventory_items.clone();
+                    Ok(Box::pin(
+                        stream::once(async move {
+                            Ok(json!({
+                                "type": "baseline",
+                                "generation": "g1",
+                                "snapshot": { "items": items }
+                            }))
+                        })
+                        .chain(stream::pending()),
+                    ))
+                }
+                StreamTarget::SessionControl => Ok(Box::pin(
+                    stream::once(async {
+                        Ok(json!({
+                            "type": "baseline",
+                            "generation": "g1",
+                            "snapshot": { "queues": [], "jobs": [], "projections": [] }
+                        }))
+                    })
+                    .chain(stream::pending()),
+                )),
+                StreamTarget::Actionables => Ok(Box::pin(
+                    stream::once(async { Ok(json!({ "type": "reset", "generation": "g1" })) })
+                        .chain(stream::pending()),
+                )),
+                StreamTarget::SessionJournal { address, .. } => {
+                    let sid = address.session_id;
+                    let entries = if sid == "s-done" {
+                        vec![
+                            json!({
+                                "event": {
+                                    "seq": 0,
+                                    "time": 1_760_000_000_000_f64,
+                                    "type": "turn/start",
+                                    "data": { "turn": 1 }
+                                }
+                            }),
+                            json!({
+                                "event": {
+                                    "seq": 1,
+                                    "time": 1_760_000_001_000_f64,
+                                    "type": "turn/end",
+                                    "data": { "turn": 1 }
+                                }
+                            }),
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    let through = if entries.is_empty() { -1 } else { 1 };
+                    Ok(Box::pin(
+                        stream::once(async move {
+                            Ok(json!({
+                                "type": "snapshot",
+                                "snapshot": {
+                                    "sessionId": sid,
+                                    "generation": "g1",
+                                    "throughSequence": through,
+                                    "windowLimit": 50,
+                                    "entries": entries,
+                                    "hasMoreBefore": false
+                                }
+                            }))
+                        })
+                        .chain(stream::pending()),
+                    ))
+                }
+                _ => Err(unsupported("unsupported stream")),
+            }
+        }
+
+        async fn history_page(&self, _: HistoryRequest) -> AgentResult<HistoryPage> {
+            Err(unsupported("unsupported"))
+        }
+
+        async fn respond(&self, _: &str, _: i64, _: Value) -> AgentResult<()> {
+            Ok(())
+        }
+
+        async fn call(&self, method: &str, payload: Value, _: &str) -> AgentResult<Value> {
+            match method {
+                "models.list" => {
+                    self.state.models_list_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(self.state.models_list_response.clone())
+                }
+                "session.models" => Ok(self.state.session_models_response.clone()),
+                "session.selectModel" => {
+                    self.state
+                        .select_model_calls
+                        .lock()
+                        .unwrap()
+                        .push(payload.clone());
+                    Ok(json!({
+                        "selected": {
+                            "provider": payload["provider"],
+                            "model": payload["model"]
+                        }
+                    }))
+                }
+                "session.presets.describe" => Ok(json!({
+                    "format": 1,
+                    "renderVersion": 1,
+                    "bases": [
+                        { "id": "general", "identity": "General identity", "rules": "General rules" },
+                        { "id": "blank" }
+                    ],
+                    "kernelLayers": [{
+                        "kind": "kernel",
+                        "id": "coding",
+                        "version": "1",
+                        "title": "Coding"
+                    }],
+                    "limits": {
+                        "maxLayers": 8,
+                        "maxIdBytes": 64,
+                        "maxVersionBytes": 32,
+                        "maxIdentityBytes": 4096,
+                        "maxDutyBytes": 4096,
+                        "maxTextBytes": 16384,
+                        "maxTools": 32,
+                        "maxMcpServers": 16,
+                        "maxMcpToolsPerServer": 64,
+                        "maxSkills": 32
+                    },
+                    "invalidReasons": ["unknown-tool", "unknown-model"],
+                    "selectableTools": ["read", "write"]
+                })),
+                "session.create" => {
+                    self.state.create_calls.lock().unwrap().push(payload);
+                    let n = self.state.next_created.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(json!({ "sessionId": format!("s-created-{n}") }))
+                }
+                "session.prompt" => Ok(json!({ "accepted": true })),
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn close(&self) {}
+    }
+
+    fn spawn_ep(
+        rt: &tokio::runtime::Runtime,
+        endpoint_id: &str,
+        caps: EndpointCapabilities,
+        state: Arc<DraftCatalogState>,
+        inventory_items: Vec<Value>,
+    ) -> (SharedAgentWorkbench, Arc<RunWorkbenchBinding>) {
+        let handle = rt.handle().clone();
+        let conn: Arc<dyn EndpointConnector> = Arc::new(DraftCatalogConnector {
+            endpoint_id: endpoint_id.to_owned(),
+            cwd: "/tmp/proj-draft".to_owned(),
+            caps,
+            state,
+            inventory_items,
+        });
+        let session_rt = {
+            let _g = handle.enter();
+            Arc::new(SessionRuntime::spawn(endpoint_id, conn))
+        };
+        rt.block_on(session_rt.wait_ready(Duration::from_secs(3)))
+            .unwrap();
+        let ctrl = {
+            let _g = handle.enter();
+            Arc::new(RunController::new(Arc::clone(&session_rt)).unwrap())
+        };
+        let run = {
+            let _g = handle.enter();
+            RunWorkbenchBinding::new(endpoint_id, session_rt, ctrl, handle, Arc::new(NoopWake))
+        };
+        let wb = SharedAgentWorkbench::new();
+        wb.attach_run_binding(Arc::clone(&run));
+        (wb, run)
+    }
+
+    fn find_model_item(wb: &SharedAgentWorkbench) -> Option<LocalToolbarItem> {
+        let items = AgentRunContainer::build_toolbar_items(wb);
+        let LocalToolbarItem::Group(group) = &items[0] else {
+            return None;
+        };
+        group
+            .items
+            .iter()
+            .find(|item| {
+                item.id() == tekes_agent_apphost::RUN_TOOLBAR_MODEL_CMD
+                    || item.id() == tekes_agent_apphost::RUN_TOOLBAR_MODEL_STATUS_CMD
+            })
+            .cloned()
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let state_a = Arc::new(DraftCatalogState {
+        models_list_calls: AtomicUsize::new(0),
+        models_list_response: json!({
+            "current": { "provider": "openai-local", "model": "gpt-5" },
+            "groups": [{
+                "id": "openai-local",
+                "name": "OpenAI Local",
+                "models": [
+                    { "id": "gpt-5", "name": "gpt-5", "enabled": true },
+                    { "id": "Luna", "name": "Luna", "enabled": true }
+                ]
+            }]
+        }),
+        session_models_response: json!({
+            "current": { "provider": "session-only-p", "model": "session-only-model" },
+            "groups": [{
+                "id": "session-only-p",
+                "name": "Session Only",
+                "models": [
+                    { "id": "session-only-model", "name": "session-only-model", "enabled": true }
+                ]
+            }]
+        }),
+        create_calls: Mutex::new(Vec::new()),
+        select_model_calls: Mutex::new(Vec::new()),
+        next_created: AtomicUsize::new(0),
+    });
+    let (wb_a, run_a) = spawn_ep(
+        &rt,
+        "kernel-a",
+        caps_for(&[
+            "models.list",
+            "session.models",
+            "session.selectModel",
+            "session.create",
+            "session.prompt",
+            "session.presets.describe",
+        ]),
+        Arc::clone(&state_a),
+        vec![
+            json!({
+                "sessionId": "s-empty",
+                "title": "Empty",
+                "cwd": "/tmp/proj-draft",
+                "status": "idle",
+                "running": false,
+                "blank": true,
+                "updatedAt": 1_760_000_000_000_i64
+            }),
+            json!({
+                "sessionId": "s-done",
+                "title": "Done",
+                "cwd": "/tmp/proj-draft",
+                "status": "idle",
+                "running": false,
+                "blank": false,
+                "updatedAt": 1_760_000_000_001_i64
+            }),
+        ],
+    );
+    wb_a.set_shows_session_preset_control(true);
+
+    // 1. Existing session uses `session.models` only; `models.list` has not been fetched yet.
+    run_a.open_initial_session("s-empty").unwrap();
+    run_a.refresh_controls_blocking();
+    assert_eq!(state_a.models_list_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(run_a.selected_model(), "session-only-model");
+
+    // 2. Entering New thread automatically fetches endpoint `models.list` without manual refresh,
+    //    populating the provider submenu with `gpt-5` checked and never copying `s-empty`'s catalog.
+    wb_a.begin_new_thread_in_project("kernel-a", "/tmp/proj-draft", false);
+    let gpt5_key = serde_json::to_string(&["openai-local", "gpt-5"]).unwrap();
+    let luna_key = serde_json::to_string(&["openai-local", "Luna"]).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        let opts = run_a.model_options();
+        opts.len() == 2
+            && opts[0].model_id == "gpt-5"
+            && opts[0].selected
+            && opts[1].model_id == "Luna"
+    }));
+    assert_eq!(state_a.models_list_calls.load(Ordering::SeqCst), 1);
+    let Some(LocalToolbarItem::Menu(draft_menu)) = find_model_item(&wb_a) else {
+        panic!("expected interactive model menu on new thread draft");
+    };
+    assert_eq!(draft_menu.title, "gpt-5");
+    assert_eq!(
+        draft_menu.entries,
+        vec![MenuEntry::submenu(
+            "provider-group:0",
+            "OpenAI Local",
+            vec![
+                MenuEntry::Item {
+                    value: gpt5_key.clone(),
+                    label: "gpt-5".to_owned(),
+                    checked: Some(true),
+                    disabled: false,
+                },
+                MenuEntry::Item {
+                    value: luna_key.clone(),
+                    label: "Luna".to_owned(),
+                    checked: Some(false),
+                    disabled: false,
+                },
+            ],
+        )]
+    );
+
+    // 3. Draft model (`Luna`) and preset (`coding`) are preserved across completed session switch
+    //    and return to draft, without mutating existing sessions or refetching `models.list`.
+    assert!(run_a.select_model_option_key(&luna_key));
+    run_a.set_draft_session_preset(Some("coding"));
+    assert_eq!(run_a.selected_model(), "Luna");
+    assert_eq!(
+        run_a.selected_draft_session_preset_id().as_deref(),
+        Some("coding")
+    );
+    assert!(state_a.select_model_calls.lock().unwrap().is_empty());
+
+    run_a.select_session("s-done");
+    assert!(wait_until(Duration::from_secs(2), || {
+        run_a
+            .current_scope()
+            .is_some_and(|s| s.session_id == "s-done")
+    }));
+    run_a.refresh_controls_blocking();
+    assert_eq!(run_a.selected_model(), "session-only-model");
+
+    wb_a.begin_new_thread_in_project("kernel-a", "/tmp/proj-draft", false);
+    assert_eq!(state_a.models_list_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(run_a.selected_model(), "Luna");
+    assert_eq!(
+        run_a.selected_draft_session_preset_id().as_deref(),
+        Some("coding")
+    );
+    let Some(LocalToolbarItem::Menu(returned_menu)) = find_model_item(&wb_a) else {
+        panic!("expected model menu after returning to draft");
+    };
+    assert_eq!(returned_menu.title, "Luna");
+    assert_eq!(
+        returned_menu.entries,
+        vec![MenuEntry::submenu(
+            "provider-group:0",
+            "OpenAI Local",
+            vec![
+                MenuEntry::Item {
+                    value: gpt5_key,
+                    label: "gpt-5".to_owned(),
+                    checked: Some(false),
+                    disabled: false,
+                },
+                MenuEntry::Item {
+                    value: luna_key,
+                    label: "Luna".to_owned(),
+                    checked: Some(true),
+                    disabled: false,
+                },
+            ],
+        )]
+    );
+
+    // 4. Submitting the draft sends `openai-local` / `Luna` only to the newly created session.
+    let dest = run_a.current_destination().unwrap();
+    let mut draft = run_a.draft_snapshot();
+    draft.text = "hello from draft".to_owned();
+    run_a.apply_draft_snapshot(&dest, draft);
+    run_a.submit_destination(&dest);
+    assert!(wait_until(Duration::from_secs(2), || {
+        state_a
+            .select_model_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["sessionId"] == "s-created-1")
+    }));
+    let calls = state_a.select_model_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["sessionId"], "s-created-1");
+    assert_eq!(calls[0]["provider"], "openai-local");
+    assert_eq!(calls[0]["model"], "Luna");
+
+    // 5. Wrong-endpoint draft request is ignored; separate endpoint returning empty `models.list`
+    //    honestly renders "No models" without fabricating models or borrowing `kernel-a`'s catalog.
+    run_a.begin_new_thread_draft(DraftProjectTarget {
+        endpoint_id: "kernel-b".into(),
+        workspace_id: "ws-b".into(),
+        cwd: "/tmp/proj-draft".into(),
+        label: "proj-draft".into(),
+        is_remote: false,
+    });
+    assert_eq!(state_a.models_list_calls.load(Ordering::SeqCst), 1);
+
+    let state_b = Arc::new(DraftCatalogState {
+        models_list_calls: AtomicUsize::new(0),
+        models_list_response: json!({ "groups": [] }),
+        session_models_response: json!({ "groups": [] }),
+        create_calls: Mutex::new(Vec::new()),
+        select_model_calls: Mutex::new(Vec::new()),
+        next_created: AtomicUsize::new(0),
+    });
+    let (wb_b, run_b) = spawn_ep(
+        &rt,
+        "kernel-b",
+        caps_for(&["models.list"]),
+        Arc::clone(&state_b),
+        Vec::new(),
+    );
+    wb_b.begin_new_thread_in_project("kernel-b", "/tmp/proj-draft", false);
+    assert!(wait_until(Duration::from_secs(2), || {
+        state_b.models_list_calls.load(Ordering::SeqCst) == 1
+    }));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(run_b.model_options().is_empty());
+    match find_model_item(&wb_b) {
+        Some(LocalToolbarItem::Button(status)) => {
+            assert_eq!(status.id, tekes_agent_apphost::RUN_TOOLBAR_MODEL_STATUS_CMD);
+            assert!(!status.enabled);
+            assert_eq!(status.title, "No models");
+        }
+        other => panic!("expected No models status button for empty catalog, got {other:?}"),
+    }
+    wb_a.begin_new_thread_in_project("kernel-a", "/tmp/proj-draft", false);
+    assert_eq!(run_a.model_options().len(), 2);
+    assert_eq!(state_a.models_list_calls.load(Ordering::SeqCst), 1);
 }

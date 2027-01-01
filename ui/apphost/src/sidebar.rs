@@ -58,15 +58,11 @@ impl SidebarAdapter {
         }
     }
 
-    fn project_from_runs(
-        &self,
-        workbench: &SharedAgentWorkbench,
-    ) -> Option<(SidebarProjection, bool)> {
+    fn project_from_runs(&self, workbench: &SharedAgentWorkbench) -> Option<SidebarProjection> {
         let runs = workbench.run_bindings();
         if runs.is_empty() {
             return None;
         }
-        let multi = runs.len() > 1;
         let query = if !self.fallback_search_query.is_empty() {
             self.fallback_search_query.clone()
         } else {
@@ -123,16 +119,13 @@ impl SidebarAdapter {
                     ..Default::default()
                 });
         }
-        Some((
-            project_sidebar_with_workspaces(
-                &sources,
-                &registered_workspaces,
-                &pinned,
-                &self.fallback_prefs,
-                &query,
-                now_ms,
-            ),
-            multi,
+        Some(project_sidebar_with_workspaces(
+            &sources,
+            &registered_workspaces,
+            &pinned,
+            &self.fallback_prefs,
+            &query,
+            now_ms,
         ))
     }
 }
@@ -189,7 +182,7 @@ impl AgentContainerAdapter for SidebarAdapter {
             .set_show_brand_header(workbench.show_brand_header());
         let selected_session = resolve_displayed_session(workbench);
         let locale = workbench.locale();
-        let (view_model, search_status) = if let Some(sidebar_binding) = workbench.sidebar_binding()
+        let (projection, search_status) = if let Some(sidebar_binding) = workbench.sidebar_binding()
         {
             let binding_query = sidebar_binding.search_query();
             if binding_query != self.last_binding_search_query {
@@ -223,25 +216,16 @@ impl AgentContainerAdapter for SidebarAdapter {
                     body_search_endpoints: s.body_search_endpoints,
                     body_hit_count: s.body_hit_count,
                 });
-            (
-                SidebarViewModel {
-                    projection: sidebar_binding.projection(),
-                    selected_session,
-                    show_endpoint_badges: sidebar_binding.configured_endpoint_count() > 1,
-                },
-                status,
-            )
-        } else if let Some((projection, show_endpoint_badges)) = self.project_from_runs(workbench) {
-            (
-                SidebarViewModel {
-                    projection,
-                    selected_session,
-                    show_endpoint_badges,
-                },
-                None,
-            )
+            (sidebar_binding.projection(), status)
+        } else if let Some(projection) = self.project_from_runs(workbench) {
+            (projection, None)
         } else {
             return;
+        };
+        let view_model = SidebarViewModel {
+            projection,
+            selected_session,
+            show_endpoint_badges: false,
         };
         let active_run = workbench.run_binding();
         let all_runs = workbench.run_bindings();

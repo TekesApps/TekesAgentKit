@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.2.0 — 2027-01-01
+
+- Group models by provider and expose context usage, per-model effort levels and compact toolbar controls. Existing sessions show locked harness and mode choices.
+- Use a rotating progress indicator for running threads and pin and menu actions for idle threads.
+- Reveal incoming text using the shared TekesUI transition while preserving transcript navigation. Refs #203.
+
 ## 1.1.2 — 2026-12-26
 
 - The native UI now uses [TekesUI v1.0.1](https://github.com/TekesApps/TekesUI/releases/tag/v1.0.1). Single-line fields and search fields inherit the compact circular clear button while retaining their original hit area and edit behavior.

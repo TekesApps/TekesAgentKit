@@ -2,8 +2,12 @@
 //! `SummaryFacts`, and Sidebar session inventory/preferences.
 
 mod a2ui;
+mod context_usage;
+mod effort;
 pub mod shortcuts;
 use crate::UiWakeNotifier;
+pub use context_usage::{ContextUsageBasis, SessionContextUsage};
+pub use effort::{EffortLevelPreset, EffortScalePreset, EffortToolbarOption, EffortToolbarState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -183,6 +187,7 @@ struct SessionControlState {
     selected_approval_value: Option<String>,
     selected_effort: String,
     models_catalog: Vec<ModelCatalogEntry>,
+    catalog_provider_labels: BTreeMap<String, String>,
     approval_options: Vec<ApprovalModeOption>,
     model_generation: u64,
     approval_generation: u64,
@@ -199,6 +204,7 @@ impl Default for SessionControlState {
             selected_approval_value: Some("workspace-write".to_owned()),
             selected_effort: AVAILABLE_EFFORTS[1].to_owned(),
             models_catalog: Vec::new(),
+            catalog_provider_labels: BTreeMap::new(),
             approval_options: ["workspace-write", "read-only", "danger-full-access"]
                 .into_iter()
                 .zip(AVAILABLE_PRESETS)
@@ -231,22 +237,22 @@ impl SessionControlState {
     }
 
     fn to_preparation(&self) -> RunSubmissionPreparation {
-        let efforts = self
-            .models_catalog
-            .iter()
-            .find(|m| {
-                m.id == self.selected_model
-                    && self
-                        .selected_provider
-                        .as_deref()
-                        .is_none_or(|p| p == m.provider)
-            })
-            .map(|m| m.efforts.as_slice())
-            .unwrap_or(&[]);
+        let matched = self.models_catalog.iter().find(|m| {
+            m.id == self.selected_model
+                && self
+                    .selected_provider
+                    .as_deref()
+                    .is_none_or(|p| p == m.provider)
+        });
+        let effort_id = match matched {
+            Some(entry) if !effort::has_selectable_efforts(&entry.efforts) => None,
+            Some(entry) => effort_id_from_label(&self.selected_effort, &entry.efforts),
+            None => effort_id_from_label(&self.selected_effort, &[]),
+        };
         RunSubmissionPreparation {
             provider: self.selected_provider.clone(),
             model: self.selected_model.clone(),
-            effort_id: effort_id_from_label(&self.selected_effort, efforts),
+            effort_id,
             approval_mode: self.selected_approval_value.clone(),
         }
     }
@@ -420,7 +426,13 @@ struct RunUiState {
     next_cancel_op_id: u64,
     cancel_tracking: BTreeMap<String, SessionCancelTracking>,
     shows_session_preset_control: bool,
+    compact_toolbar: bool,
     host_session_preset_entries: Vec<SessionPresetEntry>,
+    provider_labels: BTreeMap<String, String>,
+    draft_models: DraftModelsTracker,
+    model_sync_in_flight: BTreeSet<String>,
+    pending_model_sync: BTreeMap<String, PendingModelSync>,
+    pi_context: PiContextTracker,
     session_preset_catalog: SessionPresetCatalogStatus,
     draft_selected_preset_id: Option<String>,
     draft_preset_stale_notice: Option<String>,
@@ -552,22 +564,7 @@ pub const AVAILABLE_PRESETS: [&str; 3] = ["Workspace Write", "Read Only", "Full 
 pub const AVAILABLE_EFFORTS: [&str; 3] = ["Low", "Medium", "High"];
 
 fn effort_label(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => "None".to_owned(),
-        "minimal" => "Minimal".to_owned(),
-        "low" => "Low".to_owned(),
-        "medium" => "Medium".to_owned(),
-        "high" => "High".to_owned(),
-        "xhigh" | "extra_high" | "extra-high" => "Extra High".to_owned(),
-        other if !other.is_empty() => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => String::new(),
-            }
-        }
-        _ => "Medium".to_owned(),
-    }
+    effort::EffortLevelPreset::display_label(raw)
 }
 
 fn encode_model_option_key(provider: &str, model_id: &str) -> String {
@@ -587,13 +584,17 @@ fn effort_id_from_label(label: &str, catalog_efforts: &[String]) -> Option<Strin
     if label.trim().eq_ignore_ascii_case("Default") {
         return None;
     }
-    if let Some(exact) = catalog_efforts.iter().find(|raw| {
-        raw.eq_ignore_ascii_case(label) || effort_label(raw).eq_ignore_ascii_case(label)
-    }) {
+    if let Some(exact) = catalog_efforts.iter().find(|raw| raw.as_str() == label) {
         return Some(exact.clone());
     }
+    if let Some(matched) = catalog_efforts
+        .iter()
+        .find(|raw| effort::effort_matches_raw(raw, label))
+    {
+        return Some(matched.clone());
+    }
     match label.trim().to_ascii_lowercase().as_str() {
-        "extra high" => Some("xhigh".to_owned()),
+        "extra high" | "extra_high" | "extra-high" => Some("xhigh".to_owned()),
         "" => None,
         other => Some(other.to_owned()),
     }
@@ -614,6 +615,12 @@ fn approval_label_for(value: &str, title: Option<&str>) -> String {
     }
 }
 
+fn clean_non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn parse_models_catalog(
     val: &Value,
 ) -> (
@@ -622,11 +629,26 @@ fn parse_models_catalog(
     Option<String>,
     Option<String>,
 ) {
+    let (entries, _group_labels, cur_provider, cur_model, cur_effort) =
+        parse_models_catalog_with_labels(val);
+    (entries, cur_provider, cur_model, cur_effort)
+}
+
+type ParsedModelsCatalog = (
+    Vec<ModelCatalogEntry>,
+    BTreeMap<String, String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn parse_models_catalog_with_labels(val: &Value) -> ParsedModelsCatalog {
     let groups = val
         .get("groups")
         .or_else(|| val.get("providers"))
         .and_then(Value::as_array);
     let mut entries = Vec::new();
+    let mut group_labels = BTreeMap::new();
     if let Some(groups) = groups {
         for group in groups {
             let provider_id = group
@@ -634,6 +656,17 @@ fn parse_models_catalog(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            if !provider_id.is_empty()
+                && let Some(label) = clean_non_empty(
+                    group
+                        .get("name")
+                        .or_else(|| group.get("title"))
+                        .and_then(Value::as_str),
+                )
+                && label != provider_id
+            {
+                group_labels.entry(provider_id.clone()).or_insert(label);
+            }
             if let Some(models) = group.get("models").and_then(Value::as_array) {
                 for model in models {
                     let Some(id) = model.get("id").and_then(Value::as_str) else {
@@ -690,7 +723,7 @@ fn parse_models_catalog(
         .and_then(|c| c.get("reasoningEffort"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    (entries, cur_provider, cur_model, cur_effort)
+    (entries, group_labels, cur_provider, cur_model, cur_effort)
 }
 
 fn parse_approval_policy(
@@ -1100,7 +1133,13 @@ impl RunWorkbenchBinding {
             next_cancel_op_id: 0,
             cancel_tracking: BTreeMap::new(),
             shows_session_preset_control: false,
+            compact_toolbar: false,
             host_session_preset_entries: Vec::new(),
+            provider_labels: BTreeMap::new(),
+            draft_models: DraftModelsTracker::default(),
+            model_sync_in_flight: BTreeSet::new(),
+            pending_model_sync: BTreeMap::new(),
+            pi_context: PiContextTracker::default(),
             session_preset_catalog: SessionPresetCatalogStatus::Loading,
             draft_selected_preset_id: None,
             draft_preset_stale_notice: None,
@@ -1134,6 +1173,21 @@ impl RunWorkbenchBinding {
                                 &controller_w,
                                 &ui_strong,
                             );
+                            maybe_refresh_pi_context_usage(
+                                &runtime_w,
+                                &controller_w,
+                                &ui_strong,
+                                &wake_clone,
+                                &handle_w,
+                            );
+                            maybe_refresh_draft_model_catalog(
+                                &runtime_w,
+                                &controller_w,
+                                &ui_strong,
+                                &wake_clone,
+                                &handle_w,
+                                false,
+                            );
                         } else {
                             break;
                         }
@@ -1165,6 +1219,21 @@ impl RunWorkbenchBinding {
                             );
                             sync_default_cwd_from_active_summary(&runtime_w, &ui_strong);
                             reconcile_preset_catalog_epoch(&runtime_w, &ui_strong);
+                            maybe_refresh_pi_context_usage(
+                                &runtime_w,
+                                &controller_w,
+                                &ui_strong,
+                                &wake_clone,
+                                &handle_w,
+                            );
+                            maybe_refresh_draft_model_catalog(
+                                &runtime_w,
+                                &controller_w,
+                                &ui_strong,
+                                &wake_clone,
+                                &handle_w,
+                                false,
+                            );
                             a2ui::reconcile_a2ui_authorization(
                                 &runtime_w,
                                 &controller_w,
@@ -2348,6 +2417,14 @@ impl RunWorkbenchBinding {
             .expect("selection publish lock");
         let _ = self.controller.select(dest);
         drop(pub_guard);
+        maybe_refresh_draft_model_catalog(
+            &self.runtime,
+            &self.controller,
+            &self.ui,
+            &self.wake,
+            &self.handle,
+            true,
+        );
         self.wake.wake();
     }
 
@@ -2640,6 +2717,60 @@ impl RunWorkbenchBinding {
         !controls.models_catalog.is_empty()
     }
 
+    /// Inject host-supplied readable provider display names (`provider_id -> label`)
+    /// for this binding instance. Overrides catalog group names without mutating raw IDs.
+    pub fn set_provider_labels(&self, labels: BTreeMap<String, String>) {
+        let normalized: BTreeMap<String, String> = labels
+            .into_iter()
+            .filter_map(|(id, label)| {
+                let key = id.trim();
+                let value = clean_non_empty(Some(&label))?;
+                (!key.is_empty()).then(|| (key.to_owned(), value))
+            })
+            .collect();
+        let mut guard = self.ui.lock().expect("run ui lock");
+        if guard.provider_labels == normalized {
+            return;
+        }
+        guard.provider_labels = normalized;
+        guard.revision = guard.revision.saturating_add(1);
+        drop(guard);
+        self.wake.wake();
+    }
+
+    /// Toggle compact icon-only presentation for Focus toolbar Harness, Approval, and Effort
+    /// menus. Model menus always stay text. Idempotent; wakes observers only on state changes.
+    pub fn set_compact_toolbar(&self, compact: bool) {
+        let mut guard = self.ui.lock().expect("run ui lock");
+        if guard.compact_toolbar == compact {
+            return;
+        }
+        guard.compact_toolbar = compact;
+        guard.revision = guard.revision.saturating_add(1);
+        drop(guard);
+        self.wake.wake();
+    }
+
+    pub fn compact_toolbar(&self) -> bool {
+        self.ui.lock().expect("run ui lock").compact_toolbar
+    }
+
+    /// Snapshot resolved readable provider display names for the active session in one lock:
+    /// catalog group `name`/`title` (excluding values identical to raw IDs), overlaid by
+    /// explicit host-supplied labels from [`Self::set_provider_labels`].
+    pub fn resolved_provider_labels(&self) -> BTreeMap<String, String> {
+        let active_sid = self.active_session_id();
+        let guard = self.ui.lock().expect("run ui lock");
+        let mut resolved = guard
+            .controls_for_read(active_sid.as_deref())
+            .catalog_provider_labels
+            .clone();
+        for (id, label) in &guard.provider_labels {
+            resolved.insert(id.clone(), label.clone());
+        }
+        resolved
+    }
+
     /// Actionable model choices from the live endpoint catalog only.
     /// Never synthesizes entries from the compatibility fallback catalog.
     pub fn model_options(&self) -> Vec<ModelToolbarOption> {
@@ -2649,6 +2780,7 @@ impl RunWorkbenchBinding {
         if controls.models_catalog.is_empty() {
             return Vec::new();
         }
+        let mut matched_selected = false;
         controls
             .models_catalog
             .iter()
@@ -2663,11 +2795,17 @@ impl RunWorkbenchBinding {
                 } else {
                     m.id.clone()
                 };
-                let selected = controls.selected_model == m.id
+                let is_match = controls.selected_model == m.id
                     && controls
                         .selected_provider
                         .as_deref()
                         .is_none_or(|p| p == m.provider);
+                let selected = if is_match && !matched_selected {
+                    matched_selected = true;
+                    true
+                } else {
+                    false
+                };
                 ModelToolbarOption {
                     value: encode_model_option_key(&m.provider, &m.id),
                     provider: m.provider.clone(),
@@ -2695,15 +2833,75 @@ impl RunWorkbenchBinding {
         }) else {
             return Vec::new();
         };
-        if entry.efforts.is_empty() {
+        if !effort::has_selectable_efforts(&entry.efforts) {
             return Vec::new();
         }
-        let labels: Vec<String> = entry.efforts.iter().map(|e| effort_label(e)).collect();
-        if labels.len() == 1 && labels[0].eq_ignore_ascii_case("Default") {
-            Vec::new()
-        } else {
-            labels
+        entry.efforts.iter().map(|e| effort_label(e)).collect()
+    }
+
+    /// Presentation state for the active model's reasoning-effort toolbar menu.
+    /// Keeps exact endpoint wire values and classifies preset scales without fabricating tiers.
+    pub fn effort_toolbar_state(&self) -> Option<EffortToolbarState> {
+        let active_sid = self.active_session_id();
+        let ui = self.ui.lock().expect("run ui lock");
+        let controls = ui.controls_for_read(active_sid.as_deref());
+        let entry = controls.models_catalog.iter().find(|m| {
+            m.id == controls.selected_model
+                && controls
+                    .selected_provider
+                    .as_deref()
+                    .is_none_or(|p| p == m.provider)
+        })?;
+        effort::build_effort_toolbar_state(&entry.efforts, &controls.selected_effort)
+    }
+
+    /// Current session's validated context-window occupancy (never cumulative billing totals).
+    /// Returns `None` for drafts, disconnected states, or unknown/invalidated projections.
+    pub fn active_context_usage(&self) -> Option<SessionContextUsage> {
+        let snap = self.controller.snapshot();
+        let sid = match snap.selection.as_ref()?.destination {
+            ComposerDestination::Run { ref scope } => scope.session_id.as_str(),
+            _ => return None,
+        };
+        let harness_kind = self.harness_kind();
+        let (ready, epoch, supports_pi_stats, session_exists, from_projection) =
+            self.runtime.inspect(|state| {
+                let ready = state.connection == ConnectionState::Ready;
+                let epoch = state.connection_epoch;
+                let supports_pi_stats = state.endpoint_capabilities.supports("pi.getSessionStats");
+                let session = ready.then(|| state.sessions.get(sid)).flatten();
+                let session_exists = session.is_some();
+                let from_projection = session.and_then(|session| {
+                    context_usage::extract_session_context_usage(
+                        &session.projections,
+                        &harness_kind,
+                    )
+                });
+                (
+                    ready,
+                    epoch,
+                    supports_pi_stats,
+                    session_exists,
+                    from_projection,
+                )
+            });
+        if !ready {
+            return None;
         }
+        if from_projection.is_some() {
+            return from_projection;
+        }
+        if supports_pi_stats && session_exists {
+            let guard = self.ui.lock().expect("run ui lock");
+            if guard.pi_context.epoch == epoch {
+                return guard
+                    .pi_context
+                    .sessions
+                    .get(sid)
+                    .and_then(|entry| entry.usage.clone());
+            }
+        }
+        None
     }
 
     /// Select a model using its stable encoded `(provider, model_id)` menu key
@@ -2772,9 +2970,16 @@ impl RunWorkbenchBinding {
             }) else {
                 return false;
             };
-            entry.efforts.iter().position(|raw| {
-                raw.eq_ignore_ascii_case(value) || effort_label(raw).eq_ignore_ascii_case(value)
-            })
+            entry
+                .efforts
+                .iter()
+                .position(|raw| raw.as_str() == value)
+                .or_else(|| {
+                    entry
+                        .efforts
+                        .iter()
+                        .position(|raw| effort::effort_matches_raw(raw, value))
+                })
         };
         if let Some(idx) = target_idx {
             self.set_effort(idx);
@@ -2955,6 +3160,13 @@ impl RunWorkbenchBinding {
                 wake.wake();
             });
         }
+        maybe_refresh_pi_context_usage(
+            &self.runtime,
+            &self.controller,
+            &self.ui,
+            &self.wake,
+            &self.handle,
+        );
         self.wake.wake();
     }
 
@@ -4280,18 +4492,25 @@ impl RunWorkbenchBinding {
                     .cloned()
             }) {
                 controls.selected_provider = Some(entry.provider.clone());
-                if entry.efforts.is_empty() {
+                if !effort::has_selectable_efforts(&entry.efforts) {
                     controls.selected_effort = "Default".to_owned();
                 } else {
                     let cur_valid = effort_id_from_label(&controls.selected_effort, &entry.efforts)
                         .is_some_and(|raw| entry.efforts.iter().any(|e| e == &raw));
                     if !cur_valid {
-                        let next_raw = entry
+                        if let Some(next_raw) = entry
                             .default_effort
                             .as_deref()
-                            .or_else(|| entry.efforts.first().map(String::as_str))
-                            .unwrap_or("medium");
-                        controls.selected_effort = effort_label(next_raw);
+                            .filter(|def| entry.efforts.iter().any(|e| e == *def))
+                        {
+                            controls.selected_effort = effort_label(next_raw);
+                        } else if entry.default_effort.is_some()
+                            && let Some(first) = entry.efforts.first()
+                        {
+                            controls.selected_effort = effort_label(first);
+                        } else {
+                            controls.selected_effort = "Default".to_owned();
+                        }
                     }
                 }
             }
@@ -4558,11 +4777,7 @@ impl RunWorkbenchBinding {
             let mut guard = self.ui.lock().expect("run ui lock");
             let controls = guard.controls_for_mut(target_sid.as_deref());
             let previous = controls.snapshot_model_selection();
-            controls.selected_effort = effort.clone();
-            controls.user_chose_model_controls = true;
-            controls.model_generation = controls.model_generation.saturating_add(1);
-            let cmd_gen = controls.model_generation;
-            let catalog_efforts = controls
+            let catalog_raw = controls
                 .models_catalog
                 .iter()
                 .find(|m| {
@@ -4572,9 +4787,36 @@ impl RunWorkbenchBinding {
                             .as_deref()
                             .is_none_or(|p| p == m.provider)
                 })
-                .map(|m| m.efforts.as_slice())
-                .unwrap_or(&[]);
-            let raw = effort_id_from_label(&effort, catalog_efforts);
+                .and_then(|m| {
+                    effort::has_selectable_efforts(&m.efforts)
+                        .then(|| m.efforts.get(index).cloned())
+                        .flatten()
+                });
+            let (next_label, raw) = if let Some(exact_raw) = catalog_raw {
+                (effort_label(&exact_raw), Some(exact_raw))
+            } else {
+                let matched_efforts = controls
+                    .models_catalog
+                    .iter()
+                    .find(|m| {
+                        m.id == controls.selected_model
+                            && controls
+                                .selected_provider
+                                .as_deref()
+                                .is_none_or(|p| p == m.provider)
+                    })
+                    .map(|m| m.efforts.as_slice());
+                let raw = match matched_efforts {
+                    Some(effs) if !effort::has_selectable_efforts(effs) => None,
+                    Some(effs) => effort_id_from_label(&effort, effs),
+                    None => effort_id_from_label(&effort, &[]),
+                };
+                (effort.clone(), raw)
+            };
+            controls.selected_effort = next_label;
+            controls.user_chose_model_controls = true;
+            controls.model_generation = controls.model_generation.saturating_add(1);
+            let cmd_gen = controls.model_generation;
             let prep = controls.to_preparation();
             guard.revision = guard.revision.saturating_add(1);
             (raw, previous, cmd_gen, prep)
@@ -4612,96 +4854,171 @@ impl RunWorkbenchBinding {
         if provider.is_empty() || prep.model.is_empty() {
             return;
         }
+        let start_error_seq = current_session_error_seq(&self.ui, &scope.session_id);
+        let session_id = scope.session_id.clone();
+        let req = PendingModelSync {
+            scope,
+            expected_epoch,
+            provider,
+            model: prep.model,
+            effort_id: prep.effort_id,
+            previous,
+            cmd_gen,
+            start_error_seq,
+        };
+        let should_spawn = {
+            let mut guard = self.ui.lock().expect("run ui lock");
+            if guard.dropped {
+                return;
+            }
+            guard.pending_model_sync.insert(session_id.clone(), req);
+            guard.model_sync_in_flight.insert(session_id.clone())
+        };
+        if !should_spawn {
+            return;
+        }
         let runtime = Arc::clone(&self.runtime);
-        let runtime_check = Arc::clone(&self.runtime);
         let controller = Arc::clone(&self.controller);
         let ui = Arc::clone(&self.ui);
         let wake = Arc::clone(&self.wake);
-        let start_error_seq = current_session_error_seq(&self.ui, &scope.session_id);
+        let handle = self.handle.clone();
         self.handle.spawn(async move {
-            let mut payload = json!({
-                "sessionId": scope.session_id,
-                "provider": provider,
-                "model": prep.model,
-            });
-            if let Some(effort) = prep.effort_id {
-                payload["reasoningEffort"] = json!(effort);
-            }
-            let rpc = format!("select-model-{}", uuid::Uuid::new_v4());
-            match runtime
-                .call_at_epoch_with_validation(
-                    expected_epoch,
-                    "session.selectModel",
-                    payload,
-                    &rpc,
-                    move || {
-                        runtime_check.inspect(|state| {
+            loop {
+                let req = {
+                    let mut guard = ui.lock().expect("run ui lock");
+                    if guard.dropped {
+                        guard.model_sync_in_flight.remove(&session_id);
+                        guard.pending_model_sync.remove(&session_id);
+                        return;
+                    }
+                    match guard.pending_model_sync.remove(&session_id) {
+                        Some(req) => req,
+                        None => {
+                            guard.model_sync_in_flight.remove(&session_id);
+                            return;
+                        }
+                    }
+                };
+                let mut payload = json!({
+                    "sessionId": req.scope.session_id,
+                    "provider": req.provider,
+                    "model": req.model,
+                });
+                if let Some(effort) = req.effort_id {
+                    payload["reasoningEffort"] = json!(effort);
+                }
+                let rpc = format!("select-model-{}", uuid::Uuid::new_v4());
+                let runtime_check = Arc::clone(&runtime);
+                let ui_check = Arc::clone(&ui);
+                let check_sid = req.scope.session_id.clone();
+                let check_epoch = req.expected_epoch;
+                let check_gen = req.cmd_gen;
+                let mut wake_needed = false;
+                match runtime
+                    .call_at_epoch_with_validation(
+                        req.expected_epoch,
+                        "session.selectModel",
+                        payload,
+                        &rpc,
+                        move || {
+                            runtime_check.inspect(|state| {
+                                tekes_agent_contract::require(
+                                    state.connection == ConnectionState::Ready
+                                        && state.connection_epoch == check_epoch,
+                                    "stale connection epoch at model update",
+                                )
+                            })?;
+                            let guard = ui_check.lock().expect("run ui lock");
+                            let controls = guard.controls_for_read(Some(&check_sid));
                             tekes_agent_contract::require(
-                                state.connection == ConnectionState::Ready
-                                    && state.connection_epoch == expected_epoch,
-                                "stale connection epoch at model update",
+                                !guard.dropped && controls.model_generation == check_gen,
+                                "stale model selection generation",
                             )
-                        })
-                    },
-                )
-                .await
-            {
-                Ok(val) => {
-                    let current_epoch = runtime.inspect(|s| s.connection_epoch);
-                    if expected_epoch == 0 || current_epoch == expected_epoch {
-                        let mut guard = ui.lock().expect("run ui lock");
-                        let controls = guard.controls_for_mut(Some(&scope.session_id));
-                        if controls.model_generation == cmd_gen {
-                            if let Some(sel) = val.get("selected") {
-                                if let Some(p) = sel.get("provider").and_then(Value::as_str) {
-                                    controls.selected_provider = Some(p.to_owned());
-                                }
-                                if let Some(m) = sel.get("model").and_then(Value::as_str) {
-                                    controls.selected_model = m.to_owned();
-                                }
-                                if let Some(e) = sel.get("reasoningEffort").and_then(Value::as_str)
-                                {
-                                    controls.selected_effort = effort_label(e);
+                        },
+                    )
+                    .await
+                {
+                    Ok(val) => {
+                        let current_epoch = runtime.inspect(|s| s.connection_epoch);
+                        if req.expected_epoch == 0 || current_epoch == req.expected_epoch {
+                            let mut updated_model = false;
+                            {
+                                let mut guard = ui.lock().expect("run ui lock");
+                                let controls = guard.controls_for_mut(Some(&req.scope.session_id));
+                                if controls.model_generation == req.cmd_gen {
+                                    if let Some(sel) = val.get("selected") {
+                                        if let Some(p) = sel.get("provider").and_then(Value::as_str)
+                                        {
+                                            controls.selected_provider = Some(p.to_owned());
+                                        }
+                                        if let Some(m) = sel.get("model").and_then(Value::as_str) {
+                                            controls.selected_model = m.to_owned();
+                                        }
+                                        if let Some(e) =
+                                            sel.get("reasoningEffort").and_then(Value::as_str)
+                                        {
+                                            controls.selected_effort = effort_label(e);
+                                        }
+                                    }
+                                    clear_session_error_if_not_newer_locked(
+                                        &mut guard,
+                                        &req.scope.session_id,
+                                        req.start_error_seq,
+                                    );
+                                    guard.revision = guard.revision.saturating_add(1);
+                                    updated_model = true;
                                 }
                             }
-                            clear_session_error_if_not_newer_locked(
-                                &mut guard,
-                                &scope.session_id,
-                                start_error_seq,
-                            );
-                            guard.revision = guard.revision.saturating_add(1);
+                            if updated_model {
+                                wake_needed = true;
+                                notify_pi_context_session_invalidated(
+                                    &runtime,
+                                    &controller,
+                                    &ui,
+                                    &wake,
+                                    &handle,
+                                    &req.scope.session_id,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let detail = err.user_facing_message();
+                        let msg = format!(
+                            "Model unavailable; previous selection kept. Choose another model or check Settings.\nDetails: {detail}"
+                        );
+                        let should_refresh = {
+                            let mut guard = ui.lock().expect("run ui lock");
+                            let controls = guard.controls_for_mut(Some(&req.scope.session_id));
+                            if controls.model_generation == req.cmd_gen {
+                                controls.restore_model_selection(req.previous);
+                                record_session_error_locked(
+                                    &mut guard,
+                                    &req.scope.session_id,
+                                    Some(msg),
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_refresh {
+                            wake_needed = true;
+                            refresh_controls_async(
+                                Arc::clone(&runtime),
+                                Arc::clone(&controller),
+                                Arc::clone(&ui),
+                                Arc::clone(&wake),
+                                Some(req.scope.session_id),
+                            )
+                            .await;
                         }
                     }
                 }
-                Err(err) => {
-                    let detail = err.user_facing_message();
-                    let msg = format!(
-                        "Model unavailable; previous selection kept. Choose another model or check Settings.\nDetails: {detail}"
-                    );
-                    let should_refresh = {
-                        let mut guard = ui.lock().expect("run ui lock");
-                        let controls = guard.controls_for_mut(Some(&scope.session_id));
-                        if controls.model_generation == cmd_gen {
-                            controls.restore_model_selection(previous);
-                            record_session_error_locked(&mut guard, &scope.session_id, Some(msg));
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if should_refresh {
-                        refresh_controls_async(
-                            runtime,
-                            controller,
-                            ui,
-                            Arc::clone(&wake),
-                            Some(scope.session_id),
-                        )
-                        .await;
-                    }
+                if wake_needed {
+                    wake.wake();
                 }
             }
-            wake.wake();
         });
     }
 
@@ -6055,65 +6372,42 @@ async fn refresh_controls_async(
         if let Ok(val) = runtime.call(method, payload, &rpc_id).await
             && (start_epoch == 0 || runtime.inspect(|s| s.connection_epoch == start_epoch))
         {
-            let (entries, cur_provider, cur_model, cur_effort) = parse_models_catalog(&val);
-            if !entries.is_empty() {
-                let active_now = current_selected_session_id(&controller);
+            if session_id.is_none() && method == "models.list" {
                 let mut guard = ui.lock().expect("run ui lock");
-                let cur_controls = guard.controls_for_read(session_id.as_deref()).clone();
-                if cur_controls.model_generation == start_model_gen {
-                    let find = |provider: Option<&str>, model: &str| {
-                        entries
-                            .iter()
-                            .find(|e| e.id == model && provider.is_none_or(|pid| e.provider == pid))
-                    };
-                    let selected = || {
-                        find(
-                            cur_controls.selected_provider.as_deref(),
-                            &cur_controls.selected_model,
-                        )
-                    };
-                    // The endpoint's global default can lag a host's edited connection.
-                    // A model the user picked in this draft still takes precedence.
-                    let draft = if session_id.is_some() {
-                        None
-                    } else if cur_controls.user_chose_model_controls {
-                        selected()
-                    } else {
-                        guard
-                            .draft_model_default
-                            .as_ref()
-                            .and_then(|(provider, model)| find(provider.as_deref(), model))
-                    };
-                    let current = cur_model
-                        .as_deref()
-                        .and_then(|model| find(cur_provider.as_deref(), model));
-                    let matched = draft
-                        .or(current)
-                        .or_else(selected)
-                        .or_else(|| entries.first());
-                    // Pi advertises the current model's effort even if the draft
-                    // targets a different provider with no reasoning support.
-                    let current_effort = cur_effort.as_deref().filter(|_| current == matched);
-                    let matched = matched.cloned();
-                    let controls = guard.controls_for_mut(session_id.as_deref());
-                    controls.models_catalog = entries;
-                    if let Some(entry) = matched {
-                        controls.selected_provider = Some(entry.provider.clone());
-                        controls.selected_model = entry.id.clone();
-                        if let Some(eff) = current_effort
-                            .filter(|s| !s.is_empty())
-                            .or(entry.default_effort.as_deref())
-                            .or_else(|| entry.efforts.first().map(String::as_str))
-                        {
-                            controls.selected_effort = effort_label(eff);
-                        } else if entry.efforts.is_empty() {
-                            controls.selected_effort = "Default".to_owned();
-                        }
-                    }
-                    if session_id.is_none() || active_now == session_id {
-                        guard.revision = guard.revision.saturating_add(1);
+                if !guard.dropped && (start_epoch == 0 || guard.draft_models.epoch <= start_epoch) {
+                    if guard.draft_models.sync_epoch(start_epoch)
+                        && clear_draft_models_catalog_locked(&mut guard)
+                    {
                         should_wake = true;
                     }
+                    if guard.draft_models.in_flight_epoch == Some(start_epoch) {
+                        guard.draft_models.in_flight_epoch = None;
+                    }
+                    guard.draft_models.attempted_epoch = Some(start_epoch);
+                    guard.draft_models.fetched_epoch = Some(start_epoch);
+                    if apply_models_catalog_locked(
+                        &mut guard,
+                        None,
+                        None,
+                        start_model_gen,
+                        &val,
+                        true,
+                    ) {
+                        should_wake = true;
+                    }
+                }
+            } else {
+                let active_now = current_selected_session_id(&controller);
+                let mut guard = ui.lock().expect("run ui lock");
+                if apply_models_catalog_locked(
+                    &mut guard,
+                    session_id.as_deref(),
+                    active_now.as_deref(),
+                    start_model_gen,
+                    &val,
+                    false,
+                ) {
+                    should_wake = true;
                 }
             }
         }
@@ -6391,6 +6685,597 @@ fn locked_preset_title_for_summary(
         });
     }
     None
+}
+
+#[derive(Default)]
+struct DraftModelsTracker {
+    epoch: u64,
+    attempted_epoch: Option<u64>,
+    fetched_epoch: Option<u64>,
+    in_flight_epoch: Option<u64>,
+}
+
+impl DraftModelsTracker {
+    fn sync_epoch(&mut self, epoch: u64) -> bool {
+        if self.epoch == epoch {
+            return false;
+        }
+        self.epoch = epoch;
+        self.attempted_epoch = None;
+        self.fetched_epoch = None;
+        self.in_flight_epoch = None;
+        true
+    }
+}
+
+fn clear_draft_models_catalog_locked(guard: &mut RunUiState) -> bool {
+    let controls = &mut guard.default_controls;
+    if controls.models_catalog.is_empty() && controls.catalog_provider_labels.is_empty() {
+        return false;
+    }
+    controls.models_catalog.clear();
+    controls.catalog_provider_labels.clear();
+    guard.revision = guard.revision.saturating_add(1);
+    true
+}
+
+fn current_selected_draft_endpoint(controller: &RunController) -> Option<String> {
+    controller
+        .snapshot()
+        .selection
+        .as_ref()
+        .and_then(|token| match &token.destination {
+            ComposerDestination::NewThread { endpoint_id, .. } => Some(endpoint_id.clone()),
+            _ => None,
+        })
+}
+
+fn apply_models_catalog_locked(
+    guard: &mut RunUiState,
+    session_id: Option<&str>,
+    active_now: Option<&str>,
+    start_model_gen: u64,
+    val: &Value,
+    clear_on_empty: bool,
+) -> bool {
+    let (entries, group_labels, cur_provider, cur_model, cur_effort) =
+        parse_models_catalog_with_labels(val);
+    if entries.is_empty() {
+        if clear_on_empty {
+            let controls = guard.controls_for_mut(session_id);
+            if !controls.models_catalog.is_empty() || !controls.catalog_provider_labels.is_empty() {
+                controls.models_catalog.clear();
+                controls.catalog_provider_labels.clear();
+                if session_id.is_none() || active_now == session_id {
+                    guard.revision = guard.revision.saturating_add(1);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    let cur_controls = guard.controls_for_read(session_id).clone();
+    if cur_controls.model_generation != start_model_gen {
+        return false;
+    }
+    let find = |provider: Option<&str>, model: &str| {
+        entries
+            .iter()
+            .find(|e| e.id == model && provider.is_none_or(|pid| e.provider == pid))
+    };
+    let selected = || {
+        find(
+            cur_controls.selected_provider.as_deref(),
+            &cur_controls.selected_model,
+        )
+    };
+    // The endpoint's global default can lag a host's edited connection.
+    // A model the user picked in this draft still takes precedence.
+    let draft = if session_id.is_some() {
+        None
+    } else if cur_controls.user_chose_model_controls {
+        selected()
+    } else {
+        guard
+            .draft_model_default
+            .as_ref()
+            .and_then(|(provider, model)| find(provider.as_deref(), model))
+    };
+    let current = cur_model
+        .as_deref()
+        .and_then(|model| find(cur_provider.as_deref(), model));
+    let matched = draft
+        .or(current)
+        .or_else(selected)
+        .or_else(|| entries.first());
+    // Pi advertises the current model's effort even if the draft
+    // targets a different provider with no reasoning support.
+    let current_effort = cur_effort.as_deref().filter(|_| current == matched);
+    let matched = matched.cloned();
+    let controls = guard.controls_for_mut(session_id);
+    controls.models_catalog = entries;
+    controls.catalog_provider_labels = group_labels;
+    if let Some(entry) = matched {
+        controls.selected_provider = Some(entry.provider.clone());
+        controls.selected_model = entry.id.clone();
+        if !effort::has_selectable_efforts(&entry.efforts) {
+            controls.selected_effort = "Default".to_owned();
+        } else if let Some(eff) = current_effort.filter(|s| !s.trim().is_empty()).or_else(|| {
+            entry
+                .default_effort
+                .as_deref()
+                .filter(|def| entry.efforts.iter().any(|e| e == *def))
+        }) {
+            controls.selected_effort = effort_label(eff);
+        } else {
+            controls.selected_effort = "Default".to_owned();
+        }
+    }
+    if session_id.is_none() || active_now == session_id {
+        guard.revision = guard.revision.saturating_add(1);
+        true
+    } else {
+        false
+    }
+}
+
+fn maybe_refresh_draft_model_catalog(
+    runtime: &Arc<SessionRuntime>,
+    controller: &Arc<RunController>,
+    ui: &Arc<Mutex<RunUiState>>,
+    wake: &Arc<dyn UiWakeNotifier>,
+    handle: &Handle,
+    allow_retry: bool,
+) {
+    let selected_draft_ep = current_selected_draft_endpoint(controller);
+    let (ready, epoch, supports_models_list) = runtime.inspect(|state| {
+        (
+            state.connection == ConnectionState::Ready,
+            state.connection_epoch,
+            state.endpoint_capabilities.supports("models.list"),
+        )
+    });
+    let mut wake_needed = false;
+    let start_model_gen = {
+        let mut guard = ui.lock().expect("run ui lock");
+        if guard.dropped {
+            return;
+        }
+        if guard.draft_models.sync_epoch(epoch) && clear_draft_models_catalog_locked(&mut guard) {
+            wake_needed = true;
+        }
+        if !ready
+            || !supports_models_list
+            || selected_draft_ep.as_deref() != Some(guard.endpoint_id.as_str())
+            || guard.draft_models.in_flight_epoch == Some(epoch)
+            || guard.draft_models.fetched_epoch == Some(epoch)
+            || (!allow_retry && guard.draft_models.attempted_epoch == Some(epoch))
+        {
+            None
+        } else {
+            guard.draft_models.in_flight_epoch = Some(epoch);
+            guard.draft_models.attempted_epoch = Some(epoch);
+            Some(guard.default_controls.model_generation)
+        }
+    };
+    if wake_needed {
+        wake.wake();
+    }
+    let Some(start_model_gen) = start_model_gen else {
+        return;
+    };
+    let runtime_c = Arc::clone(runtime);
+    let ui_c = Arc::clone(ui);
+    let wake_c = Arc::clone(wake);
+    handle.spawn(async move {
+        let rpc_id = format!("draft-models-list-{}", uuid::Uuid::new_v4());
+        let fetched = runtime_c
+            .call_optional_at_epoch_with_validation(
+                epoch,
+                "models.list",
+                json!({}),
+                &rpc_id,
+                || Ok(()),
+            )
+            .await;
+        let still_ready = runtime_c.inspect(|state| {
+            state.connection == ConnectionState::Ready
+                && state.connection_epoch == epoch
+                && state.endpoint_capabilities.supports("models.list")
+        });
+        let changed = {
+            let mut guard = ui_c.lock().expect("run ui lock");
+            if guard.dropped || guard.draft_models.epoch != epoch {
+                return;
+            }
+            if guard.draft_models.in_flight_epoch == Some(epoch) {
+                guard.draft_models.in_flight_epoch = None;
+            }
+            if !still_ready {
+                false
+            } else if let Ok(val) = fetched {
+                guard.draft_models.fetched_epoch = Some(epoch);
+                apply_models_catalog_locked(&mut guard, None, None, start_model_gen, &val, true)
+            } else {
+                false
+            }
+        };
+        if changed {
+            wake_c.wake();
+        }
+    });
+}
+
+struct PendingModelSync {
+    scope: RunScope,
+    expected_epoch: u64,
+    provider: String,
+    model: String,
+    effort_id: Option<String>,
+    previous: PreviousModelSelection,
+    cmd_gen: u64,
+    start_error_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PiContextObserved {
+    journal_ready: bool,
+    running: bool,
+    conversation_generation: Option<String>,
+    leaf_id: Option<String>,
+    last_entry_id: Option<String>,
+    native_session_id: Option<String>,
+    model_provider: Option<String>,
+    model_id: Option<String>,
+    model_context_window: Option<u64>,
+    message_count: Option<u64>,
+    is_compacting: Option<bool>,
+}
+
+impl PiContextObserved {
+    fn from_projection(session: &SessionProjection) -> Self {
+        let conv = session.native_conversation.as_ref();
+        let state = conv.map(|c| &c.state);
+        let running = if let Some(conv) = conv {
+            conv.is_streaming
+        } else {
+            session.run_open
+                || session
+                    .summary
+                    .as_ref()
+                    .and_then(|s| s.get("running").and_then(Value::as_bool))
+                    .unwrap_or(false)
+        };
+        Self {
+            journal_ready: session.journal_ready,
+            running,
+            conversation_generation: conv.map(|c| c.generation.clone()),
+            leaf_id: conv.and_then(|c| c.leaf_id.clone()),
+            last_entry_id: conv
+                .and_then(|c| c.entries.last())
+                .and_then(|e| e.get("id").and_then(Value::as_str))
+                .map(str::to_owned),
+            native_session_id: state
+                .and_then(|s| s.get("sessionId").and_then(Value::as_str))
+                .map(str::to_owned),
+            model_provider: state
+                .and_then(|s| s.pointer("/model/provider").and_then(Value::as_str))
+                .map(str::to_owned),
+            model_id: state
+                .and_then(|s| s.pointer("/model/id").and_then(Value::as_str))
+                .map(str::to_owned),
+            model_context_window: state
+                .and_then(|s| s.pointer("/model/contextWindow").and_then(Value::as_u64)),
+            message_count: state.and_then(|s| s.get("messageCount").and_then(Value::as_u64)),
+            is_compacting: state.and_then(|s| s.get("isCompacting").and_then(Value::as_bool)),
+        }
+    }
+
+    fn should_refresh_for(&self, next: &Self) -> bool {
+        (!self.journal_ready && next.journal_ready)
+            || (self.running && !next.running)
+            || (self.is_compacting == Some(true) && next.is_compacting != Some(true))
+            || (self.conversation_generation != next.conversation_generation
+                && next.conversation_generation.is_some())
+            || self.leaf_id != next.leaf_id
+            || self.last_entry_id != next.last_entry_id
+            || self.native_session_id != next.native_session_id
+            || self.model_provider != next.model_provider
+            || self.model_id != next.model_id
+            || self.model_context_window != next.model_context_window
+            || self.message_count != next.message_count
+    }
+
+    fn should_clear_cached_usage_for(&self, next: &Self) -> bool {
+        fn changed_known<T: PartialEq>(prev: &Option<T>, next: &Option<T>) -> bool {
+            matches!((prev, next), (Some(a), Some(b)) if a != b)
+        }
+        (self.is_compacting == Some(true) && next.is_compacting != Some(true))
+            || changed_known(&self.native_session_id, &next.native_session_id)
+            || changed_known(&self.model_provider, &next.model_provider)
+            || changed_known(&self.model_id, &next.model_id)
+            || changed_known(&self.model_context_window, &next.model_context_window)
+    }
+}
+
+#[derive(Default)]
+struct PiContextSessionState {
+    usage: Option<SessionContextUsage>,
+    last_observed: Option<PiContextObserved>,
+    desired_version: u64,
+    in_flight_version: Option<u64>,
+    completed_version: u64,
+}
+
+#[derive(Default)]
+struct PiContextTracker {
+    epoch: u64,
+    active_session: Option<String>,
+    sessions: BTreeMap<String, PiContextSessionState>,
+}
+
+impl PiContextTracker {
+    fn sync_epoch(&mut self, epoch: u64) -> bool {
+        if self.epoch == epoch {
+            return false;
+        }
+        let had_usage = self.sessions.values().any(|entry| entry.usage.is_some());
+        self.epoch = epoch;
+        self.active_session = None;
+        self.sessions.clear();
+        had_usage
+    }
+}
+
+fn maybe_refresh_pi_context_usage(
+    runtime: &Arc<SessionRuntime>,
+    controller: &Arc<RunController>,
+    ui: &Arc<Mutex<RunUiState>>,
+    wake: &Arc<dyn UiWakeNotifier>,
+    handle: &Handle,
+) {
+    let active_sid = current_selected_session_id(controller);
+    let (ready, epoch, supports_pi_stats, observed) = runtime.inspect(|state| {
+        let ready = state.connection == ConnectionState::Ready;
+        let supports_pi_stats = state.endpoint_capabilities.supports("pi.getSessionStats");
+        let observed = (ready && supports_pi_stats)
+            .then_some(active_sid.as_deref())
+            .flatten()
+            .and_then(|sid| state.sessions.get(sid))
+            .map(PiContextObserved::from_projection);
+        (ready, state.connection_epoch, supports_pi_stats, observed)
+    });
+    let mut wake_needed = false;
+    let spawn_req = {
+        let mut guard = ui.lock().expect("run ui lock");
+        if guard.dropped {
+            return;
+        }
+        if guard.pi_context.sync_epoch(epoch) {
+            guard.revision = guard.revision.saturating_add(1);
+            wake_needed = true;
+        }
+        if !ready || !supports_pi_stats {
+            if !ready {
+                guard.pi_context.active_session = None;
+            }
+            None
+        } else if let Some(sid) = active_sid {
+            let activated = guard.pi_context.active_session.as_deref() != Some(sid.as_str());
+            guard.pi_context.active_session = Some(sid.clone());
+            if let Some(obs) = observed {
+                let mut cleared = false;
+                let request_version = {
+                    let entry = guard.pi_context.sessions.entry(sid.clone()).or_default();
+                    let should_clear = entry
+                        .last_observed
+                        .as_ref()
+                        .is_some_and(|prev| prev.should_clear_cached_usage_for(&obs));
+                    let should_refresh = activated
+                        || entry
+                            .last_observed
+                            .as_ref()
+                            .is_none_or(|prev| prev.should_refresh_for(&obs));
+                    entry.last_observed = Some(obs);
+                    if should_clear && entry.usage.take().is_some() {
+                        cleared = true;
+                    }
+                    if should_refresh {
+                        entry.desired_version = entry.desired_version.saturating_add(1);
+                    }
+                    if entry.in_flight_version.is_none()
+                        && entry.desired_version > entry.completed_version
+                    {
+                        let version = entry.desired_version;
+                        entry.in_flight_version = Some(version);
+                        Some(version)
+                    } else {
+                        None
+                    }
+                };
+                if cleared {
+                    guard.revision = guard.revision.saturating_add(1);
+                    wake_needed = true;
+                }
+                request_version.map(|version| (sid, version))
+            } else {
+                let mut cleared = false;
+                if let Some(entry) = guard.pi_context.sessions.get_mut(&sid) {
+                    cleared = entry.usage.take().is_some();
+                    entry.last_observed = None;
+                    entry.desired_version = entry.desired_version.saturating_add(1);
+                }
+                if cleared {
+                    guard.revision = guard.revision.saturating_add(1);
+                    wake_needed = true;
+                }
+                None
+            }
+        } else {
+            guard.pi_context.active_session = None;
+            None
+        }
+    };
+    if wake_needed {
+        wake.wake();
+    }
+    if let Some((sid, version)) = spawn_req {
+        spawn_pi_context_usage_worker(runtime, ui, wake, handle, epoch, sid, version);
+    }
+}
+
+fn notify_pi_context_session_invalidated(
+    runtime: &Arc<SessionRuntime>,
+    controller: &Arc<RunController>,
+    ui: &Arc<Mutex<RunUiState>>,
+    wake: &Arc<dyn UiWakeNotifier>,
+    handle: &Handle,
+    target_sid: &str,
+) {
+    let active_sid = current_selected_session_id(controller);
+    let (ready, epoch, supports_pi_stats, session_exists) = runtime.inspect(|state| {
+        (
+            state.connection == ConnectionState::Ready,
+            state.connection_epoch,
+            state.endpoint_capabilities.supports("pi.getSessionStats"),
+            state.sessions.contains_key(target_sid),
+        )
+    });
+    let mut wake_needed = false;
+    let spawn_req = {
+        let mut guard = ui.lock().expect("run ui lock");
+        if guard.dropped {
+            return;
+        }
+        let is_active = active_sid.as_deref() == Some(target_sid);
+        if guard.pi_context.sync_epoch(epoch) {
+            guard.revision = guard.revision.saturating_add(1);
+            wake_needed = true;
+        }
+        if !ready || !supports_pi_stats {
+            None
+        } else {
+            let mut cleared = false;
+            let request_version = {
+                let entry = guard
+                    .pi_context
+                    .sessions
+                    .entry(target_sid.to_owned())
+                    .or_default();
+                if entry.usage.take().is_some() {
+                    cleared = true;
+                }
+                entry.desired_version = entry.desired_version.saturating_add(1);
+                if is_active && session_exists && entry.in_flight_version.is_none() {
+                    let version = entry.desired_version;
+                    entry.in_flight_version = Some(version);
+                    Some(version)
+                } else {
+                    None
+                }
+            };
+            if cleared {
+                guard.revision = guard.revision.saturating_add(1);
+                if is_active {
+                    wake_needed = true;
+                }
+            }
+            request_version.map(|version| (target_sid.to_owned(), version))
+        }
+    };
+    if wake_needed {
+        wake.wake();
+    }
+    if let Some((sid, version)) = spawn_req {
+        spawn_pi_context_usage_worker(runtime, ui, wake, handle, epoch, sid, version);
+    }
+}
+
+fn spawn_pi_context_usage_worker(
+    runtime: &Arc<SessionRuntime>,
+    ui: &Arc<Mutex<RunUiState>>,
+    wake: &Arc<dyn UiWakeNotifier>,
+    handle: &Handle,
+    epoch: u64,
+    sid: String,
+    initial_version: u64,
+) {
+    let runtime_c = Arc::clone(runtime);
+    let ui_c = Arc::clone(ui);
+    let wake_c = Arc::clone(wake);
+    handle.spawn(async move {
+        let mut req_version = initial_version;
+        loop {
+            let rpc = format!("context-stats-{}", uuid::Uuid::new_v4());
+            let fetched = runtime_c
+                .call_optional_at_epoch_with_validation(
+                    epoch,
+                    "pi.getSessionStats",
+                    json!({ "sessionId": sid }),
+                    &rpc,
+                    || Ok(()),
+                )
+                .await;
+            let parsed = fetched
+                .ok()
+                .and_then(|val| context_usage::parse_pi_session_stats_usage(&val));
+            let current_epoch_ready = runtime_c.inspect(|state| {
+                state.connection == ConnectionState::Ready
+                    && state.connection_epoch == epoch
+                    && state.endpoint_capabilities.supports("pi.getSessionStats")
+                    && state.sessions.contains_key(&sid)
+            });
+            let mut wake_needed = false;
+            let next_version = {
+                let mut guard = ui_c.lock().expect("run ui lock");
+                if guard.dropped || guard.pi_context.epoch != epoch {
+                    return;
+                }
+                let still_active = guard.pi_context.active_session.as_deref() == Some(sid.as_str());
+                let Some(entry) = guard.pi_context.sessions.get_mut(&sid) else {
+                    return;
+                };
+                if entry.in_flight_version != Some(req_version) {
+                    return;
+                }
+                entry.in_flight_version = None;
+                let mut bumped = false;
+                let follow_up = if !current_epoch_ready {
+                    if entry.usage.take().is_some() {
+                        bumped = true;
+                        wake_needed = still_active;
+                    }
+                    None
+                } else if entry.desired_version == req_version {
+                    entry.completed_version = req_version;
+                    if entry.usage != parsed {
+                        entry.usage = parsed;
+                        bumped = true;
+                        wake_needed = still_active;
+                    }
+                    None
+                } else if still_active {
+                    let next_v = entry.desired_version;
+                    entry.in_flight_version = Some(next_v);
+                    Some(next_v)
+                } else {
+                    entry.usage = None;
+                    None
+                };
+                if bumped {
+                    guard.revision = guard.revision.saturating_add(1);
+                }
+                follow_up
+            };
+            if wake_needed {
+                wake_c.wake();
+            }
+            match next_version {
+                Some(next_v) => req_version = next_v,
+                None => break,
+            }
+        }
+    });
 }
 
 fn reconcile_preset_catalog_epoch(runtime: &SessionRuntime, ui: &Mutex<RunUiState>) {
@@ -7700,5 +8585,603 @@ mod tests {
         });
         assert_eq!(state.lock().unwrap().model, "gpt-5");
         assert_eq!(state.lock().unwrap().mode, "workspace-write");
+    }
+
+    #[test]
+    fn pi_context_observed_filters_streaming_noise_and_tracks_occupancy_transitions() {
+        let base = PiContextObserved {
+            journal_ready: false,
+            running: false,
+            conversation_generation: Some("g-1".to_owned()),
+            leaf_id: Some("e-1".to_owned()),
+            last_entry_id: Some("e-1".to_owned()),
+            native_session_id: None,
+            model_provider: None,
+            model_id: None,
+            model_context_window: None,
+            message_count: Some(2),
+            is_compacting: Some(false),
+        };
+        assert!(!base.should_refresh_for(&base));
+        assert!(!base.should_clear_cached_usage_for(&base));
+
+        let mut running = base.clone();
+        running.running = true;
+        assert!(!base.should_refresh_for(&running));
+        assert!(running.should_refresh_for(&base));
+        assert!(!running.should_clear_cached_usage_for(&base));
+
+        let mut ready = base.clone();
+        ready.journal_ready = true;
+        assert!(base.should_refresh_for(&ready));
+        assert!(!base.should_clear_cached_usage_for(&ready));
+
+        let mut leaf = ready.clone();
+        leaf.leaf_id = Some("e-2".to_owned());
+        assert!(ready.should_refresh_for(&leaf));
+
+        let mut last = ready.clone();
+        last.last_entry_id = Some("e-2".to_owned());
+        assert!(ready.should_refresh_for(&last));
+
+        let mut compacting = ready.clone();
+        compacting.is_compacting = Some(true);
+        assert!(!ready.should_refresh_for(&compacting));
+        assert!(!ready.should_clear_cached_usage_for(&compacting));
+        assert!(compacting.should_refresh_for(&ready));
+        assert!(compacting.should_clear_cached_usage_for(&ready));
+
+        let mut known_model = ready.clone();
+        known_model.model_provider = Some("openai".to_owned());
+        known_model.model_id = Some("gpt-5".to_owned());
+        known_model.model_context_window = Some(200_000);
+        assert!(ready.should_refresh_for(&known_model));
+        assert!(!ready.should_clear_cached_usage_for(&known_model));
+
+        let mut switched_model = known_model.clone();
+        switched_model.model_id = Some("gpt-5-mini".to_owned());
+        assert!(known_model.should_refresh_for(&switched_model));
+        assert!(known_model.should_clear_cached_usage_for(&switched_model));
+
+        let mut switched_window = known_model.clone();
+        switched_window.model_context_window = Some(1_000_000);
+        assert!(known_model.should_refresh_for(&switched_window));
+        assert!(known_model.should_clear_cached_usage_for(&switched_window));
+    }
+
+    #[test]
+    fn pi_context_usage_skips_streaming_spam_fences_stale_same_epoch_and_coalesces_final() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tekes_agent_contract::SessionContentKind;
+        use tokio::sync::{Notify, broadcast};
+
+        struct StatsGate {
+            started: Option<Arc<Notify>>,
+            release: Option<Arc<Notify>>,
+            response: Value,
+        }
+
+        struct ScriptedPiState {
+            attempts: AtomicUsize,
+            stats_calls: AtomicUsize,
+            stats_responses: Mutex<VecDeque<StatsGate>>,
+            default_stats: Mutex<BTreeMap<String, Value>>,
+            inv_tx: broadcast::Sender<Value>,
+            conv_tx: broadcast::Sender<(String, Value)>,
+        }
+
+        struct ScriptedPiConnector(Arc<ScriptedPiState>);
+        struct ScriptedPiEndpoint {
+            state: Arc<ScriptedPiState>,
+            generation: String,
+            host: HostDescription,
+        }
+
+        fn make_conv_frame(
+            kind: &str,
+            session_id: &str,
+            generation: &str,
+            leaf_id: &str,
+            is_streaming: bool,
+            event: Option<Value>,
+        ) -> Value {
+            let mut frame = json!({
+                "type": kind,
+                "generation": generation,
+                "snapshot": {
+                    "sessionId": session_id,
+                    "generation": generation,
+                    "leafId": leaf_id,
+                    "entries": [
+                        {
+                            "id": leaf_id,
+                            "type": "message",
+                            "message": { "role": "assistant", "content": [] }
+                        }
+                    ],
+                    "hasMoreBefore": false,
+                    "isStreaming": is_streaming,
+                    "state": {
+                        "sessionId": session_id,
+                        "model": {
+                            "provider": "openai",
+                            "id": "gpt-5",
+                            "contextWindow": 200_000
+                        },
+                        "isCompacting": false
+                    }
+                }
+            });
+            if let Some(ev) = event {
+                frame["event"] = ev;
+            }
+            frame
+        }
+
+        #[async_trait]
+        impl EndpointConnector for ScriptedPiConnector {
+            async fn connect(&self) -> Result<Arc<dyn SessionEndpoint>> {
+                let state = Arc::clone(&self.0);
+                let attempt = state.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                let host = serde_json::from_value(json!({
+                    "protocolVersion": 4,
+                    "product": { "name": "Pi", "version": "1.3.0" },
+                    "capabilities": [
+                        "session-journal",
+                        "actionable-sync",
+                        "session-control-sync",
+                        "session-inventory-sync"
+                    ],
+                    "cwd": "/fixture",
+                    "home": "/fixture",
+                    "attachedSessions": 0,
+                    "canOpenPath": false
+                }))
+                .unwrap();
+                Ok(Arc::new(ScriptedPiEndpoint {
+                    state,
+                    generation: format!("g-{attempt}"),
+                    host,
+                }))
+            }
+        }
+
+        #[async_trait]
+        impl SessionEndpoint for ScriptedPiEndpoint {
+            fn identity(&self) -> &str {
+                "pi-local"
+            }
+            fn host(&self) -> &HostDescription {
+                &self.host
+            }
+            fn capabilities(&self) -> EndpointCapabilities {
+                EndpointCapabilities::methods(&["pi.getSessionStats", "session.selectModel"])
+            }
+            fn content_kind(&self) -> SessionContentKind {
+                SessionContentKind::NativeConversation
+            }
+            async fn follow(&self, target: StreamTarget) -> Result<FrameStream> {
+                let generation = self.generation.clone();
+                match target {
+                    StreamTarget::SessionInventory => {
+                        let rx = self.state.inv_tx.subscribe();
+                        let baseline = json!({
+                            "type": "baseline",
+                            "generation": generation,
+                            "snapshot": {
+                                "items": [
+                                    {"sessionId": "pi-a", "running": false, "blank": false, "updatedAt": 10},
+                                    {"sessionId": "pi-b", "running": false, "blank": false, "updatedAt": 20}
+                                ]
+                            }
+                        });
+                        let updates =
+                            stream::unfold((rx, generation), |(mut rx, generation)| async move {
+                                rx.recv().await.ok().map(|mut frame| {
+                                    frame["generation"] = json!(generation);
+                                    (Ok(frame), (rx, generation))
+                                })
+                            });
+                        Ok(Box::pin(
+                            stream::once(async { Ok(baseline) }).chain(updates),
+                        ))
+                    }
+                    StreamTarget::SessionControl => Ok(Box::pin(
+                        stream::once(async move {
+                            Ok(json!({
+                                "type": "baseline",
+                                "generation": generation,
+                                "snapshot": { "queues": [], "jobs": [], "projections": [] }
+                            }))
+                        })
+                        .chain(stream::pending()),
+                    )),
+                    StreamTarget::Actionables => Ok(Box::pin(
+                        stream::once(async move {
+                            Ok(json!({ "type": "reset", "generation": generation }))
+                        })
+                        .chain(stream::pending()),
+                    )),
+                    StreamTarget::SessionConversation { address, .. } => {
+                        let sid = address.session_id;
+                        let rx = self.state.conv_tx.subscribe();
+                        let baseline =
+                            make_conv_frame("conversation", &sid, &generation, "e-0", false, None);
+                        let updates = stream::unfold(
+                            (rx, sid, generation),
+                            |(mut rx, sid, generation)| async move {
+                                loop {
+                                    match rx.recv().await {
+                                        Ok((target_sid, mut frame)) if target_sid == sid => {
+                                            if matches!(
+                                                frame["type"].as_str(),
+                                                Some(
+                                                    "conversation-update"
+                                                        | "conversation"
+                                                        | "native-event"
+                                                )
+                                            ) {
+                                                frame["generation"] = json!(generation);
+                                                if frame["type"] != "native-event" {
+                                                    frame["snapshot"]["generation"] =
+                                                        json!(generation);
+                                                }
+                                            }
+                                            return Some((Ok(frame), (rx, sid, generation)));
+                                        }
+                                        Ok(_) => continue,
+                                        Err(_) => return None,
+                                    }
+                                }
+                            },
+                        );
+                        Ok(Box::pin(
+                            stream::once(async { Ok(baseline) }).chain(updates),
+                        ))
+                    }
+                    _ => Err(unsupported("unsupported stream")),
+                }
+            }
+            async fn history_page(&self, _: HistoryRequest) -> Result<HistoryPage> {
+                Err(unsupported("unsupported"))
+            }
+            async fn respond(&self, _: &str, _: i64, _: Value) -> Result<()> {
+                Ok(())
+            }
+            async fn call(&self, method: &str, payload: Value, _: &str) -> Result<Value> {
+                match method {
+                    "pi.getSessionStats" => {
+                        self.state.stats_calls.fetch_add(1, Ordering::SeqCst);
+                        let sid = payload["sessionId"].as_str().unwrap_or_default().to_owned();
+                        let scripted = self.state.stats_responses.lock().unwrap().pop_front();
+                        if let Some(gate) = scripted {
+                            if let Some(started) = gate.started {
+                                started.notify_one();
+                            }
+                            if let Some(release) = gate.release {
+                                release.notified().await;
+                            }
+                            Ok(gate.response)
+                        } else {
+                            let response = self
+                                .state
+                                .default_stats
+                                .lock()
+                                .unwrap()
+                                .get(&sid)
+                                .cloned()
+                                .unwrap_or_else(|| json!({ "tokens": { "input": 100 } }));
+                            Ok(response)
+                        }
+                    }
+                    "session.selectModel" => Ok(json!({
+                        "selected": {
+                            "provider": payload["provider"],
+                            "model": payload["model"]
+                        }
+                    })),
+                    _ => Ok(json!({})),
+                }
+            }
+            async fn close(&self) {}
+        }
+
+        fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let deadline = std::time::Instant::now() + timeout;
+            while std::time::Instant::now() < deadline {
+                if pred() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pred()
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (inv_tx, _) = broadcast::channel(64);
+        let (conv_tx, _) = broadcast::channel(256);
+        let mut defaults = BTreeMap::new();
+        defaults.insert(
+            "pi-a".to_owned(),
+            json!({
+                "tokens": { "input": 999_999 },
+                "contextUsage": { "tokens": 40_000, "contextWindow": 200_000 }
+            }),
+        );
+        defaults.insert(
+            "pi-b".to_owned(),
+            json!({
+                "tokens": { "input": 888_888 },
+                "contextUsage": null
+            }),
+        );
+        let state = Arc::new(ScriptedPiState {
+            attempts: AtomicUsize::new(0),
+            stats_calls: AtomicUsize::new(0),
+            stats_responses: Mutex::new(VecDeque::new()),
+            default_stats: Mutex::new(defaults),
+            inv_tx,
+            conv_tx,
+        });
+        let runtime = {
+            let _g = rt.enter();
+            Arc::new(SessionRuntime::spawn(
+                "pi-local",
+                Arc::new(ScriptedPiConnector(Arc::clone(&state))),
+            ))
+        };
+        rt.block_on(runtime.wait_ready(Duration::from_secs(2)))
+            .unwrap();
+        let controller = {
+            let _g = rt.enter();
+            Arc::new(RunController::new(Arc::clone(&runtime)).unwrap())
+        };
+        let binding = RunWorkbenchBinding::new(
+            "pi-local",
+            Arc::clone(&runtime),
+            Arc::clone(&controller),
+            rt.handle().clone(),
+            Arc::new(crate::NoopWakeNotifier),
+        );
+
+        // 1. Initial session activation loads 40k / 200k (20%) with 1 RPC.
+        binding.open_initial_session("pi-a").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            binding.active_context_usage().is_some_and(|u| {
+                u.used_tokens == 40_000 && u.context_window == 200_000 && u.percent() == 20
+            })
+        }));
+        assert_eq!(state.stats_calls.load(Ordering::SeqCst), 1);
+
+        // 2. agent_start + 50 streaming message_update events + unrelated pi-b status -> 0 extra RPCs.
+        state
+            .conv_tx
+            .send((
+                "pi-a".to_owned(),
+                make_conv_frame(
+                    "conversation-update",
+                    "pi-a",
+                    "placeholder",
+                    "e-0",
+                    true,
+                    Some(json!({ "type": "agent_start" })),
+                ),
+            ))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            runtime.inspect(|s| {
+                s.sessions
+                    .get("pi-a")
+                    .and_then(|p| p.native_conversation.as_ref())
+                    .is_some_and(|c| c.is_streaming)
+            })
+        }));
+        for i in 0..50 {
+            let chunk = format!("chunk-{i}");
+            state
+                .conv_tx
+                .send((
+                    "pi-a".to_owned(),
+                    json!({
+                        "type": "native-event",
+                        "sessionId": "pi-a",
+                        "event": {
+                            "type": "message_update",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": chunk }]
+                            },
+                            "assistantMessageEvent": {
+                                "type": "text_delta",
+                                "delta": chunk
+                            }
+                        }
+                    }),
+                ))
+                .unwrap();
+        }
+        state
+            .inv_tx
+            .send(json!({ "type": "status", "sessionId": "pi-b", "running": true }))
+            .unwrap();
+        state
+            .inv_tx
+            .send(json!({ "type": "status", "sessionId": "pi-b", "running": false }))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            runtime.inspect(|s| {
+                s.sessions.get("pi-a").is_some_and(|p| {
+                    p.native_events.len() == 51
+                        && p.native_events
+                            .iter()
+                            .filter(|e| e["type"] == "message_update")
+                            .count()
+                            == 50
+                        && p.native_assistant.is_some()
+                }) && s
+                    .sessions
+                    .get("pi-b")
+                    .and_then(|p| p.summary.as_ref())
+                    .and_then(|v| v["running"].as_bool())
+                    == Some(false)
+            })
+        }));
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        assert_eq!(state.stats_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Same-epoch fencing + coalescing: stale R1 cannot overwrite or bump revision; R2 fetches final.
+        let r1_started = Arc::new(Notify::new());
+        let r1_release = Arc::new(Notify::new());
+        let r2_started = Arc::new(Notify::new());
+        let r2_release = Arc::new(Notify::new());
+        state.stats_responses.lock().unwrap().push_back(StatsGate {
+            started: Some(Arc::clone(&r1_started)),
+            release: Some(Arc::clone(&r1_release)),
+            response: json!({
+                "contextUsage": { "tokens": 50_000, "contextWindow": 200_000 }
+            }),
+        });
+        state
+            .conv_tx
+            .send((
+                "pi-a".to_owned(),
+                make_conv_frame(
+                    "conversation-update",
+                    "pi-a",
+                    "placeholder",
+                    "a1",
+                    true,
+                    Some(json!({ "type": "message_end" })),
+                ),
+            ))
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), r1_started.notified())
+                .await
+                .unwrap();
+        });
+        state
+            .conv_tx
+            .send((
+                "pi-a".to_owned(),
+                make_conv_frame(
+                    "conversation-update",
+                    "pi-a",
+                    "placeholder",
+                    "a1",
+                    false,
+                    Some(json!({ "type": "agent_settled" })),
+                ),
+            ))
+            .unwrap();
+        state
+            .conv_tx
+            .send((
+                "pi-a".to_owned(),
+                make_conv_frame(
+                    "conversation-update",
+                    "pi-a",
+                    "placeholder",
+                    "a2",
+                    false,
+                    Some(json!({ "type": "auto_compaction_end" })),
+                ),
+            ))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            binding
+                .ui
+                .lock()
+                .unwrap()
+                .pi_context
+                .sessions
+                .get("pi-a")
+                .is_some_and(|entry| {
+                    entry.desired_version >= 3
+                        && entry
+                            .last_observed
+                            .as_ref()
+                            .is_some_and(|obs| obs.leaf_id.as_deref() == Some("a2"))
+                })
+        }));
+        assert_eq!(state.stats_calls.load(Ordering::SeqCst), 2);
+
+        state.stats_responses.lock().unwrap().push_back(StatsGate {
+            started: Some(Arc::clone(&r2_started)),
+            release: Some(Arc::clone(&r2_release)),
+            response: json!({
+                "contextUsage": { "tokens": 120_000, "contextWindow": 200_000 }
+            }),
+        });
+        let rev_before_release = binding.ui.lock().unwrap().revision;
+        r1_release.notify_one();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), r2_started.notified())
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            binding.active_context_usage().map(|u| u.used_tokens),
+            Some(40_000)
+        );
+        assert_eq!(binding.ui.lock().unwrap().revision, rev_before_release);
+        r2_release.notify_one();
+        assert!(wait_until(Duration::from_secs(2), || {
+            binding.active_context_usage().is_some_and(|u| {
+                u.used_tokens == 120_000 && u.context_window == 200_000 && u.percent() == 60
+            })
+        }));
+        assert_eq!(state.stats_calls.load(Ordering::SeqCst), 3);
+
+        // 4. Switch to pi-b (cumulative tokens only) hides ring; switch back fetches fresh pi-a usage.
+        state.default_stats.lock().unwrap().insert(
+            "pi-a".to_owned(),
+            json!({
+                "contextUsage": { "tokens": 150_000, "contextWindow": 200_000 }
+            }),
+        );
+        binding.select_session("pi-b");
+        assert!(binding.active_context_usage().is_none());
+        assert!(wait_until(Duration::from_secs(2), || {
+            state.stats_calls.load(Ordering::SeqCst) >= 4
+        }));
+        assert!(binding.active_context_usage().is_none());
+        binding.select_session("pi-a");
+        assert!(wait_until(Duration::from_secs(2), || {
+            binding.active_context_usage().is_some_and(|u| {
+                u.used_tokens == 150_000 && u.context_window == 200_000 && u.percent() == 75
+            })
+        }));
+
+        // 5. Explicit model switch refreshes Pi context usage against the new context window.
+        state.default_stats.lock().unwrap().insert(
+            "pi-a".to_owned(),
+            json!({
+                "contextUsage": { "tokens": 150_000, "contextWindow": 1_000_000 }
+            }),
+        );
+        binding.select_model_explicit("anthropic", "claude-1m", None);
+        assert!(wait_until(Duration::from_secs(2), || {
+            binding.active_context_usage().is_some_and(|u| {
+                u.used_tokens == 150_000 && u.context_window == 1_000_000 && u.percent() == 15
+            })
+        }));
+
+        // 6. Reconnect rotates connection epoch and refreshes Pi context usage cleanly.
+        state.default_stats.lock().unwrap().insert(
+            "pi-a".to_owned(),
+            json!({
+                "contextUsage": { "tokens": 30_000, "contextWindow": 200_000 }
+            }),
+        );
+        rt.block_on(runtime.reconnect()).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            binding.active_context_usage().is_some_and(|u| {
+                u.used_tokens == 30_000 && u.context_window == 200_000 && u.percent() == 15
+            })
+        }));
     }
 }

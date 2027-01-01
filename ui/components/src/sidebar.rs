@@ -1502,11 +1502,14 @@ impl SidebarSurface {
 
     fn status_icon_for(item: &SidebarSessionItem) -> Option<&'static str> {
         match item.activity.status.as_str() {
-            "running" => Some("tekes-progress"),
             "waitingForInput" => Some("tekes-warning-fill"),
             "failed" | "error" => Some("tekes-error"),
             _ => None,
         }
+    }
+
+    fn row_progress_label(locale: crate::AgentLocale, item: &SidebarSessionItem) -> Option<String> {
+        (item.activity.status == "running").then(|| locale.text("Running", "进行中").to_owned())
     }
 
     #[allow(dead_code)]
@@ -3003,10 +3006,12 @@ impl SidebarSurface {
                     let mut list_items = Vec::with_capacity(group.items.len());
                     let mut display_rows = Vec::with_capacity(group.items.len());
                     let mut aux_actions = BTreeMap::new();
+                    let mut progress_labels = BTreeMap::new();
                     for (item, title) in group.items.iter().zip(titles.iter()) {
                         let key = self.key_for(&item.address);
                         let kind_icon = Self::leading_kind_icon_for(item);
                         let status_icon = Self::status_icon_for(item);
+                        let progress_label = Self::row_progress_label(self.locale, item);
                         let title = title.clone();
                         let badge = Self::badge_for(item, view_model);
                         let snippet = item.search_snippet.as_deref().map(Self::compact_snippet);
@@ -3014,13 +3019,14 @@ impl SidebarSurface {
                             .as_ref()
                             .map(|_| Self::search_meta_line(self.locale, item));
                         let row_sig = format!(
-                            "{}:{is_folder}:{}:{}:{}:{}:{}:{title}:{}:{}:{}",
+                            "{}:{is_folder}:{}:{}:{}:{}:{}:{}:{title}:{}:{}:{}",
                             key.0,
                             item.pinned,
                             item.harness_pinned,
                             item.can_unpin,
                             kind_icon.unwrap_or(""),
                             status_icon.unwrap_or(""),
+                            progress_label.as_deref().unwrap_or(""),
                             badge.as_deref().unwrap_or(""),
                             meta_line.as_deref().unwrap_or(""),
                             snippet.as_deref().unwrap_or(""),
@@ -3032,6 +3038,9 @@ impl SidebarSurface {
                         }
                         item_keys.push(key);
                         aux_actions.insert(key, Self::row_auxiliary_action(self.locale, item));
+                        if let Some(label) = progress_label {
+                            progress_labels.insert(key, label);
+                        }
                         list_items.push(KeyedListItem {
                             key,
                             name: title.clone(),
@@ -3074,6 +3083,7 @@ impl SidebarSurface {
                                 self.locale,
                             )));
                             list.set_row_auxiliary_actions(aux_actions);
+                            list.set_row_progress(progress_labels);
                             group_children.push(Content::new(list_id, list));
                             self.last_list_sigs.insert(list_id, list_sig);
                         }
@@ -3313,6 +3323,7 @@ impl SidebarSurface {
                 let mut display_rows = Vec::with_capacity(group.items.len());
                 let mut updated_row_sigs = Vec::with_capacity(group.items.len());
                 let mut aux_actions = BTreeMap::new();
+                let mut progress_labels = BTreeMap::new();
                 for (item, title) in group.items.iter().zip(titles.iter()) {
                     let key = if let Some(existing) = self.id_to_key.get(&item.address) {
                         *existing
@@ -3325,6 +3336,7 @@ impl SidebarSurface {
                     };
                     let kind_icon = Self::leading_kind_icon_for(item);
                     let status_icon = Self::status_icon_for(item);
+                    let progress_label = Self::row_progress_label(self.locale, item);
                     let title = title.clone();
                     let badge = Self::badge_for(item, view_model);
                     let snippet = item.search_snippet.as_deref().map(Self::compact_snippet);
@@ -3332,7 +3344,7 @@ impl SidebarSurface {
                         .as_ref()
                         .map(|_| Self::search_meta_line(self.locale, item));
                     let row_sig = format!(
-                        "{}:{}:{}:{}:{}:{}:{}:{title}:{}:{}:{}",
+                        "{}:{}:{}:{}:{}:{}:{}:{}:{title}:{}:{}:{}",
                         key.0,
                         mounted.is_folder,
                         item.pinned,
@@ -3340,6 +3352,7 @@ impl SidebarSurface {
                         item.can_unpin,
                         kind_icon.unwrap_or(""),
                         status_icon.unwrap_or(""),
+                        progress_label.as_deref().unwrap_or(""),
                         badge.as_deref().unwrap_or(""),
                         meta_line.as_deref().unwrap_or(""),
                         snippet.as_deref().unwrap_or(""),
@@ -3348,6 +3361,9 @@ impl SidebarSurface {
                     list_sig.push('|');
                     item_keys.push(key);
                     aux_actions.insert(key, Self::row_auxiliary_action(self.locale, item));
+                    if let Some(label) = progress_label {
+                        progress_labels.insert(key, label);
+                    }
                     list_items.push(KeyedListItem {
                         key,
                         name: title.clone(),
@@ -3393,6 +3409,7 @@ impl SidebarSurface {
                             self.locale,
                         )));
                         list.set_row_auxiliary_actions(aux_actions);
+                        list.set_row_progress(progress_labels);
                         if host
                             .insert(mounted.group_stack_id, Content::new(mounted.list_id, list))
                             .is_ok()
@@ -3421,6 +3438,7 @@ impl SidebarSurface {
                             .and_then(|c| c.component_mut::<KeyedSelectableListContent>())
                         {
                             list.set_row_auxiliary_actions(aux_actions);
+                            list.set_row_progress(progress_labels);
                         }
                         for (k, s) in updated_row_sigs {
                             self.last_row_sigs.insert(k, s);
@@ -4598,7 +4616,8 @@ mod tests {
             .expect("folder trailing + button");
         assert_eq!(create_btn.variant(), ButtonVariant::Quiet);
 
-        // No redundant leading tekes-side-chat on ordinary thread; status icon trails title.
+        // No redundant leading tekes-side-chat or static leading tekes-progress on running thread;
+        // TekesUI renders a single rotating tekes-progress in the trailing slot and hides pin / … actions.
         let s1_key = surface.id_to_key[&SessionAddress {
             endpoint_id: "local".to_owned(),
             session_id: "s1".to_owned(),
@@ -4608,11 +4627,49 @@ mod tests {
             host.get(ComponentId(decor_base + 1)).is_none(),
             "ordinary thread must not render redundant leading side-chat icon"
         );
-        let status_icon = host
-            .get(ComponentId(decor_base + 7))
-            .and_then(|c| c.component::<IconContent>())
-            .expect("running status icon at trailing edge");
-        assert_eq!(status_icon.glyph().name, "tekes-progress");
+        assert!(
+            host.get(ComponentId(decor_base + 7)).is_none(),
+            "running thread must not render static leading tekes-progress icon"
+        );
+        assert_eq!(
+            rendered
+                .drawn_icons
+                .iter()
+                .filter(|name| name.as_str() == "tekes-progress")
+                .count(),
+            1,
+            "running thread must render exactly one tekes-progress icon: {:?}",
+            rendered.drawn_icons
+        );
+        let s1_list = host
+            .get(g0.list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .expect("app group list");
+        let s1_parts = s1_list.semantic_parts();
+        assert!(
+            s1_parts.iter().any(|p| {
+                p.semantics.role == ContentRole::ListItem
+                    && p.semantics.name == long_title
+                    && p.semantics.value.as_deref() == Some("Running")
+            }),
+            "running row must preserve title in semantics.name and expose Running in semantics.value: {:?}",
+            s1_parts
+                .iter()
+                .map(|p| (p.semantics.role, &p.semantics.name, &p.semantics.value))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !s1_parts.iter().any(|p| {
+                p.semantics.role == ContentRole::Button
+                    && (p.semantics.name.contains("Pin")
+                        || p.semantics.name.contains("Thread actions"))
+            }),
+            "running row must hide pin and … button AX parts: {:?}",
+            s1_parts
+                .iter()
+                .map(|p| (p.semantics.role, &p.semantics.name))
+                .collect::<Vec<_>>()
+        );
 
         // Clicking trailing + emits CreateThreadInWorkspace.
         let create_mount = host.get(g0.create_btn_id).unwrap().mount_identity();
@@ -4751,11 +4808,21 @@ mod tests {
                     (0.0..=16.0).contains(&delta),
                     "open_project->first project gap at w={pane_w}: {delta}"
                 );
+                let wait_key = surface.id_to_key[&SessionAddress {
+                    endpoint_id: "local".to_owned(),
+                    session_id: "s-1".to_owned(),
+                }];
+                let wait_icon = host
+                    .get(ComponentId(SIDEBAR_ROW_DECOR_BASE + wait_key.0 * 12 + 7))
+                    .and_then(|c| c.component::<IconContent>())
+                    .expect("waitingForInput row must keep leading status icon");
+                assert_eq!(wait_icon.glyph().name, "tekes-warning-fill");
             }
         }
 
-        // Verify short & very long running titles BOTH stay 28pt tall and lock trailing
-        // status icons onto R_center = W - 22pt (with and without multi-endpoint badges).
+        // Verify short & very long running titles BOTH stay 28pt tall, omit static leading
+        // tekes-progress, show exactly one rotating tekes-progress per row in trailing slot,
+        // and keep titles clear of the trailing slot (with and without multi-endpoint badges).
         for show_badges in [false, true] {
             for pane_w in [240.0_f32, 224.0_f32] {
                 let mut surface =
@@ -4786,7 +4853,7 @@ mod tests {
                     show_endpoint_badges: show_badges,
                 };
                 surface.sync(&mut host, &vm, ResponsiveWidthMode::Expanded);
-                let _ = render_host(&mut host, pane_w, 340.0);
+                let (_, rendered_run) = render_host(&mut host, pane_w, 340.0);
 
                 for sid in ["s-short", "s-long"] {
                     let key = surface.id_to_key[&SessionAddress {
@@ -4797,8 +4864,8 @@ mod tests {
                         .get(ComponentId(SIDEBAR_ROW_BASE + key.0))
                         .unwrap()
                         .frame();
-                    let status_f = host
-                        .get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key.0 * 12 + 7))
+                    let title_f = host
+                        .get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key.0 * 12 + 2))
                         .unwrap()
                         .frame();
                     assert_eq!(
@@ -4807,21 +4874,49 @@ mod tests {
                         row_f.size.height
                     );
                     assert!(
-                        (status_f.center().x
-                            - (m.pane_inset
-                                + m.row_inset
-                                + Spacing::Tight.value()
-                                + m.icon_size * 0.5))
-                            .abs()
-                            < 0.01,
-                        "status icon center drift on {sid} at w={pane_w}, badges={show_badges}: got {} expected leading gutter center",
-                        status_f.center().x
+                        host.get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key.0 * 12 + 7))
+                            .is_none(),
+                        "running row {sid} must not mount static leading tekes-progress at w={pane_w}, badges={show_badges}"
+                    );
+                    assert!(
+                        title_f.max_x() < m.trailing_center(pane_w) - m.icon_size * 0.5,
+                        "running row {sid} title overlaps trailing progress slot at w={pane_w}, badges={show_badges}: title_max_x={}",
+                        title_f.max_x()
                     );
                 }
+                assert_eq!(
+                    rendered_run
+                        .drawn_icons
+                        .iter()
+                        .filter(|name| name.as_str() == "tekes-progress")
+                        .count(),
+                    2,
+                    "each running row must draw exactly one tekes-progress icon: {:?}",
+                    rendered_run.drawn_icons
+                );
                 let list_node = host
                     .get(surface.mounted_groups[0].list_id)
                     .and_then(|c| c.component::<KeyedSelectableListContent>())
                     .unwrap();
+                let parts = list_node.semantic_parts();
+                for expected_name in ["Hi", long_name] {
+                    assert!(
+                        parts.iter().any(|p| {
+                            p.semantics.role == ContentRole::ListItem
+                                && p.semantics.name == expected_name
+                                && p.semantics.value.as_deref() == Some("进行中")
+                        }),
+                        "running row `{expected_name}` must keep original name and expose 进行中 in semantics.value"
+                    );
+                }
+                assert!(
+                    !parts.iter().any(|p| {
+                        p.semantics.role == ContentRole::Button
+                            && (p.semantics.name.contains("置顶")
+                                || p.semantics.name.contains("对话操作"))
+                    }),
+                    "running rows must hide pin and … AX buttons"
+                );
                 assert!(
                     list_node
                         .model()
@@ -5279,13 +5374,22 @@ mod tests {
                 && (session_pin_center - project_more_center).abs() <= 0.5,
             "project … ({project_more_center}) and session pin ({session_pin_center}) must align on W-50"
         );
+        let pin_key = surface.id_to_key[&pinned_running.address];
+        let pin_row_id = ComponentId(SIDEBAR_ROW_BASE + pin_key.0);
         assert!(
+            host.get(ComponentId(SIDEBAR_ROW_DECOR_BASE + pin_key.0 * 12 + 7))
+                .is_none(),
+            "pinned running row must not mount static leading tekes-progress icon"
+        );
+        assert_eq!(
             rendered
                 .1
                 .drawn_icons
                 .iter()
-                .any(|name| name == "tekes-pinned"),
-            "pinned row must show trailing tekes-pinned icon: {:?}",
+                .filter(|name| name.as_str() == "tekes-progress")
+                .count(),
+            1,
+            "pinned running row must draw exactly one tekes-progress icon: {:?}",
             rendered.1.drawn_icons
         );
         assert_eq!(
@@ -5295,19 +5399,161 @@ mod tests {
                 .iter()
                 .filter(|name| name.as_str() == "tekes-pinned")
                 .count(),
-            1,
-            "pinned row must not duplicate leading tekes-pinned icon: {:?}",
+            0,
+            "pinned running row must hide trailing tekes-pinned while progress spinner is active: {:?}",
             rendered.1.drawn_icons
         );
+        let pinned_list_node = host
+            .semantics()
+            .into_iter()
+            .find(|n| n.id == surface.mounted_groups[0].list_id)
+            .expect("pinned list semantics");
         assert!(
-            rendered
+            pinned_list_node.parts.iter().any(|p| {
+                p.semantics.role == ContentRole::ListItem
+                    && p.semantics.name == "已置顶运行中"
+                    && p.semantics.value.as_deref() == Some("进行中")
+            }),
+            "pinned running row must keep original name and expose 进行中 in semantics.value"
+        );
+        assert!(
+            !pinned_list_node.parts.iter().any(|p| {
+                p.semantics.role == ContentRole::Button
+                    && (p.semantics.name.contains("置顶") || p.semantics.name.contains("对话操作"))
+            }),
+            "pinned running row must hide pin and … AX buttons"
+        );
+
+        // Right-click menu on the pinned running row remains available and closes on Escape.
+        let pin_row_center_y = host.get(pin_row_id).unwrap().frame().center().y;
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: tekes_ui_scene::Point::new(80.0, pin_row_center_y),
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Secondary),
+            modifiers: Default::default(),
+            click_count: 1,
+        }));
+        let _ = host.drain_action_records();
+        let pinned_menu_id = surface.mounted_groups[0].list_menu_id;
+        assert!(
+            surface
+                .row_context_menus
+                .keys()
+                .copied()
+                .chain(std::iter::once(pinned_menu_id))
+                .any(|mid| {
+                    host.get(mid)
+                        .and_then(|c| c.component::<MenuContent>())
+                        .is_some_and(MenuContent::is_open)
+                }),
+            "right-click on pinned running row must open context menu"
+        );
+        let _ = host.event(&ContentEvent::Key {
+            key: tekes_ui_controls::ControlKey::Escape,
+            down: true,
+        });
+        let _ = host.drain_action_records();
+
+        // Transition pinned running -> idle restores single trailing tekes-pinned (no duplicate leading pin)
+        // and clears tekes-progress; returning to running hides both actions again.
+        let mut proj_pin_idle = proj.clone();
+        proj_pin_idle.pinned.as_mut().unwrap().items[0]
+            .activity
+            .status = "idle".to_owned();
+        surface.sync(
+            &mut host,
+            &SidebarViewModel {
+                projection: proj_pin_idle,
+                selected_session: Some(pinned_running.address.clone()),
+                show_endpoint_badges: false,
+            },
+            ResponsiveWidthMode::Expanded,
+        );
+        let rendered_idle = render_host(&mut host, 240.0, 640.0);
+        assert_eq!(
+            rendered_idle
                 .1
                 .drawn_icons
                 .iter()
-                .any(|name| name == "tekes-progress"),
-            "pinned running row must keep tekes-progress status icon: {:?}",
-            rendered.1.drawn_icons
+                .filter(|name| name.as_str() == "tekes-pinned")
+                .count(),
+            1,
+            "pinned idle row must show exactly one trailing tekes-pinned icon: {:?}",
+            rendered_idle.1.drawn_icons
         );
+        assert_eq!(
+            rendered_idle
+                .1
+                .drawn_icons
+                .iter()
+                .filter(|name| name.as_str() == "tekes-progress")
+                .count(),
+            0,
+            "pinned idle row must clear tekes-progress icon: {:?}",
+            rendered_idle.1.drawn_icons
+        );
+        let pinned_idle_node = host
+            .semantics()
+            .into_iter()
+            .find(|n| n.id == surface.mounted_groups[0].list_id)
+            .expect("pinned idle list semantics");
+        assert!(
+            pinned_idle_node.parts.iter().any(|p| {
+                p.semantics.role == ContentRole::ListItem
+                    && p.semantics.name == "已置顶运行中"
+                    && p.semantics.value.is_none()
+            }),
+            "pinned idle row must clear semantics.value"
+        );
+        assert!(
+            pinned_idle_node
+                .parts
+                .iter()
+                .any(|p| p.semantics.name.contains("取消置顶")),
+            "pinned idle row must restore unpin action"
+        );
+        assert!(
+            pinned_idle_node
+                .parts
+                .iter()
+                .any(|p| p.semantics.name.contains("对话操作")),
+            "pinned idle row must restore … action"
+        );
+
+        surface.sync(&mut host, &vm, ResponsiveWidthMode::Expanded);
+        let rendered_rerun = render_host(&mut host, 240.0, 640.0);
+        assert_eq!(
+            rendered_rerun
+                .1
+                .drawn_icons
+                .iter()
+                .filter(|name| name.as_str() == "tekes-progress")
+                .count(),
+            1,
+            "pinned row returning to running must draw tekes-progress again: {:?}",
+            rendered_rerun.1.drawn_icons
+        );
+        assert_eq!(
+            rendered_rerun
+                .1
+                .drawn_icons
+                .iter()
+                .filter(|name| name.as_str() == "tekes-pinned")
+                .count(),
+            0,
+            "pinned row returning to running must hide tekes-pinned again: {:?}",
+            rendered_rerun.1.drawn_icons
+        );
+        let pinned_rerun_node = host
+            .semantics()
+            .into_iter()
+            .find(|n| n.id == surface.mounted_groups[0].list_id)
+            .expect("pinned rerun list semantics");
+        assert!(pinned_rerun_node.parts.iter().any(|p| {
+            p.semantics.role == ContentRole::ListItem
+                && p.semantics.name == "已置顶运行中"
+                && p.semantics.value.as_deref() == Some("进行中")
+        }));
 
         // 2. Unified session menu entries & icons for normal, pinned, and harness-archived rows.
         let normal_state = SessionMenuState {
@@ -6320,7 +6566,32 @@ mod tests {
             surface.search_open = true;
             surface.search_query = "amber-zephyr-719".to_owned();
             surface.sync(&mut host, &vm, ResponsiveWidthMode::Expanded);
-            let _ = render_host(&mut host, pane_w, 480.0);
+            let (_, rendered_search) = render_host(&mut host, pane_w, 480.0);
+            let base_pin_count = rendered_search
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-pin")
+                .count();
+            let base_more_count = rendered_search
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-more")
+                .count();
+            assert_eq!(
+                base_pin_count, 1,
+                "only selected idle_hit should draw tekes-pin before hover at {pane_w}pt: {:?}",
+                rendered_search.drawn_icons
+            );
+            assert_eq!(
+                rendered_search
+                    .drawn_icons
+                    .iter()
+                    .filter(|n| n.as_str() == "tekes-progress")
+                    .count(),
+                1,
+                "running search row must draw exactly one tekes-progress icon at {pane_w}pt: {:?}",
+                rendered_search.drawn_icons
+            );
 
             for (label, item, has_status) in [
                 ("idle_selected", &idle_hit, false),
@@ -6334,63 +6605,105 @@ mod tests {
                 let meta_f = host.get(ComponentId(decor_base + 5)).unwrap().frame();
                 let snippet_f = host.get(ComponentId(decor_base + 6)).unwrap().frame();
 
-                // Read the real trailing action trigger frame directly from TekesUI.
                 let list = host
                     .get(surface.mounted_groups[0].list_id)
                     .and_then(|c| c.component::<KeyedSelectableListContent>())
                     .expect("mounted list");
-                // Compare text bounds against the real leftmost trailing action (`[pin]`).
-                let pin_rect = list
-                    .auxiliary_action_rect_for_row(row_id)
-                    .expect("auxiliary pin rect");
                 let expected_pin_name = format!("Pin: {}", item.title);
-                let pin_part = list
-                    .semantic_parts()
-                    .into_iter()
-                    .find(|n| {
-                        n.semantics.role == ContentRole::Button
-                            && n.semantics.name == expected_pin_name
-                    })
-                    .expect("published pin button SemanticPart");
-                assert_eq!(
-                    pin_part.frame, pin_rect,
-                    "{label} published pin frame must match list.auxiliary_action_rect_for_row at {pane_w}pt"
-                );
-                let trailing_rect = list
-                    .trailing_action_rect_for_row(row_id)
-                    .expect("trailing action rect");
-                assert!(
-                    (trailing_rect.center().x - m.trailing_center(pane_w)).abs() < 0.01,
-                    "{label} trailing … must align on W-22 at {pane_w}pt: {}",
-                    trailing_rect.center().x
-                );
-                assert!(
-                    pin_rect.max_x() < trailing_rect.min_x(),
-                    "{label} pin and … rects overlap at {pane_w}pt"
-                );
-                let trailing_min_x = pin_part.frame.min_x();
+                let trailing_min_x = if has_status {
+                    assert!(
+                        host.get(ComponentId(decor_base + 7)).is_none(),
+                        "running search row must not mount static leading tekes-progress at {pane_w}pt"
+                    );
+                    assert!(
+                        list.auxiliary_action_rect_for_row(row_id).is_none(),
+                        "running search row must suppress auxiliary pin hit rect at {pane_w}pt"
+                    );
+                    assert!(
+                        list.trailing_action_rect_for_row(row_id).is_none(),
+                        "running search row must suppress trailing … hit rect at {pane_w}pt"
+                    );
+                    let parts = list.semantic_parts();
+                    assert!(
+                        parts.iter().any(|p| {
+                            p.semantics.role == ContentRole::ListItem
+                                && p.semantics.name == item.title
+                                && p.semantics.value.as_deref() == Some("Running")
+                        }),
+                        "running search row must keep original name and expose Running in semantics.value at {pane_w}pt"
+                    );
+                    assert!(
+                        !parts.iter().any(|p| {
+                            p.semantics.role == ContentRole::Button
+                                && (p.semantics.name == expected_pin_name
+                                    || (p.semantics.name.contains("Thread actions")
+                                        && p.semantics.name.contains(&item.title)))
+                        }),
+                        "running search row must hide pin and … AX buttons at {pane_w}pt"
+                    );
+                    m.trailing_center(pane_w) - m.icon_size * 0.5
+                } else {
+                    // Read the real trailing action trigger frame directly from TekesUI.
+                    // Compare text bounds against the real leftmost trailing action (`[pin]`).
+                    let pin_rect = list
+                        .auxiliary_action_rect_for_row(row_id)
+                        .expect("auxiliary pin rect");
+                    let pin_part = list
+                        .semantic_parts()
+                        .into_iter()
+                        .find(|n| {
+                            n.semantics.role == ContentRole::Button
+                                && n.semantics.name == expected_pin_name
+                        })
+                        .expect("published pin button SemanticPart");
+                    assert!(
+                        list.semantic_parts().iter().any(|p| {
+                            p.semantics.role == ContentRole::ListItem
+                                && p.semantics.name == item.title
+                                && p.semantics.value.is_none()
+                        }),
+                        "{label} idle search row must have empty semantics.value at {pane_w}pt"
+                    );
+                    assert_eq!(
+                        pin_part.frame, pin_rect,
+                        "{label} published pin frame must match list.auxiliary_action_rect_for_row at {pane_w}pt"
+                    );
+                    let trailing_rect = list
+                        .trailing_action_rect_for_row(row_id)
+                        .expect("trailing action rect");
+                    assert!(
+                        (trailing_rect.center().x - m.trailing_center(pane_w)).abs() < 0.01,
+                        "{label} trailing … must align on W-22 at {pane_w}pt: {}",
+                        trailing_rect.center().x
+                    );
+                    assert!(
+                        pin_rect.max_x() < trailing_rect.min_x(),
+                        "{label} pin and … rects overlap at {pane_w}pt"
+                    );
+                    pin_part.frame.min_x()
+                };
 
                 assert!(
                     title_f.max_x() < trailing_min_x,
-                    "{label} title overlaps … slot at {pane_w}pt: title_max_x={} trailing_min_x={}",
+                    "{label} title overlaps trailing slot at {pane_w}pt: title_max_x={} trailing_min_x={}",
                     title_f.max_x(),
                     trailing_min_x
                 );
                 assert!(
                     meta_f.max_x() < trailing_min_x,
-                    "{label} meta overlaps … slot at {pane_w}pt: meta_max_x={} trailing_min_x={}",
+                    "{label} meta overlaps trailing slot at {pane_w}pt: meta_max_x={} trailing_min_x={}",
                     meta_f.max_x(),
                     trailing_min_x
                 );
                 assert!(
                     snippet_f.max_x() < trailing_min_x,
-                    "{label} snippet overlaps … slot at {pane_w}pt: snippet_max_x={} trailing_min_x={}",
+                    "{label} snippet overlaps trailing slot at {pane_w}pt: snippet_max_x={} trailing_min_x={}",
                     snippet_f.max_x(),
                     trailing_min_x
                 );
                 assert!(
                     trailing_min_x - snippet_f.max_x() >= 3.5,
-                    "{label} snippet gap before … too tight at {pane_w}pt: gap={}",
+                    "{label} snippet gap before trailing slot too tight at {pane_w}pt: gap={}",
                     trailing_min_x - snippet_f.max_x()
                 );
                 assert!(
@@ -6398,27 +6711,60 @@ mod tests {
                     "{label} snippet unreadable at {pane_w}pt: {:?}",
                     snippet_f
                 );
-                if has_status {
-                    let status_f = host.get(ComponentId(decor_base + 7)).unwrap().frame();
-                    assert!(
-                        (status_f.center().x
-                            - (m.pane_inset
-                                + m.row_inset
-                                + Spacing::Tight.value()
-                                + m.icon_size * 0.5))
-                            .abs()
-                            < 0.01,
-                        "running search row status icon drifted at {pane_w}pt: got {}",
-                        status_f.center().x
-                    );
-                }
 
-                // Hovering must not reflow title, meta, or snippet frames.
+                // Hovering must not reflow title, meta, or snippet frames, and must not reveal pin/… on running row.
                 let _ = host.event(&ContentEvent::PointerMove(Point::new(
                     row_f.center().x,
                     row_f.center().y,
                 )));
-                let _ = render_host(&mut host, pane_w, 480.0);
+                let (_, hov) = render_host(&mut host, pane_w, 480.0);
+                if has_status {
+                    assert_eq!(
+                        hov.drawn_icons
+                            .iter()
+                            .filter(|n| n.as_str() == "tekes-pin")
+                            .count(),
+                        base_pin_count,
+                        "hovering running search row must not reveal an extra tekes-pin (only selected idle_hit has one) at {pane_w}pt: {:?}",
+                        hov.drawn_icons
+                    );
+                    assert_eq!(
+                        hov.drawn_icons
+                            .iter()
+                            .filter(|n| n.as_str() == "tekes-more")
+                            .count(),
+                        base_more_count,
+                        "hovering running search row must not reveal an extra tekes-more at {pane_w}pt: {:?}",
+                        hov.drawn_icons
+                    );
+                    assert_eq!(
+                        hov.drawn_icons
+                            .iter()
+                            .filter(|n| n.as_str() == "tekes-progress")
+                            .count(),
+                        1,
+                        "hovering running search row must keep exactly one tekes-progress at {pane_w}pt: {:?}",
+                        hov.drawn_icons
+                    );
+                    let hov_list = host
+                        .get(surface.mounted_groups[0].list_id)
+                        .and_then(|c| c.component::<KeyedSelectableListContent>())
+                        .expect("mounted list after hover");
+                    assert!(hov_list.auxiliary_action_rect_for_row(row_id).is_none());
+                    assert!(hov_list.trailing_action_rect_for_row(row_id).is_none());
+                    let hov_parts = hov_list.semantic_parts();
+                    assert!(hov_parts.iter().any(|p| {
+                        p.semantics.role == ContentRole::ListItem
+                            && p.semantics.name == item.title
+                            && p.semantics.value.as_deref() == Some("Running")
+                    }));
+                    assert!(!hov_parts.iter().any(|p| {
+                        p.semantics.role == ContentRole::Button
+                            && (p.semantics.name == expected_pin_name
+                                || (p.semantics.name.contains("Thread actions")
+                                    && p.semantics.name.contains(&item.title)))
+                    }));
+                }
                 assert_eq!(
                     host.get(ComponentId(decor_base + 2)).unwrap().frame(),
                     title_f
@@ -6917,27 +7263,58 @@ mod tests {
                     tf[0]
                 );
             }
-            // Verify dual-icon row keeps BOTH status (leading center 28pt) and fork (trailing before [pin][…]).
+            // Verify running fork omits static leading tekes-progress (fork icon takes leading slot 28pt)
+            // and hides trailing pin/… AX parts, while idle/waiting/failed keep original axes and icons.
             let dual_key = surface.id_to_key[&s_dual.address];
             let dual_base = SIDEBAR_ROW_DECOR_BASE + dual_key.0 * 12;
-            let dual_row_id = ComponentId(SIDEBAR_ROW_BASE + dual_key.0);
-            let dual_status_f = host.get(ComponentId(dual_base + 7)).unwrap().frame();
             let dual_kind_f = host.get(ComponentId(dual_base + 1)).unwrap().frame();
             let dual_title_f = host.get(ComponentId(dual_base + 2)).unwrap().frame();
+            let idle_key = surface.id_to_key[&s_idle.address];
+            let idle_row_id = ComponentId(SIDEBAR_ROW_BASE + idle_key.0);
+            let wait_key = surface.id_to_key[&s_wait.address];
+            let fail_key = surface.id_to_key[&s_fail.address];
             let dual_list = host
                 .get(surface.mounted_groups[1].list_id)
                 .and_then(|c| c.component::<KeyedSelectableListContent>())
                 .unwrap();
-            let dual_pin_rect = dual_list
-                .auxiliary_action_rect_for_row(dual_row_id)
+            let idle_pin_rect = dual_list
+                .auxiliary_action_rect_for_row(idle_row_id)
                 .unwrap();
-            let dual_more_rect = dual_list.trailing_action_rect_for_row(dual_row_id).unwrap();
-            assert!((dual_status_f.center().x - 28.0).abs() < 0.01);
+            let idle_more_rect = dual_list.trailing_action_rect_for_row(idle_row_id).unwrap();
+            assert!(
+                host.get(ComponentId(dual_base + 7)).is_none(),
+                "running fork must not mount static leading tekes-progress"
+            );
+            assert!((dual_kind_f.center().x - 28.0).abs() < 0.01);
             assert!((dual_title_f.min_x() - project_title_x).abs() < 0.01);
-            assert!(dual_kind_f.min_x() > dual_title_f.max_x());
-            assert!(dual_kind_f.max_x() < dual_pin_rect.min_x());
-            assert!((dual_pin_rect.center().x - (pane_w - 50.0)).abs() < 0.01);
-            assert!((dual_more_rect.center().x - (pane_w - 22.0)).abs() < 0.01);
+            assert!((idle_pin_rect.center().x - (pane_w - 50.0)).abs() < 0.01);
+            assert!((idle_more_rect.center().x - (pane_w - 22.0)).abs() < 0.01);
+            let wait_status = host
+                .get(ComponentId(SIDEBAR_ROW_DECOR_BASE + wait_key.0 * 12 + 7))
+                .and_then(|c| c.component::<IconContent>())
+                .expect("waitingForInput leading status icon");
+            assert_eq!(wait_status.glyph().name, "tekes-warning-fill");
+            let fail_status = host
+                .get(ComponentId(SIDEBAR_ROW_DECOR_BASE + fail_key.0 * 12 + 7))
+                .and_then(|c| c.component::<IconContent>())
+                .expect("failed leading status icon");
+            assert_eq!(fail_status.glyph().name, "tekes-error");
+            let alpha_parts = dual_list.semantic_parts();
+            assert!(
+                alpha_parts.iter().any(|p| {
+                    p.semantics.role == ContentRole::ListItem
+                        && p.semantics.name == "Running fork"
+                        && p.semantics.value.as_deref() == Some("进行中")
+                }),
+                "running fork must keep original name and expose 进行中 in semantics.value"
+            );
+            assert!(
+                !alpha_parts.iter().any(|p| {
+                    p.semantics.role == ContentRole::Button
+                        && p.semantics.name.contains("Running fork")
+                }),
+                "running fork must hide pin and … AX buttons"
+            );
 
             // 2. Activity (Status) grouping: pinned + status buckets, with/without icons.
             let mut proj_status = empty_projection();
@@ -7016,11 +7393,33 @@ mod tests {
                     tf[0]
                 );
             }
-            // Status toggle on s_idle (idle -> running) produces 0.0pt title jump.
+            // Status toggle on s_idle (idle -> running -> idle) produces 0.0pt title jump and updates progress cleanly.
             let idle_x_before = diag_status.row_title_frames["local/sid-idle"][0];
             let mut s_idle_now_running = s_idle.clone();
             s_idle_now_running.activity.status = "running".to_owned();
-            proj_status.groups[3].items[0] = s_idle_now_running;
+            let mut proj_status_run = proj_status.clone();
+            proj_status_run.groups[3].items[0] = s_idle_now_running;
+            surface.sync(
+                &mut host,
+                &SidebarViewModel {
+                    projection: proj_status_run,
+                    selected_session: Some(s_pin_run.address.clone()),
+                    show_endpoint_badges: true,
+                },
+                ResponsiveWidthMode::Expanded,
+            );
+            let _ = render_host(&mut host, pane_w, 600.0);
+            let idle_key_status = surface.id_to_key[&s_idle.address];
+            assert!(
+                host.get(ComponentId(
+                    SIDEBAR_ROW_DECOR_BASE + idle_key_status.0 * 12 + 7
+                ))
+                .is_none()
+            );
+            let idle_x_after =
+                surface.selection_diagnostics(&host).row_title_frames["local/sid-idle"][0];
+            assert!((idle_x_after - idle_x_before).abs() < 0.01);
+
             surface.sync(
                 &mut host,
                 &SidebarViewModel {
@@ -7031,9 +7430,20 @@ mod tests {
                 ResponsiveWidthMode::Expanded,
             );
             let _ = render_host(&mut host, pane_w, 600.0);
-            let idle_x_after =
+            let idle_x_restored =
                 surface.selection_diagnostics(&host).row_title_frames["local/sid-idle"][0];
-            assert!((idle_x_after - idle_x_before).abs() < 0.01);
+            assert!((idle_x_restored - idle_x_before).abs() < 0.01);
+            let idle_group_list = host
+                .get(surface.mounted_groups[4].list_id)
+                .and_then(|c| c.component::<KeyedSelectableListContent>())
+                .unwrap();
+            assert!(
+                !idle_group_list
+                    .semantic_parts()
+                    .iter()
+                    .any(|p| p.semantics.value.is_some()),
+                "idle group must clear semantics.value after running -> idle"
+            );
 
             // 3. Time, Endpoint, Flat (None) groupings: all level-1 rows align to root_x.
             for (name, group_by, group_key) in [
@@ -7144,5 +7554,543 @@ mod tests {
                 assert!((sx - root_x).abs() < 0.01, "search snippet x={sx}");
             }
         }
+    }
+
+    #[test]
+    fn row_progress_covers_trailing_actions_and_clears_across_transitions_and_groups() {
+        use tekes_ui_controls::composition::{
+            ContentEvent, PointerButton, PointerEvent, PointerPhase,
+        };
+        use tekes_ui_scene::Point;
+
+        let mut surface =
+            SidebarSurface::localized(AgentLocale::ZhHans).with_show_brand_header(false);
+        let mut host = ContentHost::with_actions(surface.content()).expect("sidebar host");
+        host.set_window_active(true);
+
+        let folder_key = SidebarFolderKey {
+            endpoint_id: "local".to_owned(),
+            identity: SidebarFolderIdentity::Path("/work/prog".to_owned()),
+        };
+        let make_vm = |pinned_items: Vec<SidebarSessionItem>,
+                       folder_items: Vec<SidebarSessionItem>,
+                       collapsed: bool| {
+            let mut proj = empty_projection();
+            proj.group_by = SidebarGroupBy::Folder;
+            proj.pinned = Some(SidebarGroup {
+                key: SidebarGroupKey::Pinned,
+                label: "Pinned".to_owned(),
+                workspace_path: None,
+                workspace_id: None,
+                project_id: None,
+                folders: Vec::new(),
+                collapsed: false,
+                items: pinned_items,
+            });
+            proj.groups = vec![SidebarGroup {
+                key: SidebarGroupKey::Folder(folder_key.clone()),
+                label: "prog".to_owned(),
+                workspace_path: Some("/work/prog".to_owned()),
+                workspace_id: Some("ws-prog".to_owned()),
+                project_id: None,
+                folders: Vec::new(),
+                collapsed,
+                items: folder_items,
+            }];
+            SidebarViewModel {
+                projection: proj,
+                selected_session: None,
+                show_endpoint_badges: false,
+            }
+        };
+
+        let mut run_a = make_session("run-a", "活跃任务");
+        run_a.activity.status = "running".to_owned();
+        let mut idle_b = make_session("idle-b", "空闲任务");
+        idle_b.activity.status = "idle".to_owned();
+        let mut wait_c = make_session("wait-c", "等待任务");
+        wait_c.activity.status = "waitingForInput".to_owned();
+        let mut err_d = make_session("err-d", "失败任务");
+        err_d.activity.status = "failed".to_owned();
+
+        // 1. Initial running row in folder group: no static leading icon, one tekes-progress,
+        //    trailing pin/… hidden on hover and in AX, while waiting/failed icons stay intact.
+        surface.sync(
+            &mut host,
+            &make_vm(
+                Vec::new(),
+                vec![run_a.clone(), idle_b.clone(), wait_c.clone(), err_d.clone()],
+                false,
+            ),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, r1) = render_host(&mut host, 240.0, 480.0);
+        let key_a = surface.id_to_key[&run_a.address];
+        let row_a = ComponentId(SIDEBAR_ROW_BASE + key_a.0);
+        let key_c = surface.id_to_key[&wait_c.address];
+        let key_d = surface.id_to_key[&err_d.address];
+        assert!(
+            host.get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key_a.0 * 12 + 7))
+                .is_none()
+        );
+        assert_eq!(
+            host.get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key_c.0 * 12 + 7))
+                .and_then(|n| n.component::<IconContent>())
+                .unwrap()
+                .glyph()
+                .name,
+            "tekes-warning-fill"
+        );
+        assert_eq!(
+            host.get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key_d.0 * 12 + 7))
+                .and_then(|n| n.component::<IconContent>())
+                .unwrap()
+                .glyph()
+                .name,
+            "tekes-error"
+        );
+        assert_eq!(
+            r1.drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-progress")
+                .count(),
+            1
+        );
+        let init_parts = host
+            .get(surface.mounted_groups.last().unwrap().list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap()
+            .semantic_parts();
+        assert!(init_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::ListItem
+                && p.semantics.name == "活跃任务"
+                && p.semantics.value.as_deref() == Some("进行中")
+        }));
+        assert!(init_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::ListItem
+                && p.semantics.name == "空闲任务"
+                && p.semantics.value.is_none()
+        }));
+        assert!(!init_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::Button && p.semantics.name.contains("活跃任务")
+        }));
+
+        let row_a_frame = host.get(row_a).unwrap().frame();
+        let title_a_before = host
+            .get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key_a.0 * 12 + 2))
+            .unwrap()
+            .frame();
+        let _ = host.event(&ContentEvent::PointerMove(row_a_frame.center()));
+        let (_, r_hover) = render_host(&mut host, 240.0, 480.0);
+        assert!(
+            !r_hover.drawn_icons.iter().any(|n| n == "tekes-pin"),
+            "hovering running row must not draw tekes-pin"
+        );
+        assert_eq!(
+            host.get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key_a.0 * 12 + 2))
+                .unwrap()
+                .frame(),
+            title_a_before
+        );
+
+        // Right-click menu on running row remains available and executes CopyText without selecting.
+        let list_menu_id = surface.mounted_groups.last().unwrap().list_menu_id;
+        let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+            position: Point::new(80.0, row_a_frame.center().y),
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Secondary),
+            modifiers: Default::default(),
+            click_count: 1,
+        }));
+        let _ = host.drain_action_records();
+        let _ = render_host(&mut host, 240.0, 480.0);
+        let open_menu_id = surface
+            .row_context_menus
+            .keys()
+            .copied()
+            .chain(std::iter::once(list_menu_id))
+            .find(|mid| {
+                host.get(*mid)
+                    .and_then(|c| c.component::<MenuContent>())
+                    .is_some_and(MenuContent::is_open)
+            })
+            .expect("right-click on running row must open context menu");
+        let copy_idx = host
+            .get(open_menu_id)
+            .and_then(|c| c.component::<MenuContent>())
+            .unwrap()
+            .semantic_parts()
+            .into_iter()
+            .find(|p| p.semantics.name == "复制标题")
+            .expect("复制标题 menu item")
+            .index;
+        assert!(
+            host.accessibility_action(
+                open_menu_id,
+                Some(copy_idx),
+                tekes_ui_controls::composition::AccessibilityAction::Press,
+            )
+            .activated
+        );
+        let recs = host.drain_action_records();
+        let intents = surface.handle_actions(&mut host, None, &recs);
+        assert_eq!(
+            intents,
+            vec![SidebarIntent::CopyText("活跃任务".to_owned())]
+        );
+
+        // 2. Running -> idle incremental update clears tekes-progress and restores clickable pin.
+        let mut a_idle = run_a.clone();
+        a_idle.activity.status = "idle".to_owned();
+        surface.sync(
+            &mut host,
+            &make_vm(
+                Vec::new(),
+                vec![
+                    a_idle.clone(),
+                    idle_b.clone(),
+                    wait_c.clone(),
+                    err_d.clone(),
+                ],
+                false,
+            ),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, r_idle) = render_host(&mut host, 240.0, 480.0);
+        assert_eq!(
+            r_idle
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-progress")
+                .count(),
+            0
+        );
+        let list_after_idle = host
+            .get(surface.mounted_groups.last().unwrap().list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap();
+        let pin_rect_a = list_after_idle
+            .auxiliary_action_rect_for_row(row_a)
+            .expect("restored pin rect after running -> idle");
+        let _ = host.drain_action_records();
+        for phase in [PointerPhase::Down, PointerPhase::Up] {
+            let _ = host.event(&ContentEvent::Pointer(PointerEvent {
+                position: pin_rect_a.center(),
+                phase,
+                button: Some(PointerButton::Primary),
+                modifiers: Default::default(),
+                click_count: 1,
+            }));
+        }
+        let pin_recs = host.drain_action_records();
+        assert_eq!(
+            surface.handle_actions(&mut host, None, &pin_recs),
+            vec![SidebarIntent::TogglePin(run_a.address.clone())]
+        );
+
+        // 3. Idle -> running incremental update hides pin/… again and draws one tekes-progress.
+        surface.sync(
+            &mut host,
+            &make_vm(
+                Vec::new(),
+                vec![run_a.clone(), idle_b.clone(), wait_c.clone(), err_d.clone()],
+                false,
+            ),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, r_rerun) = render_host(&mut host, 240.0, 480.0);
+        assert_eq!(
+            r_rerun
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-progress")
+                .count(),
+            1
+        );
+        assert!(
+            host.get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key_a.0 * 12 + 7))
+                .is_none()
+        );
+        let rerun_parts = host
+            .get(surface.mounted_groups.last().unwrap().list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap()
+            .semantic_parts();
+        assert!(
+            !rerun_parts.iter().any(|p| {
+                p.semantics.role == ContentRole::Button && p.semantics.name.contains("活跃任务")
+            }),
+            "returning to running must hide pin and … buttons again"
+        );
+
+        // 4a. Moving a running row into a newly shown Pinned group (structure rebuild) leaves no duplicate.
+        let mut run_a_pinned = run_a.clone();
+        run_a_pinned.pinned = true;
+        surface.sync(
+            &mut host,
+            &make_vm(
+                vec![run_a_pinned.clone()],
+                vec![idle_b.clone(), wait_c.clone(), err_d.clone()],
+                false,
+            ),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, r_moved) = render_host(&mut host, 240.0, 480.0);
+        assert_eq!(
+            r_moved
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-progress")
+                .count(),
+            1
+        );
+        assert_eq!(
+            r_moved
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-pinned")
+                .count(),
+            0
+        );
+        let folder_parts = host
+            .get(surface.mounted_groups[1].list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap()
+            .semantic_parts();
+        assert!(
+            !folder_parts.iter().any(|p| p.semantics.value.is_some()),
+            "source folder list must clear progress when running row moves out"
+        );
+
+        // 4b. In-place cross-group moving_out eviction (Pinned already mounted with an idle anchor)
+        //     keeps progress only in the destination list with no duplicate or stale spinner.
+        let mut pin_keep = make_session("pin-keep", "常驻置顶");
+        pin_keep.pinned = true;
+        pin_keep.activity.status = "idle".to_owned();
+        surface.sync(
+            &mut host,
+            &make_vm(
+                vec![pin_keep.clone()],
+                vec![run_a.clone(), idle_b.clone()],
+                false,
+            ),
+            ResponsiveWidthMode::Expanded,
+        );
+        surface.sync(
+            &mut host,
+            &make_vm(
+                vec![pin_keep.clone(), run_a_pinned.clone()],
+                vec![idle_b.clone()],
+                false,
+            ),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, r_evicted) = render_host(&mut host, 240.0, 480.0);
+        assert_eq!(
+            r_evicted
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-progress")
+                .count(),
+            1
+        );
+        assert_eq!(
+            r_evicted
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-pinned")
+                .count(),
+            1
+        );
+        let pinned_after_move = host
+            .get(surface.mounted_groups[0].list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap()
+            .semantic_parts();
+        assert!(
+            pinned_after_move.iter().any(|p| {
+                p.semantics.role == ContentRole::ListItem
+                    && p.semantics.name == "活跃任务"
+                    && p.semantics.value.as_deref() == Some("进行中")
+            }),
+            "destination pinned list must keep original name and expose 进行中 in semantics.value after in-place move"
+        );
+        let folder_after_move = host
+            .get(surface.mounted_groups[1].list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap()
+            .semantic_parts();
+        assert!(
+            !folder_after_move
+                .iter()
+                .any(|p| p.semantics.value.is_some()),
+            "source folder list must clear progress after in-place moving_out"
+        );
+
+        // 4c. Same row transitions: running -> completed (selected + pinned) shows Unpin + …,
+        //     unpinning restores Pin + … (revealed on hover), re-pinning shows Unpin + …,
+        //     and returning to running hides both trailing buttons even when selected & hovered.
+        let mut a_done_pinned = run_a_pinned.clone();
+        a_done_pinned.activity.status = "completed".to_owned();
+        let make_selected_vm =
+            |pinned_items: Vec<SidebarSessionItem>, folder_items: Vec<SidebarSessionItem>| {
+                let mut vm = make_vm(pinned_items, folder_items, false);
+                vm.selected_session = Some(run_a.address.clone());
+                vm
+            };
+        surface.sync(
+            &mut host,
+            &make_selected_vm(
+                vec![pin_keep.clone(), a_done_pinned.clone()],
+                vec![idle_b.clone()],
+            ),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, r_done_pinned) = render_host(&mut host, 240.0, 480.0);
+        assert_eq!(
+            r_done_pinned
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-progress")
+                .count(),
+            0
+        );
+        assert_eq!(
+            r_done_pinned
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-pinned")
+                .count(),
+            2
+        );
+        let pinned_done_parts = host
+            .get(surface.mounted_groups[0].list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap()
+            .semantic_parts();
+        assert!(pinned_done_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::ListItem
+                && p.semantics.name == "活跃任务"
+                && p.semantics.value.is_none()
+                && p.semantics.selected
+        }));
+        assert!(pinned_done_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::Button && p.semantics.name == "取消置顶: 活跃任务"
+        }));
+        assert!(pinned_done_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::Button && p.semantics.name == "对话操作: 活跃任务"
+        }));
+
+        // Unpinned completed (same row, selected) shows Pin + … instead of Unpin.
+        let mut a_done_unpinned = a_done_pinned.clone();
+        a_done_unpinned.pinned = false;
+        surface.sync(
+            &mut host,
+            &make_selected_vm(
+                vec![pin_keep.clone()],
+                vec![a_done_unpinned.clone(), idle_b.clone()],
+            ),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, r_done_unpinned) = render_host(&mut host, 240.0, 480.0);
+        assert_eq!(
+            r_done_unpinned
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-pinned")
+                .count(),
+            1
+        );
+        let unpinned_done_parts = host
+            .get(surface.mounted_groups[1].list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap()
+            .semantic_parts();
+        assert!(unpinned_done_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::ListItem
+                && p.semantics.name == "活跃任务"
+                && p.semantics.value.is_none()
+                && p.semantics.selected
+        }));
+        assert!(unpinned_done_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::Button && p.semantics.name == "置顶: 活跃任务"
+        }));
+        assert!(unpinned_done_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::Button && p.semantics.name == "对话操作: 活跃任务"
+        }));
+
+        // Hovering the unpinned completed row reveals tekes-pin.
+        let row_a_done_frame = host.get(row_a).unwrap().frame();
+        let _ = host.event(&ContentEvent::PointerMove(row_a_done_frame.center()));
+        let (_, r_done_hover) = render_host(&mut host, 240.0, 480.0);
+        assert!(r_done_hover.drawn_icons.iter().any(|n| n == "tekes-pin"));
+
+        // Re-pinning and restarting the same selected hovered row leaves ONLY progress on the right.
+        surface.sync(
+            &mut host,
+            &make_selected_vm(vec![pin_keep, run_a_pinned], vec![idle_b.clone()]),
+            ResponsiveWidthMode::Expanded,
+        );
+        let _ = render_host(&mut host, 240.0, 480.0);
+        let row_a_pinned_frame = host.get(row_a).unwrap().frame();
+        let _ = host.event(&ContentEvent::PointerMove(row_a_pinned_frame.center()));
+        let (_, r_sel_hov_run) = render_host(&mut host, 240.0, 480.0);
+        assert_eq!(
+            r_sel_hov_run
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-progress")
+                .count(),
+            1
+        );
+        assert_eq!(
+            r_sel_hov_run
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-pinned")
+                .count(),
+            1,
+            "only the idle pin_keep row should draw tekes-pinned while selected+hovered run_a is running"
+        );
+        assert!(!r_sel_hov_run.drawn_icons.iter().any(|n| n == "tekes-pin"));
+        let sel_hov_run_parts = host
+            .get(surface.mounted_groups[0].list_id)
+            .and_then(|c| c.component::<KeyedSelectableListContent>())
+            .unwrap()
+            .semantic_parts();
+        assert!(sel_hov_run_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::ListItem
+                && p.semantics.name == "活跃任务"
+                && p.semantics.value.as_deref() == Some("进行中")
+                && p.semantics.selected
+        }));
+        assert!(!sel_hov_run_parts.iter().any(|p| {
+            p.semantics.role == ContentRole::Button && p.semantics.name.contains("活跃任务")
+        }));
+
+        // 5. Collapse then re-expand a folder containing a running row keeps set_row_progress applied.
+        surface.sync(
+            &mut host,
+            &make_vm(Vec::new(), vec![run_a.clone(), idle_b.clone()], true),
+            ResponsiveWidthMode::Expanded,
+        );
+        surface.sync(
+            &mut host,
+            &make_vm(Vec::new(), vec![run_a, idle_b], false),
+            ResponsiveWidthMode::Expanded,
+        );
+        let (_, r_reexpanded) = render_host(&mut host, 240.0, 480.0);
+        assert_eq!(
+            r_reexpanded
+                .drawn_icons
+                .iter()
+                .filter(|n| n.as_str() == "tekes-progress")
+                .count(),
+            1
+        );
+        assert!(
+            host.get(ComponentId(SIDEBAR_ROW_DECOR_BASE + key_a.0 * 12 + 7))
+                .is_none()
+        );
     }
 }
