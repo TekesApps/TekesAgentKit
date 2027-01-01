@@ -2,6 +2,18 @@
 
 **设计决策提案 · 仅评审。** [桌面总览 #127](https://github.com/TekesApps/Tekes/issues/127) · [运行 #199](https://github.com/TekesApps/TekesAgentKit/issues/199) · [Hooks #204](https://github.com/TekesApps/TekesAgentKit/issues/204) · [原场景](hooks-p0-scenarios.md) · [分项设计](task-execution-and-review.md)。本次重新划分原 P0 的职责，保留原验收条件。下文的组件名、记录名和动作名描述未来契约，未增加代码、发布单元或仓库。
 
+## 当前实施范围
+
+[五项 P0 实施计划](https://github.com/TekesApps/Tekes/blob/docs/p0-agent-workflows/docs/p0-implementation-plan.md)优先于下文的独立组件设想。不新增三个 Kit。沿用以下现有位置，各处只承担本层缺口。
+
+| 已有位置 | 实施工作 | 核对重点 |
+|---|---|---|
+| contract / session / endpoint-kernel | 协助宿主从同一连接访问实际 Native 能力，核对 Hooks 与普通操作的关联。透传明确的 execution | 无 MCP 和有 MCP 的连接均可用，不额外提交，旧端可普通会话 |
+| presentation / RunWorkbenchBinding | 组合原生状态，统一草稿首发和普通创建的执行参数，按用户授权传多目录和工具 | 附加只读目录不被提升，禁止把项目目录列表当授权。缺失事实保持未知 |
+| 现有材料引用、批注、Composer 和 Changes | 支持定向回传，按需扩展双侧行定位和版本证据。单次发送只有一个操作键 | 评分不发给模型，旧批次不换目标，同一提交的不同构建分别核验 |
+| 现有无 UI 会话操作的调用方 | 人工交接先复用，自动接续才补跨运行意图、资格核对、停派与恢复 | 额外关系置于通用 Session 与各端点之外。重放不派发，不依赖桌面私有文件 |
+| 独立 WorkspaceServiceEndpoint | 仅当服务声明受管能力时组合逐仓操作 | 既有 Git 查询保持可用。服务不可用时禁止假定就绪或换用本机同名目录 |
+
 ## 先看使用者还需记住什么
 
 把第一个客户端关闭，换一个获授权的客户端。若只凭 Kernel 的公开事实就能继续，直接使用 Kernel 和 AgentKit。如果用户曾经做过一个选择，而所有原生记录合起来仍不能还原这个选择，由一个可选组件保存该选择。需要排他写、只读或真实输入保证时，必须找到能在副作用发生处落实它的执行者。
