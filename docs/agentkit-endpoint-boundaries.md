@@ -4,6 +4,8 @@
 
 ## 决策及验收目标
 
+[Kernel 可由 CLI 和外部消费者直接使用](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#boundary)。AgentKit 核心不要求 Workspace 模型。Native 透传原生执行范围和能力，不根据路径生成项目身份。可选的[目录语义映射](p0-component-boundaries.md#workspace)完全位于公共会话契约之外。
+
 让普通对话、无 UI 调用者、共享组件和定制应用使用同一套契约。**Kernel 拥有完整的原生语义。NativeSessionEndpoint 保持薄透传。** Pi 和 DSH 后续如需约定范围内的补偿，仍由各自端点负责其算法、数据、升级与删除。 例如 Pi 缺少可续读游标，由 PiSessionEndpoint 决定如何重建当前分支。移除 Pi 后不应留下必须由 Kernel、DSH、应用或共享运行时理解的 Pi 格式。
 
 判断外部引擎的补偿归属时，先假设原生引擎明天已经补齐这项能力。此时能退役的逻辑属于端点。换成另一个引擎仍需要的多仓计划、证据、授权范围或角色关系属于各领域所有者。不同来源间需要统一解释的语义进入 contract。仅为处理当前订阅、并发和分发需要的状态归共享运行时。多个端点恰好用了同一种存储技术，也只共享机制。
