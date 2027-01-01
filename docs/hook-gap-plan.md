@@ -2,6 +2,10 @@
 
 2027-01-01 · 设计，待办 · [#199](https://github.com/TekesApps/TekesAgentKit/issues/199) 维护端点适配，[#204](https://github.com/TekesApps/TekesAgentKit/issues/204) 维护公共契约。参阅[内部边界与结构词典](agentkit-endpoint-boundaries.md#storage)、[核对依据](harness-hook-matrix.md)及[五项推演](hooks-p0-scenarios.md)。无实现或运行验收。
 
+**阶段安排。** 先按[Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md)和[Native 透传边界](agentkit-endpoint-boundaries.md#native)验证独立 Kernel 与 AgentKit 的一致性。Pi、DSH 保持现有兼容，新增补偿暂缓。下面的组件和跨端场景用于评估需求，主线通过后再决定是否需要 WorkspaceKit、WorkflowKit、ReviewKit 或其他组件。
+
+**本表记录调整优先级前的能力评估。** Kernel 各行的“条件、部分”描述旧接口下的上限。主线目标改为在 Kernel 原生补足事实与控制，再由 Native 透传。缺证和不可逆限制仍然成立。三端编号保留作追踪依据，不构成同步实施计划。
+
 ## 如何读表
 
 原评审的 28 个点位中，12 个有黄色或红色，共 20 个「点位 × 端点」组合。下面逐格保留原标记。工具控制细分表另有 12 格，跨端限制表另有 20 格，合计核对 52 格。后两组重复引用同一约束，不应据此新增 52 个 API。提议中的十个后续点位未纳入 v1。
@@ -39,13 +43,13 @@
 **补充校正。** DSH 的 `tools/execute` 只能直接证明进入包装层。按本文更严格的实际启动标准，原蓝色项也需核实工具体开始证据。由 D 复用 D2 的调用身份，内存记录阶段，仅在有 S 或可信工具入口证明时发布 started。包装层直接返回时应为零次 started。本项另计，不改变原表黄红格数。
 
 <a id="kernel"></a>
-### Kernel · NativeSessionEndpoint
+### Kernel 原生负责，NativeSessionEndpoint 透传
 
 | 编号 | 点位与原评级 | 补齐方案及依赖 | 私有结构与持久化 | 补齐上限与验收 |
 |---|---|---|---|---|
 | A01 | `capabilities.changed` 黄 | 合并公开端点描述、已加载 worker 的绑定证明与授权版本。重连、换 worker 和敏感操作前重验，差异才发布 | K2 + C 内，原配置引用 | 条件。已识别的变化可失效重绑。仅磁盘配置改变不能声称活动 worker 已更新，未通知期间不能保证实时感知 |
 | A02 | `child.changed` 黄 | 以原 catalog、父 scope、childId 和历史上界更新只读投影。逐个目标宣布控制权。需单独控制时由 F 经明确授权建立新的独立根 | K1 内 + 原，另行建根才存 F 关联 | 部分。有界子运行可观察，不能直接续写或单独取消。目录过期时父调用次数为零 |
-| A03 | `run.ended` 黄 | 关联目标、投递键、line、turn、settle、运行与待处理状态。区分自动续轮、等待审批及真正终止 | K1、K3 内 + 原。跨次关系仅 F 持有 | 条件。存在可界定终点的运行才发布 ended。目标自动续轮、丢失关联或仅暂时 idle 时不发布 |
+| A03 | `run.ended` 黄 | 由 Kernel 调度者给出关联目标、投递键、line、turn 和权威运行终态。区分自动续轮、等待审批及真正终止 | K1、K3 内 + 原。跨次关系仅 F 持有 | 条件。存在可界定终点的运行才发布 ended。目标自动续轮、丢失关联或仅暂时 idle 时不发布 |
 | A04 | `context.compacted` 黄 | 读取受支持的 compact 记录及 covers，按源和稳定序号去重。依赖 Kernel 公开文件清单或等价在线投影，禁止直接猜测私有路径 | K1 内 + 原 compact 引用 | 条件。可核对已提交的覆盖和摘要引用。没有公开记录时仅报告压缩前通知，不推断成功或失败 |
 | A05 | `tool.started` 黄 | 将 tool_execution_started 当作已进入派发边界的证据。实际工具体启动须来自执行者确认，公开流缺失时仅保留 requested | K1、K3 内 + 原，必要时 S 收据 | 部分。写入标记后、进入 backend 前崩溃，实际执行仍未知。不能把该标记或 tool_call 宣布成已产生效果 |
 | A06 | `operation.changed` 黄 | 区分 rpcId、原生 call 与外部操作键，优先查原 authority 的收据和允许的只读 reconcile。普通工具保留原结果 | K3 内 + 原，S 保存效果收据 | 条件。具备同键去重和查询的服务可恢复。post 扣留、断线或取消后缺收据时返回未知，不补做 |
@@ -129,9 +133,9 @@
 <a id="evidence"></a>
 ## D　复核依据与实施前顺序
 
-1. **先固定 #204 的保证与失效语义。** 分别验证只读、观察、干预、查询和恢复。每条能力同时给出适用范围、故障行为与证据。无法证明的要求不允许提升为完整支持。
-2. **#199 按三端分别核验。** 优先复核 Pi 压缩事件名、队列与进程替换，再核实 Kernel 公开记录边界和 DSH 插件策略。每个编号保存版本、触发输入、预期回执、允许的写入路径与次数。核对权限撤销、消息迟到和断线。缺强制能力不影响普通聊天。
-3. **#201、#202、#200 分别验证 W、F、R。** 服务侧效果查询同时关联 [Kernel #191](https://github.com/TekesApps/TekesKernel/issues/191) 和 [ComputerUse #1](https://github.com/TekesApps/TekesComputerUse/issues/1)。没有相应能力时应观察到明确阻塞，不能把降级记作等价通过。
+1. **Kernel #193 先行。** 以独立客户端核对全部 28 个点位，包含原表已有支持的行。A01–A06 与工具限制回归原生所有者，先完成真实来源、时序和故障定义。
+2. **#204 与 #199 验证 Native。** 在同一保证下比较直连和 SDK，缺少原生证据的项回到 Kernel。留存两条路径的原始输入、事件、回执、权限、指向目标、写入位置及次数。Pi、DSH 只做兼容性回归。
+3. **主线通过后再评估。** 根据无 UI 和定制消费者的实测需求，分别判断是否需要领域 Kit 或外部端点补偿。范围和拆包不在本阶段定案。
 
 **可复查证据。** [Kernel 工具管线](https://github.com/TekesApps/TekesKernel/blob/96338ef551aba0404c12f85bb0484f9f027a82eb/crates/tools/src/pipeline.rs) 在调用 backend 前写入开始标记。[Pi 1.12.0 发布包](https://registry.npmjs.org/@earendil-works/pi-coding-agent/1.12.0) 的 dist/core/agent-session.js、dist/modes/rpc/rpc-mode.js、docs/extensions.md 和 [Pi 适配器](../crates/endpoint-pi/src/lib.rs) 用于核对 A09、A11–A15、B05 和 B08。[DSH 0.4.0-alpha.1 工具包](https://registry.npmjs.org/@deepseek-ai/dsh-tools/0.4.0-alpha.1) 的 src/contracts.ts、src/events.ts 与 src/pipeline.ts 用于核对 B01、B04、B06 和 B09。该版本的 tools/execute 包装层仍早于工具体，包装层可短路返回。只有可信工具体或服务证据才可报告真正的 tool.started。旧版须重新协商，不能从版本号推断桥接已生效。
 

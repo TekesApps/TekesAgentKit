@@ -2,6 +2,10 @@
 
 2027-01-01 · [契约 #204](unified-hooks.md) · [能力证据](harness-hook-matrix.md) · [组件设计](task-execution-and-review.md)。本文逐条推演接口，表中是预期判定，未运行任何实现或真实会话。
 
+**阶段安排。** 先按[Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md)和[Native 透传边界](agentkit-endpoint-boundaries.md#native)验证独立 Kernel 与 AgentKit 的一致性。Pi、DSH 保持现有兼容，新增补偿暂缓。下面的组件和跨端场景用于评估需求，主线通过后再决定是否需要 WorkspaceKit、WorkflowKit、ReviewKit 或其他组件。
+
+首轮只用最小消费者对照原生事实和双向决定，覆盖[原生验收向量](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#verification)。以下 P0 用例不作为必须先交付的组件。主线过后记录哪些动作已有公开能力、哪些确实需要共享领域状态，再判断是否立项。
+
 ## 结论
 
 只靠事件订阅，五条路径都不完整。加上受管入口的最终校验、显式操作和只读核对后，五条路径都能表达「继续、等待、拒绝或待核」。这说明契约能表达差异，尚不能说明三个运行端具备全部 P0 能力。最难的三个条件分别是发出前能否强制约束、发出后能否查证效果、换一个消费者后能否确定谁有权继续。

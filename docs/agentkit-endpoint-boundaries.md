@@ -4,9 +4,27 @@
 
 ## 决策及验收目标
 
-让普通对话、无 UI 调用者、共享组件和定制应用使用同一套契约。**某个 Harness 特有的缺口，连同补偿算法、附加数据、升级与删除责任，一起归该端点。** 例如 Pi 缺少可续读游标，由 PiSessionEndpoint 决定如何重建当前分支。移除 Pi 后不应留下必须由 Kernel、DSH、应用或共享运行时理解的 Pi 格式。
+让普通对话、无 UI 调用者、共享组件和定制应用使用同一套契约。**Kernel 拥有完整的原生语义。NativeSessionEndpoint 保持薄透传。** Pi 和 DSH 后续如需约定范围内的补偿，仍由各自端点负责其算法、数据、升级与删除。 例如 Pi 缺少可续读游标，由 PiSessionEndpoint 决定如何重建当前分支。移除 Pi 后不应留下必须由 Kernel、DSH、应用或共享运行时理解的 Pi 格式。
 
-判断归属时，先假设原生引擎明天已经补齐这项能力。此时能退役的逻辑属于端点。换成另一个引擎仍需要的多仓计划、证据、授权范围或角色关系属于各领域所有者。不同来源间需要统一解释的语义进入 contract。仅为处理当前订阅、并发和分发需要的状态归共享运行时。多个端点恰好用了同一种存储技术，也只共享机制。
+判断外部引擎的补偿归属时，先假设原生引擎明天已经补齐这项能力。此时能退役的逻辑属于端点。换成另一个引擎仍需要的多仓计划、证据、授权范围或角色关系属于各领域所有者。不同来源间需要统一解释的语义进入 contract。仅为处理当前订阅、并发和分发需要的状态归共享运行时。多个端点恰好用了同一种存储技术，也只共享机制。
+
+<a id="native"></a>
+## 当前主线　Kernel → NativeSessionEndpoint → 公共 Hooks → 消费者
+
+先用 [Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md) 的 [28 项原生职责表](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#points) 作为对照。当前仅做设计。Pi、DSH 维持兼容，不以新增补偿为首阶段目标。下文的领域组件均为候选，待真实消费验证后决定是否需要。
+
+| 边界 | 必须保留 | 禁止替代 |
+|---|---|---|
+| Kernel | 已生效能力、执行与结算时机、授权和策略、稳定事件身份、查询、原生持久记录及其故障语义 | 不依赖 AgentKit 才能使用这些能力。原生事实缺失由 Kernel 补齐 |
+| [NativeSessionEndpoint](../crates/endpoint-kernel/src/lib.rs) | 版本协商、鉴权传输、类型与命名转换、作用域路由、订阅和答复关联、原生错误与受限引用 | 不运行第二套授权或重试策略，不拼装运行终态，不维护原生业务数据库、私有游标或第二套恢复文件 |
+| 公共 Hooks 和 session | 受管入口的本地准备、订阅分发、能力筛选、明确委托的回调组合、连接代次和本地背压 | 不将本地准备、传输失败或镜像刷新伪装成引擎事实。不得以注册成功推断原端已启用 |
+| 消费者 | 可以只读，也可在获授权的原生等待中给出决定。无 UI、标准组件和定制消费者共用接口 | 不解析引擎日志，不自行合成审批、成功、历史游标或业务存储 |
+
+**单一决定路径。** Kernel 发出待答事件 → Native 按原生身份及期限交给指定处理者 → 公共层在受委托范围内返回一个候选答复 → Native 原样回传原等待键与版本 → Kernel 检查时效、输入和权限并执行或拒绝。普通订阅者不会获授否决权。原生脚本与在线参与者的顺序由 Kernel 定义。同一决定不在两个进程重复执行。SDK 自身断开只能上报连接状态，不能代答或替原生执行者结算。
+
+**单一恢复路径。** Kernel 给出原生范围、快照、重放结果和明确缺口。Native 仅转交原生 token、标注本地连接或订阅缺口、拒绝旧连接答复。旧 Kernel 缺少某一项时保留版本诊断并禁用相应保证，不能用轮询拼出虚假的完整事件。K1/K2/K3 是原生引用在 SDK 内的临时类型，持久记录和解释权归 Kernel。公开离线文件读取可独立使用且始终只读。
+
+**如何验收透传。** 直接客户端与 SDK 客户端分别记录同一原生流的证据。在相同权限、过滤条件和上界下逐项比较实例、目标、原生键、因果顺序、阶段、错误、覆盖及重放标志。敏感字段遵循同一授权边界。两条决策路径用两次隔离的输入分别验证放行、拒绝、改参、询问、超时与撤销。允许不同的仅是连接局部信息、类型表示和本地诊断。若 Native 推断出的状态比直接客户端更多，先追查事实来源。详见[主线验收](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md#verification)。
 
 <a id="modules"></a>
 ## 1　依赖方向与模块
@@ -16,7 +34,7 @@
 | [contract](../crates/contract/src/lib.rs) 和 [capabilities](../crates/contract/src/capabilities.rs) | 公开 Target、Intent、事实、决定、查询结果、覆盖边界、错误及版本规则 | 引擎分支、落盘格式、执行循环或业务实体 |
 | Hooks 机制，建议先作为 session 内独立模块 | 每个运行实例的注册和取消、过滤、期限、冲突检测、决策组合、背压和过期隔离 | 持久日志、恢复游标、工具真实执行权或脚本安装 |
 | [SessionEndpointRegistry](../crates/session/src/registry.rs) 和 [SessionRuntime](../crates/session/src/runtime.rs) | 按显式实例路由、连接代次、共享提交与最后校验、订阅和公共投影。通过 contract 使用端点 | 供应商事件解析、原生等待对象、私有恢复文件和任务状态机 |
-| [NativeSessionEndpoint](../crates/endpoint-kernel/src/lib.rs) | Kernel 在线协议、原生 Hook 桥、可选公开文件读取及来源合并 | Pi/DSH 规则、直接修改账本、重建第二份 Kernel |
+| [NativeSessionEndpoint](../crates/endpoint-kernel/src/lib.rs) | Kernel 公开协议与类型映射、双向透传、可选只读来源标识 | Pi/DSH 规则、直接修改账本、重建第二份 Kernel |
 | [PiSessionEndpoint](../crates/endpoint-pi/src/lib.rs) | RPC 进程、受管 Extension、分支、指针、回执、队列、进程内问题关联和丢帧恢复 | 全局事件库、其他端点的会话、业务预算及验收 |
 | [DshSessionEndpoint](../crates/endpoint-dsh/src/lib.rs) | Remote、分页/增量、投影、当前 client 关联、受管 Host 插件及权限协商 | 远端私有数据库、替远端推断执行结果、擅自安装插件 |
 | Workspace / Review / Workflow | 注册领域扩展，分别管理多仓准备、候选证据与接收、角色与跨运行关系。只传引用和约束 | 端点特有的状态格式、原生事件解析、凭据及私有目录 |

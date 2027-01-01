@@ -241,11 +241,17 @@ capability gaps or re-label historical performance failures.
 
 [运行操作 #199](https://github.com/TekesApps/TekesAgentKit/issues/199) 后续逐端记录预设、缺口、查询边界和不可用原因。现有 ProjectionSubscription 的合并刷新继续用于展示。重放不驱动外部效果，未支持的严格要求不得以观察模式代替。
 
+### 当前主线
+
+**阶段安排。** 先按[Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md)和[Native 透传边界](agentkit-endpoint-boundaries.md#native)验证独立 Kernel 与 AgentKit 的一致性。Pi、DSH 保持现有兼容，新增补偿暂缓。下面的组件和跨端场景用于评估需求，主线通过后再决定是否需要 WorkspaceKit、WorkflowKit、ReviewKit 或其他组件。
+
+Native 端复用公开原生身份、游标、决策和错误，任何新增执行事实或持久记录先由 Kernel 提供。下表中 Native 的对接范围仅指连接期的协议映射，持久权威归 Kernel。
+
 ### 内部边界补充
 
 [AgentKit 内部边界](agentkit-endpoint-boundaries.md) · [端点逐项补齐计划](hook-gap-plan.md)。以上现状与下列目标分开记录。新保证通过可选扩展协商，旧 connector 无需新增必填字段。
 
-| 端点 | 本端私有恢复责任 | 不得向应用保证 |
+| 端点 | 端点对接范围 | 不得向应用保证 |
 |---|---|---|
 | NativeSessionEndpoint | 原生 journal 与公开文件边界、worker 绑定、调用和服务收据引用。详见 [A01–A06](hook-gap-plan.md#kernel) | 可单独控制有界 child 或以调用前标记证明工具体已执行 |
 | PiSessionEndpoint | 原 Manifest、Row、Receipt、queue、受管扩展及可选分支锚点。详见 [A07–A16](hook-gap-plan.md#pi) | 全量事件重放、跨进程续答或 ACK 能证明外部效果 |

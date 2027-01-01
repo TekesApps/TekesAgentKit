@@ -4,6 +4,8 @@
 
 [AgentKit 内部边界](agentkit-endpoint-boundaries.md) · [端点逐项补齐计划](hook-gap-plan.md)
 
+**阶段安排。** 先按[Kernel 原生 Hooks 设计](https://github.com/TekesApps/TekesKernel/blob/docs/p0-agent-workflows/docs/native-hooks.md)和[Native 透传边界](agentkit-endpoint-boundaries.md#native)验证独立 Kernel 与 AgentKit 的一致性。Pi、DSH 保持现有兼容，新增补偿暂缓。下面的组件和跨端场景用于评估需求，主线通过后再决定是否需要 WorkspaceKit、WorkflowKit、ReviewKit 或其他组件。
+
 ## 结论与证据等级
 
 CLI 是启动入口。接口语义取决于启动的是单次结构化输出、双向协议、嵌入式 SDK，还是有权限在执行前作决定的原生扩展。stdout 上一个叫 start 的事件也可能只代表预检。将它当成可以阻断的通知，会同时误报执行状态与授权强度。
